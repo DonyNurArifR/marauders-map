@@ -103,6 +103,7 @@ jobs:
       - name: Rust tests
         env:
           PYO3_PYTHON: ${{ steps.py.outputs.python-path }}
+          MARAUDERS_TEST_PYTHON: ${{ steps.py.outputs.python-path }}
         run: cargo test --locked --workspace
 
   python:
