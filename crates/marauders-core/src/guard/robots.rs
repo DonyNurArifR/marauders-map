@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use url::Url;
 
-use super::pinning::{GetRequest, RawResponse};
+use super::pinning::{GetRequest, RawResponse, read_capped};
 use super::rfc9309::{Parsed, RobotsTxt, product_token};
 use super::{Admission, RunGuard};
 use crate::error::Error;
@@ -156,7 +156,7 @@ impl RunGuard {
                 Admission::Passed(addrs) => addrs,
             };
             self.pin_for(&url, &addrs);
-            let resp = self
+            let head = self
                 .transport
                 .get(GetRequest {
                     url: url.clone(),
@@ -165,11 +165,12 @@ impl RunGuard {
                     max_body_bytes: ROBOTS_MAX_BYTES,
                 })
                 .await?;
-            if (300..400).contains(&resp.status) {
+            if (300..400).contains(&head.status) {
+                // A redirect body is never read (I5).
                 if redirects >= MAX_REDIRECTS {
                     return Ok(Fetched::Unavailable("too many redirects".to_owned()));
                 }
-                let next = resp
+                let next = head
                     .header("location")
                     .and_then(|loc| url.join(loc).ok())
                     .and_then(|joined| normalize(joined.as_str()).ok())
@@ -177,13 +178,25 @@ impl RunGuard {
                 let Some(next) = next else {
                     return Ok(Fetched::Unavailable(format!(
                         "status {} without a usable location",
-                        resp.status
+                        head.status
                     )));
                 };
                 redirects += 1;
                 url = next;
                 continue;
             }
+            // Only a 2xx body is parsed; other statuses are classified from
+            // the status alone, so their bodies are not read.
+            let resp = if (200..300).contains(&head.status) {
+                read_capped(head, ROBOTS_MAX_BYTES).await?
+            } else {
+                RawResponse {
+                    status: head.status,
+                    headers: head.headers,
+                    body: Vec::new(),
+                    truncated: false,
+                }
+            };
             let agent = agent_token(&self.cfg.user_agent);
             return Ok(classify(&resp, &agent));
         }
