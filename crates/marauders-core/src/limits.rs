@@ -83,6 +83,26 @@ pub(crate) async fn acquire(url: &Url, concurrency: u16) -> Result<HostSlot, Err
     }
 }
 
+/// The earliest time the next request to `url`'s host may start, or `None`
+/// when nothing is reserved for it. Reads the registry only; creates nothing.
+pub(crate) fn next_start(url: &Url) -> Option<Instant> {
+    let key = key(url).ok()?;
+    let registry = REGISTRY.get()?;
+    let entry = lock(registry).get(&key).cloned()?;
+    let state = lock(&entry.state);
+    state.next_start
+}
+
+/// Pushes the host's next start to at least `until` (Retry-After, 4.22). Every
+/// later request to the host, queued or new, starts no earlier than that.
+pub(crate) fn defer(url: &Url, until: Instant) {
+    if let Ok(key) = key(url) {
+        let entry = entry(key);
+        let mut state = lock(&entry.state);
+        state.next_start = Some(state.next_start.map_or(until, |next| next.max(until)));
+    }
+}
+
 impl HostSlot {
     /// Waits until this host's spacing allows the next request start. Starts
     /// are reserved in order, `delay` apart, so concurrent callers queue.
@@ -91,9 +111,8 @@ impl HostSlot {
     /// [`Error::Timeout`] without waiting or reserving when the start would
     /// fall after `deadline` (I3).
     pub(crate) async fn space(&self, delay: Duration, deadline: Deadline) -> Result<(), Error> {
-        if delay.is_zero() {
-            return Ok(());
-        }
+        // Honours `next_start` even when `delay` is zero, so a Retry-After
+        // deferral (4.22) holds the host; only a nonzero delay reserves a start.
         let at = {
             let mut state = lock(&self.entry.state);
             let now = Instant::now();
@@ -101,7 +120,9 @@ impl HostSlot {
             if at > deadline.at() {
                 return Err(deadline.expired());
             }
-            state.next_start = Some(at + delay);
+            if !delay.is_zero() {
+                state.next_start = Some(at + delay);
+            }
             at
         };
         tokio::time::sleep_until(at).await;
@@ -206,5 +227,58 @@ mod deadline_tests {
         assert!(refused, "a start past the deadline must be refused");
         assert!(later.0, "the refused call must not reserve time");
         assert!(later.1 < Duration::from_secs(1), "waited {:?}", later.1);
+    }
+}
+
+#[cfg(test)]
+mod defer_tests {
+    use std::time::Duration;
+
+    use tokio::time::Instant;
+    use url::Url;
+
+    use super::{acquire, defer};
+    use crate::fetch::Deadline;
+    use crate::runtime::block_on;
+
+    #[test]
+    fn defer_holds_host_when_spacing_is_zero() {
+        let url = Url::parse("http://defer-zero.invalid:8084/").unwrap();
+        let waited = block_on(async {
+            defer(&url, Instant::now() + Duration::from_millis(300));
+            let slot = acquire(&url, 2).await.unwrap();
+            let started = Instant::now();
+            slot.space(Duration::ZERO, Deadline::new(Duration::from_secs(10)))
+                .await
+                .unwrap();
+            started.elapsed()
+        })
+        .unwrap();
+        assert!(
+            waited >= Duration::from_millis(250),
+            "waited only {waited:?} with zero spacing"
+        );
+    }
+
+    #[test]
+    fn retry_after_delays_whole_host() {
+        let url = Url::parse("http://defer-test.invalid:8083/").unwrap();
+        let waited = block_on(async {
+            defer(&url, Instant::now() + Duration::from_millis(300));
+            let slot = acquire(&url, 2).await.unwrap();
+            let started = Instant::now();
+            slot.space(
+                Duration::from_millis(1),
+                Deadline::new(Duration::from_secs(10)),
+            )
+            .await
+            .unwrap();
+            started.elapsed()
+        })
+        .unwrap();
+        assert!(
+            waited >= Duration::from_millis(250),
+            "waited only {waited:?}"
+        );
     }
 }

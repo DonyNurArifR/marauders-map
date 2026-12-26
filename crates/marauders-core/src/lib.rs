@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod cache;
 mod challenge;
 mod classify;
 pub mod config;
@@ -27,6 +28,7 @@ mod test_fixtures;
 #[cfg(test)]
 mod test_support;
 
+pub use cache::{DiskCache, MemoryCache};
 pub use classify::classify;
 pub use config::{Config, ConfigBuilder, RobotsMode, Scope, SsrfMode};
 pub use error::Error;

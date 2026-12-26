@@ -7,7 +7,7 @@
 #[cfg(test)]
 mod tests;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 use std::io::Read;
 
 use flate2::read::MultiGzDecoder;
@@ -16,6 +16,7 @@ use quick_xml::events::{BytesRef, Event};
 use url::Url;
 
 use crate::config::Scope;
+use crate::crawl::HostGate;
 use crate::crawl::links::MAX_URL_LEN;
 use crate::crawl::scope::in_scope;
 use crate::error::Error;
@@ -72,7 +73,20 @@ pub(crate) async fn read_with(
     seeds: &[Url],
     scope: Scope,
 ) -> SitemapReport {
-    let mut run = Run::new(origin, scope);
+    read_gated(guard, pause, origin, seeds, scope, &HostGate::default()).await
+}
+
+/// [`read_with`] with the run's gate: hosts stopped while reading sitemaps are
+/// recorded there, and the crawl sees them (fix round 1, item 5).
+pub(crate) async fn read_gated(
+    guard: &RunGuard,
+    pause: &dyn Pause,
+    origin: &Url,
+    seeds: &[Url],
+    scope: Scope,
+    gate: &HostGate,
+) -> SitemapReport {
+    let mut run = Run::new(origin, scope, gate);
     for seed in seeds {
         match normalize(seed.as_str()) {
             Ok(url) if in_scope(origin, &url, scope) => run.enqueue(url, 1),
@@ -82,7 +96,7 @@ pub(crate) async fn read_with(
     }
     while let Some((url, depth)) = run.queue.pop_front() {
         let host = url.host_str().unwrap_or_default().to_owned();
-        if run.stopped_hosts.contains_key(&host) {
+        if run.stopped_hosts.get(&host).is_some() {
             continue;
         }
         if run.report.requests >= MAX_SITEMAP_REQUESTS {
@@ -90,7 +104,7 @@ pub(crate) async fn read_with(
             break;
         }
         run.report.requests += 1;
-        let parsed = match load(guard, pause, &url, &run.stopped_hosts).await {
+        let parsed = match load(guard, pause, &url, run.stopped_hosts).await {
             Ok(parsed) => parsed,
             Err(Failure::Stop {
                 reason,
@@ -100,7 +114,7 @@ pub(crate) async fn read_with(
                 if !run.report.stops.contains(&reason) {
                     run.report.stops.push(reason.clone());
                 }
-                run.stopped_hosts.insert(stop_host, reason);
+                run.stopped_hosts.insert(&stop_host, reason);
                 continue;
             }
             Err(Failure::Message(message)) => {
@@ -148,12 +162,12 @@ struct Run<'a> {
     seen_urls: HashSet<String>,
     /// Hosts stopped in this run, with the reason. Their sitemap requests,
     /// and redirects into them, are refused.
-    stopped_hosts: HashMap<String, StopReason>,
+    stopped_hosts: &'a HostGate,
     report: SitemapReport,
 }
 
 impl<'a> Run<'a> {
-    fn new(origin: &'a Url, scope: Scope) -> Self {
+    fn new(origin: &'a Url, scope: Scope, gate: &'a HostGate) -> Self {
         Self {
             origin,
             scope,
@@ -161,7 +175,7 @@ impl<'a> Run<'a> {
             queued: 0,
             visited: HashSet::new(),
             seen_urls: HashSet::new(),
-            stopped_hosts: HashMap::new(),
+            stopped_hosts: gate,
             report: SitemapReport::default(),
         }
     }
@@ -248,7 +262,7 @@ async fn load(
     guard: &RunGuard,
     pause: &dyn Pause,
     url: &Url,
-    gate: &HashMap<String, StopReason>,
+    gate: &HostGate,
 ) -> Result<Parsed, Failure> {
     let Fetched {
         result,
