@@ -26,6 +26,7 @@ mod test_support;
 pub use classify::classify;
 pub use config::{Config, ConfigBuilder, RobotsMode, Scope, SsrfMode};
 pub use error::Error;
+pub use extract::main_content;
 pub use fetch::fetch;
 pub use measure::measure;
 pub use plan::plan;

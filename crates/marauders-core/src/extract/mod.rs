@@ -24,10 +24,23 @@ pub(crate) mod coerce;
 pub(crate) mod embedded_json;
 #[allow(dead_code, reason = "wired into extract_fields by T3.6")]
 pub(crate) mod jsonpath;
+pub(crate) mod main_content;
 #[allow(dead_code, reason = "called by the schema API in T3.6")]
 pub(crate) mod schema;
 #[allow(dead_code, reason = "wired into extract_fields by T3.6")]
 pub(crate) mod selectors;
+
+/// The main content of `html` as plain text (PLAN 4.13): paragraphs are
+/// separated by one blank line and `script`, `nav`, `header`, `footer`, `aside`,
+/// `form` and hidden elements are left out.
+///
+/// # Errors
+/// [`Error::Extraction`] for a page past the parse limits or the time budget.
+pub fn main_content(html: &str) -> Result<String, Error> {
+    let doc = parse_bounded(html)
+        .map_err(|e| Error::Extraction(format!("page exceeds parse limits: {e:?}")))?;
+    main_content::main_content(&doc, &Budget::new(DEFAULT_BUDGET))
+}
 
 /// Extracts every field of `schema` from `html`. Warnings are logged with
 /// `tracing` (see [`extract_with_warnings`]).
