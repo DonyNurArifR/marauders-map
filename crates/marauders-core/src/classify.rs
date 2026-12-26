@@ -372,6 +372,88 @@ mod tests {
         assert_eq!(kind(200, "/", &[], &both), SiteKind::Captcha);
     }
 
+    /// Rule that matched for a response built from strings (fix round 1).
+    fn rule_of(status: u16, headers: &[(&str, &str)], body: &str) -> Rule {
+        let u = url_at("/");
+        let hs: Vec<(String, String)> = headers
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        let parts = ResponseParts {
+            url: &u,
+            status,
+            headers: &hs,
+            body_text: body,
+            content_type: Some("text/html"),
+        };
+        let signals = measure(&parts);
+        matched_rule(&facts(&parts, &signals))
+    }
+
+    #[test]
+    fn rule_05_needs_little_text() {
+        // A 200 page with a password field and plenty of text is not a login wall.
+        let body = page(&format!(
+            "<p>{}</p><form><input type=\"password\"></form>",
+            long_text()
+        ));
+        assert_eq!(rule_of(200, &[], &body), Rule::R10);
+        assert_eq!(kind(200, "/", &[], &body), SiteKind::Static);
+    }
+
+    #[test]
+    fn rule_05_before_rule_06() {
+        // Password field and __NEXT_DATA__ on a short page: login wins.
+        let body = page(
+            "<form><input type=\"password\"></form>\
+            <script id=\"__NEXT_DATA__\">{\"props\":{}}</script>",
+        );
+        assert_eq!(rule_of(200, &[], &body), Rule::R05);
+    }
+
+    #[test]
+    fn rule_06_before_rule_07() {
+        // __NEXT_DATA__ with an empty #root and three scripts: embedded JSON wins.
+        let body = page(
+            "<div id=\"root\"></div>\
+            <script id=\"__NEXT_DATA__\">{\"props\":{}}</script>\
+            <script src=\"/a.js\"></script><script src=\"/b.js\"></script>",
+        );
+        assert_eq!(rule_of(200, &[], &body), Rule::R06);
+    }
+
+    #[test]
+    fn rule_07_needs_little_text() {
+        // Long text, empty #root and three scripts: not a client-rendered shell.
+        let body = page(&format!(
+            "<p>{}</p><div id=\"root\"></div>\
+            <script src=\"/a.js\"></script><script src=\"/b.js\"></script>\
+            <script src=\"/c.js\"></script>",
+            long_text()
+        ));
+        assert_eq!(rule_of(200, &[], &body), Rule::R09);
+    }
+
+    #[test]
+    fn little_text_boundary_199_and_200() {
+        let short = page(&format!("<p>{}</p>", "a".repeat(199)));
+        assert_eq!(rule_of(200, &[], &short), Rule::R11);
+        assert_eq!(kind(200, "/", &[], &short), SiteKind::Unknown);
+
+        let at_limit = page(&format!("<p>{}</p>", "a".repeat(200)));
+        assert_eq!(rule_of(200, &[], &at_limit), Rule::R10);
+        assert_eq!(kind(200, "/", &[], &at_limit), SiteKind::Static);
+    }
+
+    #[test]
+    fn rule_04_503_with_retry_after_and_rule_04b_for_500() {
+        let body = page("<p>busy</p>");
+        assert_eq!(rule_of(503, &[("retry-after", "120")], &body), Rule::R04);
+        assert_eq!(rule_of(500, &[], &body), Rule::R04b);
+        // 503 without Retry-After is a plain server error, row 4b.
+        assert_eq!(rule_of(503, &[], &body), Rule::R04b);
+    }
+
     #[test]
     fn header_value_is_case_insensitive_on_name() {
         let hs = vec![("Retry-After".to_owned(), "5".to_owned())];

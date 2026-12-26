@@ -304,6 +304,11 @@ mod tests {
             "forbidden_403",
             "rate_limited_429",
             "always_503",
+            "wordpress_like",
+            "nextjs_app_streaming",
+            "challenge_header",
+            "interstitial_403",
+            "captcha_widget",
         ];
         for name in names {
             let fx = load(name);

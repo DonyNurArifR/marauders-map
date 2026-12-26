@@ -10,6 +10,7 @@ license.workspace = true
 reqwest.workspace = true
 rustls.workspace = true
 scraper.workspace = true
+html5ever.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 time.workspace = true

@@ -10,8 +10,7 @@
 //! is [`Detection::Captcha`] (rule 2). A match means stop and report. Nothing
 //! here tries to pass a challenge.
 
-use scraper::Html;
-
+use crate::dom::{elements_outside_template, parse_bounded};
 use crate::types::{ResponseParts, Signals};
 
 /// Result of [`detect`]. Signal and provider names come from the tables below.
@@ -149,14 +148,16 @@ fn is_interstitial(parts: &ResponseParts, signals: &Signals) -> bool {
 /// not recurse.
 fn captcha_provider(body: &str) -> Option<&'static str> {
     let lower = body.to_ascii_lowercase();
-    if !CAPTCHA_PREFILTER.iter().any(|f| lower.contains(f)) {
+    // `&#` marks a numeric character reference, which can spell a token in
+    // the raw bytes. Named references never spell an ASCII letter run.
+    if !CAPTCHA_PREFILTER.iter().any(|f| lower.contains(f)) && !lower.contains("&#") {
         return None;
     }
-    let doc = Html::parse_document(body);
-    for node in doc.tree.root().descendants() {
-        let Some(element) = node.value().as_element() else {
-            continue;
-        };
+    let Ok(doc) = parse_bounded(body) else {
+        return None;
+    };
+    for element in elements_outside_template(&doc) {
+        let element = element.value();
         if matches!(element.name(), "script" | "iframe")
             && let Some(provider) = element.attr("src").and_then(script_src_provider)
         {
@@ -173,7 +174,7 @@ fn class_provider(class: &str) -> Option<&'static str> {
     class.split_ascii_whitespace().find_map(|token| {
         CAPTCHA_CLASSES
             .iter()
-            .find(|(name, _)| token.eq_ignore_ascii_case(name))
+            .find(|(name, _)| token == *name)
             .map(|(_, provider)| *provider)
     })
 }
@@ -362,6 +363,19 @@ mod tests {
     }
 
     #[test]
+    fn interstitial_limit_is_199_and_200() {
+        let u = url();
+        let p = parts(&u, 403, &[], "<p>Just a moment...</p>");
+        assert_eq!(
+            detect(&p, &signals(199)),
+            Some(Detection::Challenge {
+                signal: INTERSTITIAL_SIGNAL
+            })
+        );
+        assert_eq!(detect(&p, &signals(200)), None);
+    }
+
+    #[test]
     fn interstitial_wording_needs_little_visible_text() {
         let u = url();
         let p = parts(&u, 403, &[], "<p>Just a moment...</p>");
@@ -434,6 +448,47 @@ mod tests {
     }
 
     #[test]
+    fn captcha_inside_template_is_ignored() {
+        // Template content is inert and is never loaded.
+        let u = url();
+        let body = "<template><script src=\"https://js.hcaptcha.com/x.js\"></script>\
+            <div class=\"g-recaptcha\"></div></template><p>plain</p>";
+        let p = parts(&u, 200, &[], body);
+        assert_eq!(detect(&p, &signals(300)), None);
+    }
+
+    #[test]
+    fn class_name_match_is_exact_case() {
+        let u = url();
+        let body = "<div class=\"G-RECAPTCHA\"></div>";
+        let p = parts(&u, 200, &[], body);
+        assert_eq!(detect(&p, &signals(300)), None);
+    }
+
+    #[test]
+    fn entity_encoded_captcha_src_is_detected() {
+        // The raw bytes do not contain the host, but the decoded src does.
+        let u = url();
+        let numeric =
+            "<script src=\"https:&#x2F;&#x2F;js.hcaptcha.com&#x2F;1&#x2F;api.js\"></script>";
+        let p = parts(&u, 200, &[], numeric);
+        assert_eq!(
+            detect(&p, &signals(300)),
+            Some(Detection::Captcha {
+                provider: "hcaptcha"
+            })
+        );
+        let spelled = "<script src=\"https://js.&#104;captcha.com/1/api.js\"></script>";
+        let q = parts(&u, 200, &[], spelled);
+        assert_eq!(
+            detect(&q, &signals(300)),
+            Some(Detection::Captcha {
+                provider: "hcaptcha"
+            })
+        );
+    }
+
+    #[test]
     fn captcha_script_path_prefix_required() {
         let u = url();
         let body = "<script src=\"https://www.google.com/analytics.js\"></script>";
@@ -484,9 +539,17 @@ mod tests {
             "{}<script src=\"https://js.hcaptcha.com/x.js\"></script>",
             "<div>".repeat(5_000)
         );
+        // Over the depth cap: the parse is refused, so no marker is found and nothing panics.
         let q = parts(&u, 200, &[], &deep);
+        assert_eq!(detect(&q, &signals(0)), None);
+        // Inside the cap the marker is found.
+        let shallow = format!(
+            "{}<script src=\"https://js.hcaptcha.com/x.js\"></script>",
+            "<div>".repeat(100)
+        );
+        let r0 = parts(&u, 200, &[], &shallow);
         assert_eq!(
-            detect(&q, &signals(0)),
+            detect(&r0, &signals(0)),
             Some(Detection::Captcha {
                 provider: "hcaptcha"
             })

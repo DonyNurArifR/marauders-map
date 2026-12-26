@@ -3,7 +3,9 @@
 //! The DOM is walked iteratively (ego-tree's `traverse` and `children`), so
 //! deep nesting does not recurse. Nothing here panics on hostile input.
 
-use scraper::{ElementRef, Html, Node};
+use scraper::{ElementRef, Node};
+
+use crate::dom::parse_bounded;
 
 use crate::types::{ResponseParts, Signals};
 
@@ -19,7 +21,9 @@ fn is_hidden_text_element(name: &str) -> bool {
 /// `parts`; the rest comes from the parsed document.
 #[must_use]
 pub fn measure(parts: &ResponseParts) -> Signals {
-    let doc = Html::parse_document(parts.body_text);
+    let Ok(doc) = parse_bounded(parts.body_text) else {
+        return over_limit_signals();
+    };
 
     let mut acc = Acc::default();
     // Explicit depth-first walk. An element is pushed a second time, as a
@@ -42,6 +46,10 @@ pub fn measure(parts: &ResponseParts) -> Signals {
             }
             Node::Element(_) => {
                 if let Some(el) = ElementRef::wrap(node) {
+                    // A template's content is inert (4.7): skip the subtree.
+                    if el.value().name() == "template" {
+                        continue;
+                    }
                     acc.open(&el);
                     stack.push((node, true));
                 }
@@ -67,6 +75,24 @@ pub fn measure(parts: &ResponseParts) -> Signals {
         php_markers: acc.php_markers,
         login_markers: parts.status == 200 && (acc.password_input || login_path),
         dom_nodes: acc.dom_nodes,
+    }
+}
+
+/// Signals for a body that breached a parse limit (fix round 1). Only
+/// `dom_nodes` is set, to `usize::MAX`, so the fetch step (4.5 step 8) returns
+/// `Error::Extraction`.
+fn over_limit_signals() -> Signals {
+    Signals {
+        visible_text_len: 0,
+        script_count: 0,
+        script_bytes: 0,
+        has_next_data: false,
+        has_nuxt_data: false,
+        has_sveltekit_data: false,
+        mount_point: false,
+        php_markers: false,
+        login_markers: false,
+        dom_nodes: usize::MAX,
     }
 }
 
@@ -366,6 +392,15 @@ mod tests {
     }
 
     #[test]
+    fn template_content_is_ignored() {
+        let body = "<template><script>x</script><input type=\"password\"></template><p>hi</p>";
+        let s = m(body);
+        assert_eq!(s.script_count, 0);
+        assert!(!s.login_markers);
+        assert_eq!(s.visible_text_len, 2);
+    }
+
+    #[test]
     fn dom_nodes_counts_elements() {
         // html, head, body, p, span: five elements.
         assert_eq!(m("<p><span>x</span></p>").dom_nodes, 5);
@@ -373,10 +408,15 @@ mod tests {
 
     #[test]
     fn deep_nesting_is_measured_without_recursion() {
+        // Depth 5000 is over the 512 cap (fix round 1): the walk is not run.
         let body = format!("{}<p>deep</p>", "<div>".repeat(5_000));
         let s = m(&body);
-        assert_eq!(s.visible_text_len, 4);
-        assert!(s.dom_nodes >= 5_000);
+        assert_eq!(s.dom_nodes, usize::MAX);
+        // A depth inside the cap is measured normally.
+        let shallow = format!("{}<p>deep</p>", "<div>".repeat(100));
+        let t = m(&shallow);
+        assert_eq!(t.visible_text_len, 4);
+        assert!(t.dom_nodes >= 100);
     }
 
     #[test]

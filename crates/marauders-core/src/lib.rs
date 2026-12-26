@@ -5,6 +5,7 @@
 mod challenge;
 mod classify;
 pub mod config;
+mod dom;
 pub mod error;
 pub mod guard;
 mod measure;
