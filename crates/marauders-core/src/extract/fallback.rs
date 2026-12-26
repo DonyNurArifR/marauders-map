@@ -188,7 +188,9 @@ fn signature_of(el: ElementRef<'_>, budget: &Budget) -> Result<Option<Learned>, 
         })
         .filter(|(_, value)| value.len() <= MAX_SIGNATURE_VALUE)
         .map(|(name, value)| (name.to_owned(), value.to_owned()));
-    let text_anchor = match el.prev_siblings().find_map(ElementRef::wrap) {
+    // The anchor is read from the same visible sibling the search skips to
+    // (see `prev_visible_sibling`), so a learned label is one the search finds.
+    let text_anchor = match prev_visible_sibling(el) {
         Some(prev) => short_text(prev, budget)?,
         None => None,
     };
@@ -342,6 +344,14 @@ fn next_visible_sibling(el: ElementRef<'_>) -> Option<ElementRef<'_>> {
 
 fn is_skipped_sibling(el: ElementRef<'_>) -> bool {
     matches!(el.value().name(), "script" | "style" | "template" | "br") || is_dropped(el)
+}
+
+/// The previous element sibling that is not skipped: the mirror of
+/// [`next_visible_sibling`], used when learning the anchor.
+fn prev_visible_sibling(el: ElementRef<'_>) -> Option<ElementRef<'_>> {
+    el.prev_siblings()
+        .filter_map(ElementRef::wrap)
+        .find(|sib| !is_skipped_sibling(*sib))
 }
 
 /// The next visible sibling of the one unique visible element whose own text
@@ -765,5 +775,27 @@ mod tests {
         assert_eq!(saves.len(), 1);
         assert!(saves[0].0.contains_key("title"), "{:?}", saves[0]);
         assert!(saves[0].0.contains_key("price"), "{:?}", saves[0]);
+    }
+
+    #[test]
+    fn anchor_learned_from_visible_sibling() {
+        // The hidden span sits between the label and the value. The search
+        // skips it, so the learned anchor must be the label, not "old".
+        let store = MemStore::default();
+        let mut spec = price_schema(Some("Price:")).fields.remove(0);
+        spec.selector = Selector::Css(".v".to_owned());
+        let schema = Schema {
+            name: "product".to_owned(),
+            fields: vec![spec],
+        };
+        let first =
+            r#"<div><b>Price:</b><span hidden>old</span><span class="v">19.99</span></div>"#;
+        let (out, _) = extract_with_warnings(first, &url(), &schema, Some(&store)).unwrap();
+        assert_eq!(out.fields.get("price"), Some(&serde_json::json!(19.99)));
+        let renamed =
+            r#"<div><b>Price:</b><span hidden>old</span><span class="cost">19.99</span></div>"#;
+        let (out, _) = extract_with_warnings(renamed, &url(), &schema, Some(&store)).unwrap();
+        assert_eq!(out.fallback_used, vec!["price".to_owned()]);
+        assert_eq!(out.fields.get("price"), Some(&serde_json::json!(19.99)));
     }
 }
