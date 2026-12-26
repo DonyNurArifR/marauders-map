@@ -28,6 +28,7 @@ use tokio::time::Instant;
 use tracing::Instrument;
 use url::Url;
 
+use crate::cache;
 use crate::classify::classify;
 use crate::config::Config;
 use crate::crawl::HostGate;
@@ -39,7 +40,9 @@ use crate::measure::measure;
 use crate::normalize::normalize;
 use crate::plan::plan;
 use crate::runtime;
-use crate::types::{FetchPlan, FetchResult, ResponseParts, SiteKind, SkipReason, StopReason};
+use crate::types::{
+    CacheEntry, FetchPlan, FetchResult, ResponseParts, SiteKind, SkipReason, StopReason,
+};
 
 /// Media types that are read as pages (4.5 step 6).
 const SUPPORTED_MEDIA: [&str; 3] = ["text/html", "application/xhtml+xml", "application/json"];
@@ -239,6 +242,12 @@ async fn fetch_mode(
         Ok(found) => found,
         Err(_) => Err(deadline.expired()),
     };
+    if mode == Mode::Page
+        && let Ok(fetched) = &result
+        && let Some(entry) = cacheable(fetched)
+    {
+        cache::store(&guard.cfg, &fetched.result.url, entry).await;
+    }
     if let Ok(found) = &result {
         span.record("status", found.result.status);
         span.record("kind", tracing::field::debug(&found.result.kind));
@@ -273,6 +282,13 @@ async fn fetch_inner(
         // here, before the slot wait and before any request (4.8.2).
         if let Some(refused) = refusal(gate, &request_url, &current, &warnings) {
             return Ok(refused);
+        }
+        // Step 2 (4.5): a fresh cache hit on the first hop sends nothing.
+        if redirects == 0
+            && mode == Mode::Page
+            && let Some(hit) = serve_cached(guard, pause, &request_url, deadline, &warnings).await?
+        {
+            return Ok(hit);
         }
         let slot = limits::acquire(&current, cfg.per_host_concurrency).await?;
         let decision = check_with_retries(guard, pause, &current, deadline).await?;
@@ -465,6 +481,89 @@ fn refusal(
         warnings.to_vec(),
     );
     Some(stopped(result, current))
+}
+
+/// Step 2 (4.5): a fresh cache hit. The hit sends nothing, but SSRF and robots
+/// still apply (reviewer rule), so they run again here. `None` on a miss or
+/// when the stored page no longer plans as `UseHttp`.
+async fn serve_cached(
+    guard: &RunGuard,
+    pause: &dyn Pause,
+    request_url: &Url,
+    deadline: Deadline,
+    warnings: &[String],
+) -> Result<Option<Fetched>, Error> {
+    let Some(entry) = cache::lookup(&guard.cfg, request_url).await else {
+        return Ok(None);
+    };
+    let decision = check_with_retries(guard, pause, request_url, deadline).await?;
+    let mut warnings = warnings.to_vec();
+    merge(&mut warnings, decision.warnings);
+    if let Some(reason) = decision.stop {
+        let result = stop_result(request_url, request_url, 0, Vec::new(), reason, warnings);
+        return Ok(Some(stopped(result, request_url)));
+    }
+    Ok(from_entry(request_url, entry, warnings).map(plain))
+}
+
+/// A stored page as a result: kind and plan recomputed from the stored
+/// response (G48). `None` unless the plan is `UseHttp`.
+fn from_entry(url: &Url, entry: CacheEntry, warnings: Vec<String>) -> Option<FetchResult> {
+    let media = header_of(&entry.headers, "content-type")
+        .map_or_else(|| "text/html".to_owned(), decode::media_type);
+    let (kind, page_plan) = {
+        let parts = ResponseParts {
+            url,
+            status: entry.status,
+            headers: &entry.headers,
+            body_text: &entry.body,
+            content_type: Some(&media),
+        };
+        let signals = measure(&parts);
+        let kind = classify(&parts, &signals);
+        (kind, plan(kind, &parts, &signals, false))
+    };
+    if !matches!(page_plan, FetchPlan::UseHttp) {
+        return None;
+    }
+    Some(FetchResult {
+        url: url.clone(),
+        final_url: url.clone(),
+        status: entry.status,
+        headers: entry.headers,
+        body: Some(entry.body),
+        kind,
+        plan: page_plan,
+        fetched_at: entry.stored_at,
+        from_cache: true,
+        warnings,
+    })
+}
+
+/// The entry to store for a result (4.5 step 10, 4.15): a 2xx `UseHttp` page
+/// fetched from the network, not redirected, with no `Set-Cookie` header.
+/// Stops, skips and errors are never stored.
+fn cacheable(fetched: &Fetched) -> Option<CacheEntry> {
+    let result = &fetched.result;
+    if fetched.stop_hop.is_some() || result.from_cache || result.url != result.final_url {
+        return None;
+    }
+    if !(200..300).contains(&result.status) || !matches!(result.plan, FetchPlan::UseHttp) {
+        return None;
+    }
+    if result
+        .headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("set-cookie"))
+    {
+        return None;
+    }
+    Some(CacheEntry {
+        status: result.status,
+        headers: result.headers.clone(),
+        body: result.body.clone()?,
+        stored_at: result.fetched_at,
+    })
 }
 
 /// What a send returns: a response whose body was read because it is a page,
