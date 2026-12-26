@@ -31,7 +31,7 @@ use url::Url;
 use crate::cache;
 use crate::classify::classify;
 use crate::config::Config;
-use crate::crawl::HostGate;
+use crate::crawl::{HostGate, is_host_stop};
 use crate::error::Error;
 use crate::guard::pinning::{BoxFuture, GetRequest, Head, RawResponse, read_capped};
 use crate::guard::{Decision, RunGuard, effective_delay};
@@ -94,6 +94,43 @@ fn plain(result: FetchResult) -> Fetched {
         raw: None,
         stop_hop: None,
     }
+}
+
+/// A stop at `hop` whose host is recorded in `gate` before the caller releases
+/// the host's slot, so no request queued behind it can be sent (fix round 1).
+fn stop_at(gate: &HostGate, result: FetchResult, hop: &Url) -> Fetched {
+    if let FetchPlan::StopAndReport { reason } = &result.plan
+        && is_host_stop(reason)
+        && let Some(host) = hop.host_str()
+    {
+        gate.insert(host, reason.clone());
+    }
+    stopped(result, hop)
+}
+
+/// A 401 on a page request: a login wall that ends the host (D-105).
+fn login_stop(
+    gate: &HostGate,
+    request_url: &Url,
+    current: &Url,
+    head: Head,
+    warnings: Vec<String>,
+) -> Fetched {
+    let Head {
+        status,
+        headers,
+        body,
+    } = head;
+    drop(body);
+    let result = stop_result(
+        request_url,
+        current,
+        status,
+        headers,
+        StopReason::LoginWall,
+        warnings,
+    );
+    stop_at(gate, result, current)
 }
 
 /// A stop result, with the hop where it happened.
@@ -286,7 +323,8 @@ async fn fetch_inner(
         // Step 2 (4.5): a fresh cache hit on the first hop sends nothing.
         if redirects == 0
             && mode == Mode::Page
-            && let Some(hit) = serve_cached(guard, pause, &request_url, deadline, &warnings).await?
+            && let Some(hit) =
+                serve_cached(guard, pause, gate, &request_url, deadline, &warnings).await?
         {
             return Ok(hit);
         }
@@ -297,7 +335,8 @@ async fn fetch_inner(
             let (final_url, status, headers) = previous
                 .take()
                 .unwrap_or_else(|| (current.clone(), 0, Vec::new()));
-            return Ok(stopped(
+            return Ok(stop_at(
+                gate,
                 stop_result(&request_url, &final_url, status, headers, reason, warnings),
                 &current,
             ));
@@ -318,16 +357,22 @@ async fn fetch_inner(
                 if mode == Mode::Raw {
                     return raw_body(&request_url, &current, resp, warnings, cfg.max_body_bytes);
                 }
-                return page_body(&request_url, &current, resp, warnings, cfg)
-                    .await
-                    .map(plain);
+                let result = page_body(&request_url, &current, resp, warnings, cfg).await?;
+                if matches!(result.plan, FetchPlan::StopAndReport { .. }) {
+                    return Ok(stop_at(gate, result, &current));
+                }
+                return Ok(plain(result));
             }
             Arrived::Head(head) => head,
         };
         if is_stop(&current, &head) {
-            return stop_response(&request_url, &current, head, warnings, cfg.max_dom_nodes)
-                .await
-                .map(|result| stopped(result, &current));
+            let result =
+                stop_response(&request_url, &current, head, warnings, cfg.max_dom_nodes).await?;
+            return Ok(stop_at(gate, result, &current));
+        }
+        // 401 is a login wall for a page crawl (conservative ruling, D-105).
+        if mode == Mode::Page && head.status == 401 {
+            return Ok(login_stop(gate, &request_url, &current, head, warnings));
         }
         if let Some(location) = redirect_location(&head) {
             // A redirect body is never read (I5).
@@ -338,17 +383,9 @@ async fn fetch_inner(
             } = head;
             drop(body);
             if redirects >= cfg.max_redirects {
-                return Ok(stopped(
-                    stop_result(
-                        &request_url,
-                        &current,
-                        status,
-                        headers,
-                        StopReason::RedirectLimit,
-                        warnings,
-                    ),
-                    &current,
-                ));
+                let reason = StopReason::RedirectLimit;
+                let result = stop_result(&request_url, &current, status, headers, reason, warnings);
+                return Ok(stop_at(gate, result, &current));
             }
             let joined = current
                 .join(&location)
@@ -489,6 +526,7 @@ fn refusal(
 async fn serve_cached(
     guard: &RunGuard,
     pause: &dyn Pause,
+    gate: &HostGate,
     request_url: &Url,
     deadline: Deadline,
     warnings: &[String],
@@ -501,7 +539,7 @@ async fn serve_cached(
     merge(&mut warnings, decision.warnings);
     if let Some(reason) = decision.stop {
         let result = stop_result(request_url, request_url, 0, Vec::new(), reason, warnings);
-        return Ok(Some(stopped(result, request_url)));
+        return Ok(Some(stop_at(gate, result, request_url)));
     }
     Ok(from_entry(request_url, entry, warnings).map(plain))
 }
@@ -558,6 +596,7 @@ fn cacheable(fetched: &Fetched) -> Option<CacheEntry> {
     {
         return None;
     }
+
     Some(CacheEntry {
         status: result.status,
         headers: result.headers.clone(),
@@ -852,6 +891,13 @@ async fn send_with_retries(
             Err(Error::Network(_)) => backoff(cfg.retry_backoff, attempt),
             _ => return settle(result),
         };
+        // Retry-After (4.22) delays the whole host, not only this request.
+        if let Ok(Attempt::Retry(head)) = &result
+            && head.status == 503
+            && head.header("retry-after").is_some()
+        {
+            limits::defer(url, Instant::now() + delay);
+        }
         if attempt >= allowed || !deadline.allows_sleep(delay, cfg.connect_timeout) {
             return settle(result);
         }
@@ -875,7 +921,8 @@ async fn arrive(url: &Url, head: Head, cfg: &Config, mode: Mode) -> Result<Attem
         return Ok(Attempt::Retry(head));
     }
     let unsupported = mode == Mode::Page && !media_supported(&head);
-    if is_stop(url, &head) || redirect_location(&head).is_some() || unsupported {
+    let login = mode == Mode::Page && head.status == 401;
+    if is_stop(url, &head) || redirect_location(&head).is_some() || unsupported || login {
         return Ok(Attempt::Done(Arrived::Head(head)));
     }
     let resp = read_capped(head, cfg.max_body_bytes).await?;

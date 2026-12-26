@@ -1,5 +1,5 @@
-//! Crawl (PLAN 4.10, 4.21): the frontier loop on the shared runtime, bounded
-//! concurrency, and the stream of results. Link discovery, scope and sitemaps
+//! Crawl (PLAN 4.10, 4.21): the frontier loop on the shared runtime, per-host
+//! scheduling, and the stream of results. Link discovery, scope and sitemaps
 //! are in the submodules.
 
 mod frontier;
@@ -15,18 +15,20 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use tokio::sync::mpsc;
-use tokio::task::{JoinHandle, JoinSet};
+use tokio::task::{Id, JoinHandle, JoinSet};
 use tokio::time::Instant;
 use url::Url;
 
-use frontier::Frontier;
+use frontier::{Frontier, host_key};
 
 use crate::config::Config;
 use crate::crawl::links::extract_links;
 use crate::crawl::scope::in_scope;
+use crate::crawl::sitemap::read_gated;
 use crate::error::Error;
 use crate::fetch::{Pause, TokioPause, fetch_gated, log_run_warnings};
 use crate::guard::RunGuard;
+use crate::limits;
 use crate::normalize::normalize;
 use crate::runtime;
 use crate::types::{CrawlError, FetchPlan, FetchResult, Link, LinkKind, StopReason};
@@ -34,8 +36,10 @@ use crate::types::{CrawlError, FetchPlan, FetchResult, Link, LinkKind, StopReaso
 /// Items buffered between the crawl loop and the consumer (4.21).
 const CHANNEL_CAPACITY: usize = 64;
 /// Requests in flight at once across all hosts. Per-host limits are applied
-/// by the fetch pipeline.
+/// by the scheduler and the fetch pipeline.
 const MAX_IN_FLIGHT: usize = 32;
+/// How often a waiting frontier re-checks host spacing and Retry-After.
+const POLL: Duration = Duration::from_millis(5);
 
 /// One item of a crawl: a page result or a failure (4.10.5).
 pub type CrawlItem = Result<FetchResult, CrawlError>;
@@ -60,8 +64,8 @@ pub struct CrawlSummary {
     pub from_cache: usize,
     /// Time from the start of the crawl to the end of the stream.
     pub elapsed: Duration,
-    /// Link candidates offered to the frontier, seeds included. A URL seen
-    /// again is not counted again.
+    /// Link candidates offered to the frontier, seeds and sitemap URLs
+    /// included. A URL seen again is not counted again.
     pub urls_discovered: usize,
     /// Candidates dropped because they are out of scope.
     pub urls_dropped_by_scope: usize,
@@ -91,9 +95,9 @@ impl CrawlSummary {
     }
 }
 
-/// Hosts stopped in one run, with the reason (4.8.2, 4.10). A host stopped by
-/// a 429, 403, login wall, challenge, server error or SSRF refusal gets no
-/// further requests in the run. The first reason is kept.
+/// Hosts stopped in one run, with the reason (4.8.2, 4.10). Written by the
+/// fetch pipeline at the moment of the stop, while the host's slot is held.
+/// The first reason per host is kept.
 #[derive(Default)]
 pub(crate) struct HostGate {
     stopped: Mutex<HashMap<String, StopReason>>,
@@ -113,6 +117,15 @@ impl HostGate {
     pub(crate) fn insert(&self, host: &str, reason: StopReason) {
         lock(&self.stopped).entry(host.to_owned()).or_insert(reason);
     }
+}
+
+/// Stops that end a host's requests for the run. A robots disallow applies to
+/// one path, and a redirect limit to one chain, so neither stops the host.
+pub(crate) fn is_host_stop(reason: &StopReason) -> bool {
+    !matches!(
+        reason,
+        StopReason::RobotsDisallowed | StopReason::RedirectLimit
+    )
 }
 
 /// A crawl in progress (PLAN 4.10). Iterate it for results, in completion
@@ -240,19 +253,20 @@ struct Done {
     links: Vec<Link>,
 }
 
-/// The frontier loop (PLAN 4.10.1, 4.21). Runs on the shared runtime.
+/// The crawl loop (PLAN 4.10.1, 4.21). Runs on the shared runtime.
 async fn run(shared: Shared, seeds: Vec<Url>, tx: mpsc::Sender<CrawlItem>) -> CrawlSummary {
     let started = Instant::now();
     let mut summary = CrawlSummary::default();
     if let Some(origin) = seeds.first().cloned() {
-        let cfg = &shared.guard.cfg;
+        let cfg = shared.guard.cfg.clone();
+        // A limit too large for the clock means no deadline.
+        let until = Instant::now().checked_add(cfg.max_crawl_duration);
         let mut frontier = Frontier::new(
             origin.clone(),
             cfg.follow_scope,
             cfg.max_depth,
             cfg.max_pages,
         );
-        let limit = cfg.max_crawl_duration;
         drive(
             &shared,
             Arc::new(origin),
@@ -260,7 +274,7 @@ async fn run(shared: Shared, seeds: Vec<Url>, tx: mpsc::Sender<CrawlItem>) -> Cr
             &tx,
             &mut frontier,
             &mut summary,
-            limit,
+            until,
         )
         .await;
         let (discovered, by_scope, by_limit) = frontier.counts();
@@ -272,10 +286,37 @@ async fn run(shared: Shared, seeds: Vec<Url>, tx: mpsc::Sender<CrawlItem>) -> Cr
     summary
 }
 
-/// Seeds the frontier, then dispatches and joins until the frontier is empty,
-/// the consumer is gone, or the crawl time limit passes. At most
-/// `MAX_IN_FLIGHT` tasks exist at once. Finished tasks wait in the `JoinSet`
-/// while the channel is full, so memory stays bounded.
+/// `true` while the crawl time limit has not passed.
+fn before(until: Option<Instant>) -> bool {
+    until.is_none_or(|until| Instant::now() < until)
+}
+
+/// Sends one item, bounded by the crawl time limit (item 3): a slow consumer
+/// cannot extend the crawl. `false` when the consumer is gone or time is up.
+async fn send(tx: &mpsc::Sender<CrawlItem>, item: CrawlItem, until: Option<Instant>) -> bool {
+    match until {
+        Some(until) => matches!(
+            tokio::time::timeout_at(until, tx.send(item)).await,
+            Ok(Ok(()))
+        ),
+        None => tx.send(item).await.is_ok(),
+    }
+}
+
+/// `true` when a request to `url`'s host may be dispatched now: fewer than
+/// `cap` requests of this crawl are in flight to the host, and the registry
+/// allows the host's next start (spacing and Retry-After, 4.22).
+fn host_ready(url: &Url, in_flight: &HashMap<String, usize>, cap: usize, now: Instant) -> bool {
+    let busy = in_flight.get(&host_key(url)).copied().unwrap_or(0);
+    busy < cap && limits::next_start(url).is_none_or(|next| next <= now)
+}
+
+/// Seeds the frontier (seeds, then sitemap URLs when `sitemaps` is set), then
+/// dispatches per host and joins until the frontier is empty, the consumer is
+/// gone, or the crawl time limit passes. A request is dispatched only when its
+/// host has a free slot and its spacing allows, so queued work never burns the
+/// request deadline in a wait (fix round 1, item 2). At most `MAX_IN_FLIGHT`
+/// tasks exist at once.
 async fn drive(
     shared: &Shared,
     origin: Arc<Url>,
@@ -283,8 +324,108 @@ async fn drive(
     tx: &mpsc::Sender<CrawlItem>,
     frontier: &mut Frontier,
     summary: &mut CrawlSummary,
-    time_limit: Duration,
+    until: Option<Instant>,
 ) {
+    if !seed(shared, &origin, seeds, tx, frontier, summary, until).await {
+        return;
+    }
+    let cap = usize::from(shared.guard.cfg.per_host_concurrency.max(1));
+    let mut tasks: JoinSet<Done> = JoinSet::new();
+    let mut task_hosts: HashMap<Id, String> = HashMap::new();
+    let mut in_flight: HashMap<String, usize> = HashMap::new();
+    loop {
+        while tasks.len() < MAX_IN_FLIGHT && before(until) {
+            let now = Instant::now();
+            let busy = &in_flight;
+            let Some((url, depth)) = frontier.pop_ready(|url| host_ready(url, busy, cap, now))
+            else {
+                break;
+            };
+            let host = host_key(&url);
+            *in_flight.entry(host.clone()).or_insert(0) += 1;
+            let task_shared = shared.clone();
+            let task_origin = Arc::clone(&origin);
+            let handle = tasks.spawn(async move {
+                let (depth, item, links) = process(&task_shared, &task_origin, url, depth).await;
+                Done { depth, item, links }
+            });
+            task_hosts.insert(handle.id(), host);
+        }
+        if tasks.is_empty() {
+            if !frontier.has_pending() {
+                return;
+            }
+            // Work waits on host spacing or Retry-After: check again shortly.
+            let nap = until.map_or(POLL, |until| {
+                POLL.min(until.saturating_duration_since(Instant::now()))
+            });
+            if nap.is_zero() {
+                tracing::warn!("crawl time limit reached; no further requests");
+                return;
+            }
+            tokio::time::sleep(nap).await;
+            continue;
+        }
+        let wake = if frontier.has_pending() {
+            Some(Instant::now() + POLL)
+        } else {
+            None
+        };
+        let joined = match (wake, until) {
+            (None, None) => tasks.join_next_with_id().await,
+            (wake, until) => {
+                let at = match (wake, until) {
+                    (Some(w), Some(u)) => w.min(u),
+                    (Some(w), None) => w,
+                    (None, Some(u)) => u,
+                    (None, None) => Instant::now(),
+                };
+                if let Ok(joined) = tokio::time::timeout_at(at, tasks.join_next_with_id()).await {
+                    joined
+                } else {
+                    if !before(until) {
+                        tracing::warn!("crawl time limit reached; no further requests");
+                        return;
+                    }
+                    continue;
+                }
+            }
+        };
+        let Some(joined) = joined else {
+            return;
+        };
+        let (id, done) = match joined {
+            Ok((id, done)) => (id, Some(done)),
+            Err(error) => (error.id(), None),
+        };
+        if let Some(host) = task_hosts.remove(&id) {
+            release(&mut in_flight, &host);
+        }
+        let Some(done) = done else {
+            tracing::warn!("crawl task ended unexpectedly; its page is not reported");
+            continue;
+        };
+        for link in done.links {
+            frontier.offer(link.url, done.depth.saturating_add(1));
+        }
+        summary.record(&done.item);
+        if !send(tx, done.item, until).await {
+            return;
+        }
+    }
+}
+
+/// Offers the seeds (invalid ones are error items), then the sitemap URLs when
+/// `sitemaps` is set. `false` when the consumer is gone or time is up.
+async fn seed(
+    shared: &Shared,
+    origin: &Arc<Url>,
+    seeds: Vec<Url>,
+    tx: &mpsc::Sender<CrawlItem>,
+    frontier: &mut Frontier,
+    summary: &mut CrawlSummary,
+    until: Option<Instant>,
+) -> bool {
     for seed in seeds {
         match normalize(seed.as_str()) {
             Ok(url) => {
@@ -293,89 +434,81 @@ async fn drive(
             Err(error) => {
                 let item = Err(CrawlError { url: seed, error });
                 summary.record(&item);
-                if tx.send(item).await.is_err() {
-                    return;
+                if !send(tx, item, until).await {
+                    return false;
                 }
             }
         }
     }
-    let mut tasks: JoinSet<Done> = JoinSet::new();
-    // A limit too large to add to the clock means no deadline.
-    let until = Instant::now().checked_add(time_limit);
-    loop {
-        while tasks.len() < MAX_IN_FLIGHT {
-            let Some((url, depth)) = frontier.pop() else {
-                break;
-            };
-            let shared = shared.clone();
-            let origin = Arc::clone(&origin);
-            tasks.spawn(async move { process(&shared, &origin, url, depth).await });
+    if shared.guard.cfg.sitemaps {
+        seed_from_sitemaps(shared, origin, frontier, until).await;
+    }
+    true
+}
+
+/// Frees one in-flight slot of `host` in the loop's count.
+fn release(in_flight: &mut HashMap<String, usize>, host: &str) {
+    if let Some(count) = in_flight.get_mut(host) {
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            in_flight.remove(host);
         }
-        if tasks.is_empty() {
-            return;
-        }
-        let joined = if let Some(until) = until {
-            if let Ok(joined) = tokio::time::timeout_at(until, tasks.join_next()).await {
-                joined
-            } else {
-                tracing::warn!("crawl time limit reached; no further requests");
-                return;
-            }
+    }
+}
+
+/// Reads `sitemap.xml` of the origin through the pipeline (4.8.2), under the
+/// crawl time limit. Its URLs are offered to the frontier as depth 0; scope,
+/// `max_pages` and host stops apply as for any URL.
+async fn seed_from_sitemaps(
+    shared: &Shared,
+    origin: &Url,
+    frontier: &mut Frontier,
+    until: Option<Instant>,
+) {
+    let Ok(sitemap) = origin.join("/sitemap.xml") else {
+        return;
+    };
+    let scope = shared.guard.cfg.follow_scope;
+    let seeds = [sitemap];
+    let reading = read_gated(
+        &shared.guard,
+        shared.pause.as_ref(),
+        origin,
+        &seeds,
+        scope,
+        &shared.gate,
+    );
+    let report = if let Some(until) = until {
+        if let Ok(report) = tokio::time::timeout_at(until, reading).await {
+            report
         } else {
-            tasks.join_next().await
-        };
-        let Some(joined) = joined else {
-            return;
-        };
-        let Ok(done) = joined else {
-            tracing::warn!("crawl task ended unexpectedly; its page is not reported");
-            continue;
-        };
-        for link in done.links {
-            frontier.offer(link.url, done.depth.saturating_add(1));
-        }
-        summary.record(&done.item);
-        if tx.send(done.item).await.is_err() {
+            tracing::warn!("sitemap read stopped by the crawl time limit");
             return;
         }
+    } else {
+        reading.await
+    };
+    for url in report.urls {
+        frontier.offer(url, 0);
     }
 }
 
 /// One URL: a gated fetch through the pipeline, then links if the page is
-/// usable. A host stop is recorded in the gate before the loop dispatches
-/// anything else.
-async fn process(shared: &Shared, origin: &Url, url: Url, depth: u16) -> Done {
+/// usable. Host stops are recorded in the gate by the fetch pipeline.
+async fn process(
+    shared: &Shared,
+    origin: &Url,
+    url: Url,
+    depth: u16,
+) -> (u16, CrawlItem, Vec<Link>) {
     let fetched = fetch_gated(&shared.guard, shared.pause.as_ref(), &url, &shared.gate).await;
     match fetched {
-        Err(error) => Done {
-            depth,
-            item: Err(CrawlError { url, error }),
-            links: Vec::new(),
-        },
+        Err(error) => (depth, Err(CrawlError { url, error }), Vec::new()),
         Ok(fetched) => {
-            if let FetchPlan::StopAndReport { reason } = &fetched.result.plan
-                && is_host_stop(reason)
-                && let Some(host) = fetched.stop_hop.as_ref().and_then(Url::host_str)
-            {
-                shared.gate.insert(host, reason.clone());
-            }
             let links = links_of(&shared.guard, origin, &fetched.result).await;
-            Done {
-                depth,
-                item: Ok(fetched.result),
-                links,
-            }
+            (depth, Ok(fetched.result), links)
         }
     }
-}
-
-/// Stops that end a host's requests for the run. A robots disallow applies to
-/// one path, and a redirect limit to one chain, so neither stops the host.
-fn is_host_stop(reason: &StopReason) -> bool {
-    !matches!(
-        reason,
-        StopReason::RobotsDisallowed | StopReason::RedirectLimit
-    )
 }
 
 /// Links of a page (4.10.2), only for a `UseHttp` page whose final URL is in

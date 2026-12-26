@@ -15,10 +15,14 @@ use super::{CrawlItem, CrawlSummary, HostGate, crawl_with};
 use crate::config::{Config, ConfigBuilder, RobotsMode, Scope};
 use crate::error::Error;
 use crate::fetch::TokioPause;
+use crate::fetch::fetch_gated;
 use crate::guard::RunGuard;
 use crate::guard::pinning::{BoxFuture, GetRequest, Head, Transport};
 use crate::resolver::Resolver;
+use crate::runtime;
+use crate::runtime::block_on;
 use crate::test_support::FakeTransport;
+use crate::types::FetchResult;
 use crate::types::{FetchPlan, StopReason};
 
 const HTML: &[(&str, &str)] = &[("content-type", "text/html; charset=utf-8")];
@@ -395,63 +399,6 @@ fn scope_applies_to_final_url() {
 }
 
 #[test]
-fn stopped_host_gets_no_request() {
-    let fake = Arc::new(FakeTransport::default());
-    page(&fake, "https://gated-seed.test/", &[]);
-    let gate = Arc::new(HostGate::default());
-    gate.insert(
-        "gated-seed.test",
-        StopReason::RateLimited {
-            retry_after_secs: None,
-        },
-    );
-    let (items, _) = run(
-        cfg(),
-        Arc::clone(&fake) as Arc<dyn Transport>,
-        &["https://gated-seed.test/"],
-        gate,
-    );
-    assert!(
-        sent_urls(&fake).is_empty(),
-        "a stopped host gets no request"
-    );
-    assert_eq!(items.len(), 1);
-    assert!(matches!(
-        items[0].as_ref().map(|r| &r.plan),
-        Ok(FetchPlan::StopAndReport { .. })
-    ));
-}
-
-#[test]
-fn redirect_into_stopped_host_refused() {
-    let fake = Arc::new(FakeTransport::default());
-    fake.reply(
-        "https://gate-redirect.test/x",
-        302,
-        &[("location", "https://gated-target.test/y")],
-        b"",
-    );
-    page(&fake, "https://gated-target.test/y", &[]);
-    let gate = Arc::new(HostGate::default());
-    gate.insert("gated-target.test", StopReason::Forbidden);
-    let (items, _) = run(
-        cfg(),
-        Arc::clone(&fake) as Arc<dyn Transport>,
-        &["https://gate-redirect.test/x"],
-        gate,
-    );
-    assert_eq!(items.len(), 1);
-    let sent = sent_urls(&fake);
-    assert_eq!(sent, vec!["https://gate-redirect.test/x".to_owned()]);
-    assert!(matches!(
-        items[0].as_ref().map(|r| &r.plan),
-        Ok(FetchPlan::StopAndReport {
-            reason: StopReason::Forbidden
-        })
-    ));
-}
-
-#[test]
 fn dropping_stream_cancels_work() {
     let fake = Arc::new(FakeTransport::default());
     let kids: Vec<String> = (0..40).map(|i| format!("/x{i}")).collect();
@@ -519,4 +466,345 @@ fn frontier_limits_depth_and_scope() {
     assert_eq!(frontier.offer(outside, 1), Offer::OutOfScope);
     assert_eq!(frontier.offer(inside.clone(), 1), Offer::Enqueued);
     assert_eq!(frontier.offer(inside, 1), Offer::Known);
+}
+
+/// One fetch through the gated pipeline, sequentially, with real responses.
+fn fetch_one(guard: &RunGuard, gate: &HostGate, url: &str) -> FetchResult {
+    let url = Url::parse(url).unwrap();
+    block_on(fetch_gated(guard, &TokioPause, &url, gate))
+        .unwrap()
+        .unwrap()
+        .result
+}
+
+fn guard_for(builder: ConfigBuilder, transport: &Arc<FakeTransport>) -> RunGuard {
+    RunGuard::new(
+        builder.build().unwrap(),
+        Arc::new(AnyPublic),
+        Arc::clone(transport) as Arc<dyn Transport>,
+    )
+}
+
+const LOGIN_PAGE: &[u8] =
+    b"<html><body><form><input type=\"password\" name=\"pw\"></form></body></html>";
+
+#[test]
+fn stopped_host_gets_no_request() {
+    // A real 429 on one URL ends the host; the next URL of that host is refused.
+    let fake = Arc::new(FakeTransport::default());
+    fake.reply(
+        "https://gated-seed.test/a",
+        429,
+        &[("retry-after", "30")],
+        b"slow",
+    );
+    fake.reply("https://gated-seed.test/b", 200, HTML, &html(&[]));
+    let guard = guard_for(cfg(), &fake);
+    let gate = HostGate::default();
+    let first = fetch_one(&guard, &gate, "https://gated-seed.test/a");
+    assert!(matches!(first.plan, FetchPlan::StopAndReport { .. }));
+    let second = fetch_one(&guard, &gate, "https://gated-seed.test/b");
+    assert!(matches!(
+        second.plan,
+        FetchPlan::StopAndReport {
+            reason: StopReason::RateLimited { .. }
+        }
+    ));
+    assert_eq!(
+        sent_urls(&fake),
+        vec!["https://gated-seed.test/a".to_owned()]
+    );
+}
+
+#[test]
+fn redirect_into_stopped_host_refused() {
+    // A real 403 stops the target host; a redirect into it is refused at that hop.
+    let fake = Arc::new(FakeTransport::default());
+    fake.reply("https://gated-target.test/first", 403, &[], b"no");
+    fake.reply(
+        "https://gate-redirect.test/x",
+        302,
+        &[("location", "https://gated-target.test/y")],
+        b"",
+    );
+    page(&fake, "https://gated-target.test/y", &[]);
+    let guard = guard_for(cfg(), &fake);
+    let gate = HostGate::default();
+    fetch_one(&guard, &gate, "https://gated-target.test/first");
+    let hop = fetch_one(&guard, &gate, "https://gate-redirect.test/x");
+    assert!(matches!(
+        hop.plan,
+        FetchPlan::StopAndReport {
+            reason: StopReason::Forbidden
+        }
+    ));
+    let sent = sent_urls(&fake);
+    assert!(
+        !sent.iter().any(|u| u.ends_with("/y")),
+        "redirect target must not be sent: {sent:?}"
+    );
+}
+
+#[test]
+fn body_detected_stop_ends_host_concurrency_one() {
+    // A login page is a stop found in the body. Its host gets nothing more.
+    let fake = Arc::new(FakeTransport::default());
+    page(&fake, "https://login-host.test/", &["/login", "/next"]);
+    fake.reply("https://login-host.test/login", 200, HTML, LOGIN_PAGE);
+    page(&fake, "https://login-host.test/next", &[]);
+    let (items, summary) = run(
+        cfg().per_host_concurrency(1),
+        Arc::clone(&fake) as Arc<dyn Transport>,
+        &["https://login-host.test/"],
+        Arc::new(HostGate::default()),
+    );
+    let sent = sent_urls(&fake);
+    assert!(
+        !sent.iter().any(|u| u.ends_with("/next")),
+        "host must be ended by the login wall: {sent:?}"
+    );
+    assert_eq!(items.len(), 3);
+    assert_eq!(summary.pages_stopped.get("LoginWall"), Some(&2));
+}
+
+#[test]
+fn body_detected_stop_limits_sends_concurrency_two() {
+    // With two slots, requests already started may finish; none start after the stop.
+    let fake = Arc::new(FakeTransport::default());
+    let kids = ["/login", "/a", "/b", "/c", "/d"];
+    page(&fake, "https://login-two.test/", &kids);
+    fake.reply("https://login-two.test/login", 200, HTML, LOGIN_PAGE);
+    for kid in ["/a", "/b", "/c", "/d"] {
+        page(&fake, &format!("https://login-two.test{kid}"), &[]);
+    }
+    let probe = Arc::new(Probe::new(Arc::clone(&fake), Duration::from_millis(30)));
+    let (items, _) = run(
+        cfg().per_host_concurrency(2),
+        Arc::clone(&probe) as Arc<dyn Transport>,
+        &["https://login-two.test/"],
+        Arc::new(HostGate::default()),
+    );
+    assert_eq!(items.len(), 6);
+    let sent = probe.requests();
+    assert!(
+        sent <= 3,
+        "root plus at most two in flight before the stop, sent {sent}"
+    );
+}
+
+#[test]
+fn unauthorized_401_ends_host() {
+    // A 401 ends the host in a crawl, reported as a login wall.
+    let fake = Arc::new(FakeTransport::default());
+    page(&fake, "https://auth-host.test/", &["/locked", "/open"]);
+    fake.reply(
+        "https://auth-host.test/locked",
+        401,
+        &[("www-authenticate", "Basic")],
+        b"no",
+    );
+    page(&fake, "https://auth-host.test/open", &[]);
+    let (items, summary) = run(
+        cfg().per_host_concurrency(1),
+        Arc::clone(&fake) as Arc<dyn Transport>,
+        &["https://auth-host.test/"],
+        Arc::new(HostGate::default()),
+    );
+    assert_eq!(items.len(), 3);
+    assert_eq!(summary.pages_stopped.get("LoginWall"), Some(&2));
+    assert!(!sent_urls(&fake).iter().any(|u| u.ends_with("/open")));
+}
+
+#[test]
+fn gate_rechecked_after_slot_wait() {
+    // A holds the only slot while it is answered 429. B waits for that slot; its
+    // check before the slot passed, so only the recheck after the wait refuses it.
+    let fake = Arc::new(FakeTransport::default());
+    fake.reply(
+        "https://recheck.test/a",
+        429,
+        &[("retry-after", "30")],
+        b"slow",
+    );
+    fake.reply("https://recheck.test/b", 200, HTML, &html(&[]));
+    let slow = Arc::new(Probe::new(Arc::clone(&fake), Duration::from_millis(150)));
+    let guard_slow = Arc::new(RunGuard::new(
+        cfg().per_host_concurrency(1).build().unwrap(),
+        Arc::new(AnyPublic),
+        Arc::clone(&slow) as Arc<dyn Transport>,
+    ));
+    let gate = Arc::new(HostGate::default());
+    let a_guard = Arc::clone(&guard_slow);
+    let a_gate = Arc::clone(&gate);
+    let a = runtime::runtime().unwrap().spawn(async move {
+        let url = Url::parse("https://recheck.test/a").unwrap();
+        fetch_gated(&a_guard, &TokioPause, &url, &a_gate).await
+    });
+    std::thread::sleep(Duration::from_millis(40));
+    let b = fetch_one(&guard_slow, &gate, "https://recheck.test/b");
+    assert!(
+        matches!(b.plan, FetchPlan::StopAndReport { .. }),
+        "B must be refused: {:?}",
+        b.plan
+    );
+    let _ = block_on(a);
+    let sent = sent_urls(&fake);
+    assert!(
+        !sent.iter().any(|u| u.ends_with("/b")),
+        "B was sent after the host stopped: {sent:?}"
+    );
+}
+
+#[test]
+fn gate_checked_before_retry() {
+    // A gets a 503 and waits out its backoff. B's 429 lands during that wait, so
+    // A's retry is never sent.
+    let fake = Arc::new(FakeTransport::default());
+    fake.reply("https://retry-gate.test/a", 503, &[], b"busy");
+    fake.reply("https://retry-gate.test/a", 200, HTML, &html(&[]));
+    fake.reply(
+        "https://retry-gate.test/b",
+        429,
+        &[("retry-after", "30")],
+        b"slow",
+    );
+    let guard = Arc::new(guard_for(
+        cfg()
+            .per_host_concurrency(2)
+            .retry_backoff(Duration::from_millis(400)),
+        &fake,
+    ));
+    let gate = Arc::new(HostGate::default());
+    let a_guard = Arc::clone(&guard);
+    let a_gate = Arc::clone(&gate);
+    let a = runtime::runtime().unwrap().spawn(async move {
+        let url = Url::parse("https://retry-gate.test/a").unwrap();
+        fetch_gated(&a_guard, &TokioPause, &url, &a_gate).await
+    });
+    std::thread::sleep(Duration::from_millis(60));
+    let b = fetch_one(&guard, &gate, "https://retry-gate.test/b");
+    assert!(matches!(b.plan, FetchPlan::StopAndReport { .. }));
+    let _ = block_on(a);
+    let a_sends = sent_urls(&fake)
+        .iter()
+        .filter(|u| u.ends_with("/a"))
+        .count();
+    assert_eq!(
+        a_sends, 1,
+        "the retry of A must not be sent once the host stopped"
+    );
+}
+
+#[test]
+fn max_crawl_duration_stops_crawl() {
+    // 30 pages at 100 ms each, one slot: the 400 ms limit ends the crawl early.
+    let fake = Arc::new(FakeTransport::default());
+    let kids: Vec<String> = (0..30).map(|i| format!("/t{i}")).collect();
+    let refs: Vec<&str> = kids.iter().map(String::as_str).collect();
+    page(&fake, "https://time-limit.test/", &refs);
+    for kid in &kids {
+        page(&fake, &format!("https://time-limit.test{kid}"), &[]);
+    }
+    let probe = Arc::new(Probe::new(fake, Duration::from_millis(100)));
+    let started = Instant::now();
+    let (items, _) = run(
+        cfg()
+            .per_host_concurrency(1)
+            .max_crawl_duration(Duration::from_millis(400)),
+        Arc::clone(&probe) as Arc<dyn Transport>,
+        &["https://time-limit.test/"],
+        Arc::new(HostGate::default()),
+    );
+    assert!(
+        items.len() < 31,
+        "the time limit must stop the crawl, got {} items",
+        items.len()
+    );
+    assert!(
+        started.elapsed() < Duration::from_millis(2500),
+        "crawl ran {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn frame_links_not_followed() {
+    // An iframe is reported as a frame link and never fetched.
+    let fake = Arc::new(FakeTransport::default());
+    let body = format!(
+        "<html><body><p>{}</p><iframe src=\"/frame\"></iframe><a href=\"/ok\">ok</a></body></html>",
+        "Lorem ipsum dolor sit amet, consectetur adipiscing elit. ".repeat(6)
+    );
+    fake.reply("https://frames.test/", 200, HTML, body.as_bytes());
+    page(&fake, "https://frames.test/ok", &[]);
+    let (items, _) = run(
+        cfg(),
+        Arc::clone(&fake) as Arc<dyn Transport>,
+        &["https://frames.test/"],
+        Arc::new(HostGate::default()),
+    );
+    assert_eq!(items.len(), 2);
+    assert!(!sent_urls(&fake).iter().any(|u| u.ends_with("/frame")));
+}
+
+#[test]
+fn queued_tasks_do_not_burn_deadline() {
+    // 20 links on one host at 100 ms spacing with a 1 s request limit, plus one
+    // link on another host. No queued request may time out, and the other host
+    // is served early, not after the first host's queue.
+    let fake = Arc::new(FakeTransport::default());
+    let kids: Vec<String> = (0..20)
+        .map(|i| format!("https://queue-a.test/q{i}"))
+        .collect();
+    let mut refs: Vec<&str> = kids.iter().map(String::as_str).collect();
+    refs.push("https://queue-b.test/b");
+    page(&fake, "https://queue-a.test/", &refs);
+    for kid in &kids {
+        page(&fake, kid, &[]);
+    }
+    page(&fake, "https://queue-b.test/b", &[]);
+    let (items, summary) = run(
+        cfg()
+            .follow_scope(Scope::Any)
+            .per_host_delay(Duration::from_millis(100))
+            .connect_timeout(Duration::from_secs(1))
+            .total_timeout(Duration::from_secs(1))
+            .per_host_concurrency(2),
+        Arc::clone(&fake) as Arc<dyn Transport>,
+        &["https://queue-a.test/"],
+        Arc::new(HostGate::default()),
+    );
+    assert_eq!(items.len(), 22);
+    assert_eq!(summary.errors, 0, "no queued request may time out");
+    let b_position = items
+        .iter()
+        .position(|i| {
+            i.as_ref()
+                .is_ok_and(|r| r.url.host_str() == Some("queue-b.test"))
+        })
+        .unwrap();
+    assert!(b_position < 10, "queue-b served at position {b_position}");
+}
+
+#[test]
+fn sitemaps_seed_the_frontier() {
+    let fake = Arc::new(FakeTransport::default());
+    page(&fake, "https://sm-seed.test/", &[]);
+    fake.reply(
+        "https://sm-seed.test/sitemap.xml",
+        200,
+        &[("content-type", "application/xml")],
+        b"<?xml version=\"1.0\"?><urlset><url><loc>https://sm-seed.test/s1</loc></url><url><loc>https://sm-seed.test/s2</loc></url></urlset>",
+    );
+    page(&fake, "https://sm-seed.test/s1", &[]);
+    page(&fake, "https://sm-seed.test/s2", &[]);
+    let (items, _) = run(
+        cfg().sitemaps(true),
+        Arc::clone(&fake) as Arc<dyn Transport>,
+        &["https://sm-seed.test/"],
+        Arc::new(HostGate::default()),
+    );
+    assert_eq!(items.len(), 3, "seed plus the two sitemap URLs");
+    let urls = urls_ok(&items);
+    assert!(urls.contains("https://sm-seed.test/s1") && urls.contains("https://sm-seed.test/s2"));
 }

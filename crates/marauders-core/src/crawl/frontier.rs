@@ -1,8 +1,10 @@
-//! Crawl frontier (PLAN 4.10.1): a FIFO of URLs to fetch, with dedup, scope
-//! and limits applied on enqueue. Memory is bounded by `max_pages`, whatever
-//! the pages contain: only enqueued URLs enter the seen set and the queue.
+//! Crawl frontier (PLAN 4.10.1): URLs waiting to be fetched, kept per host.
+//! Dedup, scope and limits apply on enqueue. Memory is bounded by `max_pages`,
+//! whatever the pages contain: only enqueued URLs enter the seen set and the
+//! queues. The loop picks, round-robin, the first host whose next URL is ready,
+//! so one blocked host never holds back the others.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use url::Url;
 
@@ -22,13 +24,16 @@ pub(crate) enum Offer {
     Limit,
 }
 
-/// FIFO frontier of one crawl.
+/// Frontier of one crawl.
 pub(crate) struct Frontier {
     origin: Url,
     scope: Scope,
     max_depth: u16,
     max_pages: usize,
-    queue: VecDeque<(Url, u16)>,
+    /// Pending URLs per host key (`scheme://host:port`).
+    queues: HashMap<String, VecDeque<(Url, u16)>>,
+    /// Hosts with pending URLs, in service order (round-robin).
+    rotation: VecDeque<String>,
     /// URLs ever enqueued. Bounded by `max_pages`.
     seen: HashSet<String>,
     discovered: usize,
@@ -44,7 +49,8 @@ impl Frontier {
             scope,
             max_depth,
             max_pages: usize::try_from(max_pages).unwrap_or(usize::MAX),
-            queue: VecDeque::new(),
+            queues: HashMap::new(),
+            rotation: VecDeque::new(),
             seen: HashSet::new(),
             discovered: 0,
             dropped_by_scope: 0,
@@ -53,7 +59,7 @@ impl Frontier {
     }
 
     /// Offers a normalized URL found at `depth`. A URL refused by depth is not
-    /// remembered, so a shallower discovery can still enqueue it.
+    /// remembered, so a later, shallower discovery can still enqueue it.
     pub(crate) fn offer(&mut self, url: Url, depth: u16) -> Offer {
         if self.seen.contains(url.as_str()) {
             return Offer::Known;
@@ -68,19 +74,43 @@ impl Frontier {
             return Offer::Limit;
         }
         self.seen.insert(url.as_str().to_owned());
-        self.queue.push_back((url, depth));
+        let host = host_key(&url);
+        if !self.queues.contains_key(&host) {
+            self.rotation.push_back(host.clone());
+        }
+        self.queues.entry(host).or_default().push_back((url, depth));
         Offer::Enqueued
     }
 
-    /// The next URL to fetch, with its depth.
-    pub(crate) fn pop(&mut self) -> Option<(Url, u16)> {
-        self.queue.pop_front()
+    /// The next URL whose host `ready` accepts, round-robin across hosts. The
+    /// host served moves to the back of the rotation.
+    pub(crate) fn pop_ready(&mut self, ready: impl Fn(&Url) -> bool) -> Option<(Url, u16)> {
+        let index = self.rotation.iter().position(|host| {
+            self.queues
+                .get(host)
+                .and_then(VecDeque::front)
+                .is_some_and(|(url, _)| ready(url))
+        })?;
+        let host = self.rotation.remove(index)?;
+        let queue = self.queues.get_mut(&host)?;
+        let item = queue.pop_front()?;
+        if queue.is_empty() {
+            self.queues.remove(&host);
+        } else {
+            self.rotation.push_back(host);
+        }
+        Some(item)
     }
 
-    /// URLs waiting in the queue.
+    /// `true` while any URL waits in a queue.
+    pub(crate) fn has_pending(&self) -> bool {
+        !self.queues.is_empty()
+    }
+
+    /// URLs waiting in the queues.
     #[cfg(test)]
     pub(crate) fn queued(&self) -> usize {
-        self.queue.len()
+        self.queues.values().map(VecDeque::len).sum()
     }
 
     /// URLs ever enqueued.
@@ -98,4 +128,9 @@ impl Frontier {
             self.dropped_by_limit,
         )
     }
+}
+
+/// The per-host key used for queues and for the per-host limits.
+pub(crate) fn host_key(url: &Url) -> String {
+    crate::limits::key(url).unwrap_or_default()
 }

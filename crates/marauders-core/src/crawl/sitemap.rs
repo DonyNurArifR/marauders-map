@@ -73,7 +73,20 @@ pub(crate) async fn read_with(
     seeds: &[Url],
     scope: Scope,
 ) -> SitemapReport {
-    let mut run = Run::new(origin, scope);
+    read_gated(guard, pause, origin, seeds, scope, &HostGate::default()).await
+}
+
+/// [`read_with`] with the run's gate: hosts stopped while reading sitemaps are
+/// recorded there, and the crawl sees them (fix round 1, item 5).
+pub(crate) async fn read_gated(
+    guard: &RunGuard,
+    pause: &dyn Pause,
+    origin: &Url,
+    seeds: &[Url],
+    scope: Scope,
+    gate: &HostGate,
+) -> SitemapReport {
+    let mut run = Run::new(origin, scope, gate);
     for seed in seeds {
         match normalize(seed.as_str()) {
             Ok(url) if in_scope(origin, &url, scope) => run.enqueue(url, 1),
@@ -91,7 +104,7 @@ pub(crate) async fn read_with(
             break;
         }
         run.report.requests += 1;
-        let parsed = match load(guard, pause, &url, &run.stopped_hosts).await {
+        let parsed = match load(guard, pause, &url, run.stopped_hosts).await {
             Ok(parsed) => parsed,
             Err(Failure::Stop {
                 reason,
@@ -149,12 +162,12 @@ struct Run<'a> {
     seen_urls: HashSet<String>,
     /// Hosts stopped in this run, with the reason. Their sitemap requests,
     /// and redirects into them, are refused.
-    stopped_hosts: HostGate,
+    stopped_hosts: &'a HostGate,
     report: SitemapReport,
 }
 
 impl<'a> Run<'a> {
-    fn new(origin: &'a Url, scope: Scope) -> Self {
+    fn new(origin: &'a Url, scope: Scope, gate: &'a HostGate) -> Self {
         Self {
             origin,
             scope,
@@ -162,7 +175,7 @@ impl<'a> Run<'a> {
             queued: 0,
             visited: HashSet::new(),
             seen_urls: HashSet::new(),
-            stopped_hosts: HostGate::default(),
+            stopped_hosts: gate,
             report: SitemapReport::default(),
         }
     }
