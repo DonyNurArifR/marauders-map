@@ -12,12 +12,17 @@ use scraper::Html;
 
 use crate::dom::parse_bounded;
 use crate::error::Error;
+use crate::extract::embedded_json::Embedded;
 use crate::types::{ExtractSource, Extracted, FieldSpec, FieldType, Schema, Selector};
 
 #[allow(dead_code, reason = "wired into extract_fields by T3.6")]
 pub(crate) mod coerce;
 #[allow(dead_code, reason = "wired into extract_fields by T3.6")]
 pub(crate) mod embedded_json;
+#[allow(dead_code, reason = "wired into extract_fields by T3.6")]
+pub(crate) mod jsonpath;
+#[allow(dead_code, reason = "called by the schema API in T3.6")]
+pub(crate) mod schema;
 #[allow(dead_code, reason = "wired into extract_fields by T3.6")]
 pub(crate) mod selectors;
 
@@ -53,9 +58,10 @@ pub(crate) fn extract_with_warnings(
         fallback_used: Vec::new(),
     };
     let mut warnings = Vec::new();
+    let mut embedded: Option<Embedded> = None;
     let (mut from_json, mut from_selector) = (false, false);
     for spec in &schema.fields {
-        match resolve(&doc, url, spec, &mut warnings)? {
+        match resolve(&doc, url, spec, &mut embedded, &mut warnings)? {
             Attempt::Found(value, origin) => {
                 match origin {
                     ExtractSource::EmbeddedJson => from_json = true,
@@ -114,17 +120,72 @@ fn resolve(
     doc: &Html,
     url: &Url,
     spec: &FieldSpec,
+    embedded: &mut Option<Embedded>,
     warnings: &mut Vec<String>,
 ) -> Result<Attempt, Error> {
     match &spec.selector {
         Selector::Css(css) => css_field(doc, url, spec, css, warnings),
+        Selector::JsonPath(path) => {
+            // Parsed once per page, and only when a JSON field needs it (4.12.1).
+            let found = match embedded {
+                Some(found) => found,
+                None => embedded.insert(Embedded::find(doc)?),
+            };
+            json_field(found, url, spec, path, warnings)
+        }
         Selector::XPath(_) => Err(Error::Config(
             "xpath selectors are not supported in v1".to_owned(),
         )),
-        Selector::JsonPath(_) => Err(Error::Internal(
-            "json_path fields are resolved in T3.3".to_owned(),
-        )),
     }
+}
+
+/// A JSON path field. The first embedded document with a match is used.
+/// A JSON path never falls back to HTML (4.12.1 step 3).
+fn json_field(
+    found: &Embedded,
+    url: &Url,
+    spec: &FieldSpec,
+    path_text: &str,
+    warnings: &mut Vec<String>,
+) -> Result<Attempt, Error> {
+    let path = jsonpath::parse(path_text)?;
+    let mut matches: Vec<&Value> = Vec::new();
+    let mut truncated = false;
+    for doc in found.docs() {
+        let (hits, cut) = jsonpath::eval(&path, &doc.value);
+        if !hits.is_empty() {
+            matches = hits;
+            truncated = cut;
+            break;
+        }
+    }
+    if matches.is_empty() {
+        return Ok(Attempt::Missing);
+    }
+    if truncated {
+        warnings.push(format!(
+            "field `{}`: more than {} matches, the rest were dropped",
+            spec.name,
+            jsonpath::MAX_WILDCARD_MATCHES
+        ));
+    }
+    let origin = ExtractSource::EmbeddedJson;
+    if let FieldType::List(inner) = &spec.kind {
+        let mut items = Vec::with_capacity(matches.len());
+        for value in matches {
+            match coerce::json_value(inner, value, url) {
+                Ok(Some(item)) => items.push(item),
+                Ok(None) => {}
+                Err(msg) => warnings.push(format!("field `{}`: dropped item ({msg})", spec.name)),
+            }
+        }
+        return Ok(Attempt::Found(Value::Array(items), origin));
+    }
+    Ok(match coerce::json_value(&spec.kind, matches[0], url) {
+        Ok(Some(value)) => Attempt::Found(value, origin),
+        Ok(None) => Attempt::Missing,
+        Err(msg) => Attempt::Invalid(msg),
+    })
 }
 
 fn css_field(
@@ -253,6 +314,20 @@ mod tests {
         assert_eq!(out.fields.get("price"), Some(&json!(null)));
         assert_eq!(out.fields.get("sku"), Some(&json!("n/a")));
         assert!(out.missing_optional.is_empty());
+    }
+
+    #[test]
+    fn json_path_field_reads_embedded() {
+        let page = r#"<html><body><script id="__NEXT_DATA__">{"props":{"pageProps":{"next":"/p/2"}}}</script><h1>T</h1></body></html>"#;
+        let mut next = field("next", "", FieldType::Url, false);
+        next.selector = Selector::JsonPath("$.props.pageProps.next".to_owned());
+        let s = schema(vec![field("title", "h1", FieldType::Str, true), next]);
+        let (out, _) = extract_with_warnings(page, &url(), &s).unwrap();
+        assert_eq!(
+            out.fields.get("next"),
+            Some(&json!("https://shop.example/p/2"))
+        );
+        assert_eq!(out.source, crate::types::ExtractSource::EmbeddedJson);
     }
 
     #[test]

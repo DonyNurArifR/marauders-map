@@ -75,6 +75,11 @@ impl Embedded {
         Ok(out)
     }
 
+    /// The parsed documents, in document order.
+    pub(crate) fn docs(&self) -> &[EmbeddedDoc] {
+        &self.docs
+    }
+
     /// True when the page has no embedded document.
     pub(crate) fn is_empty(&self) -> bool {
         self.docs.is_empty()

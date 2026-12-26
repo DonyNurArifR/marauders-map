@@ -12,7 +12,9 @@ reqwest.workspace = true
 rustls.workspace = true
 scraper.workspace = true
 html5ever.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+serde_yaml_ng.workspace = true
 thiserror.workspace = true
 time.workspace = true
 tokio = { workspace = true, features = ["net", "sync", "time"] }

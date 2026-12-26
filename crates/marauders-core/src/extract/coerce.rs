@@ -32,6 +32,40 @@ pub(crate) fn scalar(kind: &FieldType, raw: &str, base: &Url) -> Result<Value, S
     }
 }
 
+/// Coerces one JSON value. `null` is no value (`Ok(None)`). Numbers and
+/// booleans coerce only to their own type, or to `str`.
+///
+/// # Errors
+/// The message of a coercion error.
+pub(crate) fn json_value(
+    kind: &FieldType,
+    value: &Value,
+    base: &Url,
+) -> Result<Option<Value>, String> {
+    let mismatch = || format!("{value} does not coerce to the field type");
+    match value {
+        Value::Null => Ok(None),
+        Value::String(text) => scalar(kind, text, base).map(Some),
+        Value::Number(n) => match kind {
+            FieldType::Int => n
+                .as_i64()
+                .map(|i| Some(Value::from(i)))
+                .ok_or_else(mismatch),
+            FieldType::Float => Ok(Some(Value::Number(n.clone()))),
+            FieldType::Str => Ok(Some(Value::String(n.to_string()))),
+            _ => Err(mismatch()),
+        },
+        Value::Bool(flag) => match kind {
+            FieldType::Bool => Ok(Some(Value::Bool(*flag))),
+            FieldType::Str => Ok(Some(Value::String(flag.to_string()))),
+            _ => Err(mismatch()),
+        },
+        Value::Array(_) | Value::Object(_) => {
+            Err("a JSON array or object is not a scalar".to_owned())
+        }
+    }
+}
+
 fn is_ignored_in_number(c: char) -> bool {
     c.is_whitespace() || c == '\u{a0}' || c == ',' || c == '.'
 }
