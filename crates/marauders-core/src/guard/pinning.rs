@@ -25,6 +25,7 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// One GET request. Redirects are never followed by the transport.
 #[derive(Debug, Clone)]
 pub struct GetRequest {
+    /// Address to request.
     pub url: Url,
     /// Value of the `Accept` header.
     pub accept: String,
@@ -37,10 +38,13 @@ pub struct GetRequest {
 /// Status, headers and the capped body of one response.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RawResponse {
+    /// HTTP status code.
     pub status: u16,
     /// Header name (lowercase) and value, in arrival order.
     pub headers: Vec<(String, String)>,
+    /// Body bytes, capped at the request's `max_body_bytes`.
     pub body: Vec<u8>,
+    /// `true` when the body was longer than the cap and was cut short.
     pub truncated: bool,
 }
 
@@ -55,9 +59,11 @@ impl RawResponse {
 /// Status and headers of a response, with its body still unread (I5). The
 /// caller decides from these whether the body is needed at all.
 pub struct Head {
+    /// HTTP status code.
     pub status: u16,
     /// Header name (lowercase) and value, in arrival order.
     pub headers: Vec<(String, String)>,
+    /// The body, read on demand through [`BodySource`].
     pub body: Box<dyn BodySource>,
 }
 
