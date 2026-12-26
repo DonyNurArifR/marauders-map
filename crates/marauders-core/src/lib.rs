@@ -7,6 +7,7 @@ mod classify;
 pub mod config;
 mod dom;
 pub mod error;
+mod extract;
 pub mod fetch;
 pub mod guard;
 mod limits;
