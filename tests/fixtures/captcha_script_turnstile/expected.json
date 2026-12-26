@@ -1,0 +1,5 @@
+{
+  "kind": "Captcha",
+  "plan": "StopAndReport:Captcha",
+  "provider": "turnstile"
+}

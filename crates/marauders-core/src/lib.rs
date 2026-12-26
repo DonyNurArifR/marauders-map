@@ -2,6 +2,8 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg_attr(not(test), allow(dead_code))] // used by classify (T2.5)
+mod challenge;
 pub mod config;
 pub mod error;
 pub mod guard;
@@ -10,6 +12,8 @@ pub mod resolver;
 pub mod runtime;
 pub mod types;
 
+#[cfg(test)]
+mod test_fixtures;
 #[cfg(test)]
 mod test_support;
 

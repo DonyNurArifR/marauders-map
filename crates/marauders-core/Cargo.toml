@@ -9,6 +9,7 @@ license.workspace = true
 [dependencies]
 reqwest.workspace = true
 rustls.workspace = true
+scraper.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 time.workspace = true
