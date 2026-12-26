@@ -238,15 +238,16 @@ impl Config {
                 "accept must be non-empty printable ASCII".to_owned(),
             ));
         }
-        if let Some(proxy) = self
-            .proxy
-            .as_ref()
-            .filter(|p| !matches!(p.scheme(), "http" | "https" | "socks5"))
-        {
-            return Err(Error::Config(format!(
-                "proxy scheme {} is not supported; use http, https or socks5",
-                proxy.scheme()
-            )));
+        if let Some(proxy) = &self.proxy {
+            if !matches!(proxy.scheme(), "http" | "https" | "socks5") {
+                return Err(Error::Config(format!(
+                    "proxy scheme {} is not supported; use http, https or socks5",
+                    proxy.scheme()
+                )));
+            }
+            if proxy.host_str().is_none_or(str::is_empty) {
+                return Err(Error::Config("proxy URL must have a host".to_owned()));
+            }
         }
         if self.browser_wait_selector.as_deref() == Some("") {
             return Err(Error::Config(
@@ -419,6 +420,18 @@ mod tests {
                 .is_err()
         );
         assert!(Config::builder().accept(String::new()).build().is_err());
+    }
+
+    #[test]
+    fn rejects_proxy_without_host() {
+        let proxy = |s: &str| Some(Url::parse(s).unwrap());
+        assert!(
+            Config::builder()
+                .proxy(proxy("socks5:foo"))
+                .build()
+                .is_err()
+        );
+        assert!(Config::builder().proxy(proxy("socks5://")).build().is_err());
     }
 
     #[test]

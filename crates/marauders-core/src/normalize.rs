@@ -9,8 +9,9 @@ use crate::error::Error;
 /// # Errors
 /// [`Error::InvalidUrl`] if `input` does not parse as an absolute URL.
 pub fn normalize(input: &str) -> Result<Url, Error> {
-    let invalid = |why: &dyn std::fmt::Display| Error::InvalidUrl(format!("{input}: {why}"));
-    let mut url = Url::parse(input).map_err(|e| invalid(&e))?;
+    // The parser's message names the problem; the input is not echoed, so
+    // userinfo in it never reaches an error or a log.
+    let mut url = Url::parse(input).map_err(|e| Error::InvalidUrl(e.to_string()))?;
 
     // Steps 1, 3: the url crate lowercases scheme and host and converts the
     // host to punycode while parsing, so they need no code here.
@@ -18,44 +19,98 @@ pub fn normalize(input: &str) -> Result<Url, Error> {
     // Step 2: remove the default port.
     if url.port().is_some() && url.port() == default_port(url.scheme()) {
         url.set_port(None)
-            .map_err(|()| invalid(&"cannot remove port"))?;
+            .map_err(|()| Error::InvalidUrl("cannot remove port".to_owned()))?;
     }
 
     // Step 4: remove the fragment.
     url.set_fragment(None);
 
-    // Step 5: an empty path becomes "/" (not for URLs that cannot have a path).
-    if url.path().is_empty() && !url.cannot_be_a_base() {
-        url.set_path("/");
+    // Steps 5 and 6 apply to hierarchical URLs only. An opaque path such as
+    // `mailto:` or `data:` is kept as it is.
+    if !url.cannot_be_a_base() {
+        // Step 5: an empty path becomes "/".
+        if url.path().is_empty() {
+            url.set_path("/");
+        }
+        // Step 6: resolve "." and ".." segments (RFC 3986, section 5.2.4).
+        let path = url.path().to_owned();
+        let resolved = remove_dot_segments(&path);
+        if resolved != path {
+            url.set_path(&resolved);
+        }
     }
 
-    // Step 6: resolve "." and ".." segments (RFC 3986, section 5.2.4).
-    let path = url.path().to_owned();
-    let resolved = remove_dot_segments(&path);
-    if resolved != path {
-        url.set_path(&resolved);
-    }
-
-    // Steps 7 and 8: drop tracking parameters, then sort what remains by
-    // name and then value. Duplicates are kept.
-    if url.query().is_some() {
-        let mut kept: Vec<(String, String)> = url
-            .query_pairs()
-            .filter(|(name, _)| !is_tracking_param(name))
-            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+    // Steps 7 to 8: drop tracking parameters, then sort the rest by decoded
+    // name and value. Each parameter keeps its raw bytes, so the requested
+    // resource does not change. Duplicates are kept.
+    if let Some(query) = url.query().map(str::to_owned) {
+        let mut kept: Vec<(Vec<u8>, Vec<u8>, &str)> = query
+            .split('&')
+            .filter_map(|raw| {
+                let (name, value) = raw.split_once('=').unwrap_or((raw, ""));
+                let name = decode_form(name);
+                if is_tracking_param(&name) {
+                    None
+                } else {
+                    Some((name, decode_form(value), raw))
+                }
+            })
             .collect();
-        if kept.is_empty() {
+        kept.sort();
+        let joined = kept
+            .iter()
+            .map(|(_, _, raw)| *raw)
+            .collect::<Vec<_>>()
+            .join("&");
+        if joined.is_empty() {
             url.set_query(None);
-        } else {
-            kept.sort();
-            url.query_pairs_mut()
-                .clear()
-                .extend_pairs(kept.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+        } else if joined != query {
+            url.set_query(Some(&joined));
         }
     }
 
     // Step 9: a trailing slash stays as given.
     Ok(url)
+}
+
+/// Decodes a query component to bytes: `+` is a space and `%XX` is one byte.
+/// A malformed escape stays as it is. The result is never lossy, so two
+/// different escapes never compare equal.
+fn decode_form(raw: &str) -> Vec<u8> {
+    fn hex(b: u8) -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len()
+                && hex(bytes[i + 1]).is_some()
+                && hex(bytes[i + 2]).is_some() =>
+            {
+                // Both digits were checked above, so the unwraps cannot fail.
+                let hi = hex(bytes[i + 1]).unwrap_or(0);
+                let lo = hex(bytes[i + 2]).unwrap_or(0);
+                out.push(hi * 16 + lo);
+                i += 3;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    out
 }
 
 fn default_port(scheme: &str) -> Option<u16> {
@@ -66,11 +121,11 @@ fn default_port(scheme: &str) -> Option<u16> {
     }
 }
 
-/// `utm_*`, `fbclid`, `gclid`, `mc_cid`, `mc_eid`. The name is decoded
-/// already, and the match ignores ASCII case.
-fn is_tracking_param(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    lower.starts_with("utm_") || matches!(lower.as_str(), "fbclid" | "gclid" | "mc_cid" | "mc_eid")
+/// `utm_*`, `fbclid`, `gclid`, `mc_cid`, `mc_eid` (PLAN 4.8.3). The match is
+/// case-sensitive, as the plan states the names in lowercase.
+fn is_tracking_param(decoded_name: &[u8]) -> bool {
+    decoded_name.starts_with(b"utm_")
+        || matches!(decoded_name, b"fbclid" | b"gclid" | b"mc_cid" | b"mc_eid")
 }
 
 /// RFC 3986 section 5.2.4 on an absolute path (which starts with "/").
@@ -170,17 +225,107 @@ mod tests {
         assert!(matches!(normalize(""), Err(Error::InvalidUrl(_))));
     }
 
+    #[test]
+    fn keeps_query_bytes_exactly() {
+        for s in [
+            "https://e.com/?q=%FF",
+            "https://e.com/?a=%80&a=%81",
+            "https://e.com/?flag",
+            "https://e.com/?a=1;b=2",
+            "https://e.com/?q=%20x",
+            "https://e.com/?q=a+b",
+            "https://e.com/?%zz",
+            "https://e.com/?u=http://x.com/a,b:c@d~e",
+        ] {
+            assert_eq!(norm(s), s);
+        }
+    }
+
+    #[test]
+    fn sorts_raw_segments_by_decoded_name_and_value() {
+        assert_eq!(norm("https://e.com/?b=2&a=2"), "https://e.com/?a=2&b=2");
+        assert_eq!(norm("https://e.com/?q=A&q=%41"), "https://e.com/?q=%41&q=A");
+    }
+
+    #[test]
+    fn leaves_opaque_urls_unchanged() {
+        assert_eq!(norm("mailto:john@example.com"), "mailto:john@example.com");
+        assert_eq!(norm("data:text/plain,a/b"), "data:text/plain,a/b");
+    }
+
+    #[test]
+    fn invalid_url_error_hides_userinfo() {
+        let err = normalize("http://user:hunter2@exa mple.com/").unwrap_err();
+        assert!(matches!(err, Error::InvalidUrl(_)));
+        let shown = err.to_string();
+        assert!(!shown.contains("hunter2"));
+        assert!(!shown.contains("user"));
+    }
+
+    #[test]
+    fn tracking_match_is_case_sensitive() {
+        assert_eq!(
+            norm("https://e.com/?UTM_source=x&a=1"),
+            "https://e.com/?UTM_source=x&a=1"
+        );
+        assert_eq!(norm("https://e.com/?Fbclid=1"), "https://e.com/?Fbclid=1");
+    }
+
+    fn raw_segments(query: Option<&str>) -> Vec<String> {
+        match query {
+            None | Some("") => Vec::new(),
+            Some(q) => q.split('&').map(str::to_owned).collect(),
+        }
+    }
+
+    fn is_tracking_raw(segment: &str) -> bool {
+        let name = segment.split('=').next().unwrap_or("");
+        name.starts_with("utm_") || matches!(name, "fbclid" | "gclid" | "mc_cid" | "mc_eid")
+    }
+
+    fn query_segment() -> impl Strategy<Value = String> {
+        prop_oneof![
+            "[a-zA-Z_]{1,8}",
+            "[a-zA-Z_]{1,8}=[a-z0-9]{0,4}",
+            "(utm_|UTM_|fbclid|gclid|mc_cid|mc_eid)[a-z]{0,4}(=[a-z0-9]{0,3})?",
+            "[a-z]{1,3}=%(FF|80|81|zz|20|2B)[a-z0-9%]{0,3}",
+            "[a-z]{1,3}=[a-z0-9:,;@~]{0,4}",
+        ]
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(100))]
 
         #[test]
         fn idempotent_on_100_random_urls(
-            s in r"(http|https|HTTP)://[a-zA-Z0-9-]{1,12}(\.[a-z]{2,6}){0,2}(:[0-9]{1,5})?(/[a-zA-Z0-9._~%-]{0,6}){0,4}(\?[a-zA-Z_]{1,8}=[a-z0-9%+]{0,4}(&[a-zA-Z_]{1,8}=[a-z0-9]{0,4}){0,3})?(#[a-z0-9]{0,4})?"
+            scheme in prop_oneof!["http", "https", "HTTP"],
+            host in "[a-z]{1,8}\\.(com|org)",
+            port in "(:[0-9]{1,5})?",
+            path in "(/[a-zA-Z0-9._~-]{0,6}|/\\.\\.|/\\.|/%2e%2e){0,4}",
+            segments in prop::collection::vec(query_segment(), 0..5),
+            frag in "(#[a-z0-9]{0,4})?",
         ) {
+            let query = if segments.is_empty() {
+                String::new()
+            } else {
+                format!("?{}", segments.join("&"))
+            };
+            let s = format!("{scheme}://{host}{port}{path}{query}{frag}");
             // Inputs the parser rejects are not URLs, so there is nothing to check.
             if let Ok(once) = normalize(&s) {
                 let twice = normalize(once.as_str()).unwrap();
-                prop_assert_eq!(twice, once);
+                prop_assert_eq!(&twice, &once);
+
+                // Non-tracking raw segments survive as a multiset.
+                let parsed = Url::parse(&s).unwrap();
+                let mut expected: Vec<String> = raw_segments(parsed.query())
+                    .into_iter()
+                    .filter(|seg| !is_tracking_raw(seg))
+                    .collect();
+                let mut got = raw_segments(once.query());
+                expected.sort();
+                got.sort();
+                prop_assert_eq!(got, expected);
             }
         }
     }
