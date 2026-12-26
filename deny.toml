@@ -12,7 +12,7 @@ ignore = []
 [licenses]
 version = 2
 # PLAN 8.2 list, plus Unicode-3.0 (the successor of Unicode-DFS-2016). The
-# `url` and `idna` crates use it through `unicode-ident`. See DECISIONS.md.
+# `url` and `idna` crates use it through `unicode-ident`.
 allow = [
     "MIT",
     "Apache-2.0",
@@ -36,27 +36,27 @@ allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 allow-git = []
 
 # `target-lexicon` is a build-time dependency of pyo3-build-config. Its license
-# is Apache-2.0 with the LLVM exception, allowed for this crate only. See DECISIONS.md.
+# is Apache-2.0 with the LLVM exception, allowed for this crate only.
 [[licenses.exceptions]]
 crate = "target-lexicon"
 allow = ["Apache-2.0 WITH LLVM-exception"]
 
 # `webpki-roots` is the bundled trust-root data (PLAN 3, 4.4.4). Its license is
-# CDLA-Permissive-2.0, allowed for this crate only. See DECISIONS.md (D-61).
+# CDLA-Permissive-2.0, allowed for this crate only.
 [[licenses.exceptions]]
 crate = "webpki-roots"
 allow = ["CDLA-Permissive-2.0"]
 
 # `webpki-root-certs` is a data-only crate of CA certificates, pulled by
 # reqwest's `rustls` feature through rustls-platform-verifier. Its license is
-# CDLA-Permissive-2.0, allowed for this crate only. See DECISIONS.md.
+# CDLA-Permissive-2.0, allowed for this crate only.
 [[licenses.exceptions]]
 crate = "webpki-root-certs"
 allow = ["CDLA-Permissive-2.0"]
 
 # `scraper` (PLAN 3, HTML parsing) pulls four crates from the Servo CSS stack
 # under MPL-2.0, a file-level copyleft license. They are allowed for these
-# crates only. Marauders-map does not modify their files. See DECISIONS.md (D-69).
+# crates only. Marauders-map does not modify their files.
 [[licenses.exceptions]]
 crate = "cssparser"
 allow = ["MPL-2.0"]

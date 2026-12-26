@@ -90,7 +90,7 @@ fn refused_v6(addr: std::net::Ipv6Addr) -> bool {
         )
     };
     // ::/96 (IPv4-compatible) and ::ffff:0:0/96 (IPv4-mapped). Refusing all of
-    // ::/96 is the conservative choice (DECISIONS.md); ::/128 and ::1/128 fall
+    // ::/96 is the conservative choice; ::/128 and ::1/128 fall
     // here too.
     if s[..5].iter().all(|&x| x == 0) && (s[5] == 0 || s[5] == 0xffff) {
         return refused_v4(embedded(s[6], s[7]));

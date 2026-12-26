@@ -11,3 +11,6 @@ dist/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+
+# Internal planning notes, kept local only
+private/

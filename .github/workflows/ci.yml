@@ -1,4 +1,5 @@
-# CI for marauders-map (PLAN 8.1 gates, PLAN 10.3 runners).
+# CI for marauders-map: lint, audit and tests on Linux (x86_64, arm64) and Windows.
+# No macOS runners: macOS is tested locally.
 #
 # Every action is pinned to a full commit SHA. The tag is kept in a comment.
 # Python 3.10 is the minimum supported version (abi3-py310); 3.13 is the newest.
@@ -86,7 +87,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-15, windows-latest]
+        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -113,7 +114,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-15, windows-latest]
+        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest]
         python-version: ["3.10", "3.13"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
