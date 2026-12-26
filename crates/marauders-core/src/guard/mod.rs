@@ -4,6 +4,7 @@
 //! Call [`RunGuard::check`] immediately before each request: it validates the
 //! host, consults robots, and writes the pin for the host (4.9.3).
 
+mod cookies;
 pub mod pinning;
 pub mod rfc9309;
 pub mod robots;

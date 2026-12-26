@@ -41,6 +41,42 @@ impl Resolver for MapResolver {
     }
 }
 
+/// Resolver that answers the n-th call from `answers[n]`, repeating the last
+/// answer after that. Models a name whose DNS answer changes (rebinding).
+pub struct SequenceResolver {
+    answers: Vec<Vec<IpAddr>>,
+    calls: Mutex<usize>,
+}
+
+impl SequenceResolver {
+    pub fn new(answers: &[&[&str]]) -> Self {
+        let answers = answers
+            .iter()
+            .map(|addrs| addrs.iter().filter_map(|a| a.parse().ok()).collect())
+            .collect();
+        Self {
+            answers,
+            calls: Mutex::new(0),
+        }
+    }
+
+    pub fn calls(&self) -> usize {
+        *lock(&self.calls)
+    }
+}
+
+impl Resolver for SequenceResolver {
+    fn resolve(&self, _host: &str) -> Result<Vec<IpAddr>, Error> {
+        let mut calls = lock(&self.calls);
+        let index = (*calls).min(self.answers.len().saturating_sub(1));
+        *calls += 1;
+        self.answers
+            .get(index)
+            .cloned()
+            .ok_or_else(|| Error::Network("no test answer".to_owned()))
+    }
+}
+
 /// What a fake response body does when read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FakeBody {

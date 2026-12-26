@@ -6,6 +6,7 @@
 mod challenge;
 mod classify;
 pub mod config;
+pub mod crawl;
 mod dom;
 pub mod error;
 mod extract;
@@ -15,6 +16,7 @@ mod limits;
 mod measure;
 pub mod normalize;
 mod plan;
+mod psl;
 pub mod resolver;
 pub mod runtime;
 mod signatures;

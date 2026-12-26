@@ -18,6 +18,8 @@ license = "MIT OR Apache-2.0"
 marauders-core = { path = "crates/marauders-core", version = "0.1.0" }
 
 encoding_rs = "0.8.44"
+cookie_store = "0.22.1"
+flate2 = "1.1.11"
 publicsuffix = "2.3.0"
 pyo3 = { version = "0.30.1", features = ["abi3-py310"] }
 pyo3-log = "0.13.5"
@@ -38,6 +40,7 @@ selectors = "0.41.0"
 cssparser = "0.38.0"
 html5ever = "0.40.1"
 phf_shared = "0.14.0"
+quick-xml = "0.42.0"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 serde_yaml_ng = "0.10.0"
