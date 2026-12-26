@@ -1,17 +1,28 @@
 //! CSS selectors (PLAN 4.12.1, 4.12.2). Owner: rust-extract.
 //!
-//! Only CSS runs in v1 (`XPath` is removed, see DECISIONS D-82). A selector
-//! is first validated by scraper's parser. Its text is then read by a small
-//! lexer (quotes, brackets and escapes are skipped) to bound the work:
+//! Only CSS runs in v1 (`XPath` is removed, see DECISIONS D-82). A field
+//! selector is accepted only if a strict grammar parses all of it (an allow
+//! list, not a deny list). Anything else is a schema error. The text handed to
+//! scraper is the canonical form written from the parsed value, never the
+//! input.
 //!
-//! - at most 1,024 bytes and eight top-level combinators;
-//! - no `~`, no `:has(...)`, and no combinator inside parentheses (so
-//!   `:is(a b) c` is refused). The `nth-*` arguments are the only parentheses
-//!   with `+`, `-` or spaces, and they hold no selectors;
-//! - a selector that tests a class (a `.` outside brackets and quotes) runs
-//!   only when the page's class tokens are within the chain budget of
-//!   [`class_budget`];
-//! - a `::attr(name)` suffix reads an attribute instead of text.
+//! Grammar (ASCII only):
+//!
+//! - a list of at most 16 complex selectors, separated by commas;
+//! - a complex selector is compounds joined by a descendant space, `>` or `+`
+//!   (at most 8 combinators in all);
+//! - a compound is a type name or `*`, then any of `#id`, `.class`,
+//!   `[attr]`, `[attr OP value]` (`OP` one of `=`, `~=`, `^=`, `$=`, `*=`,
+//!   `|=`; the value a quoted string without backslashes or an identifier),
+//!   `:first-child`, `:first-of-type`, `:last-child`, `:last-of-type`,
+//!   `:nth-child(arg)`, `:nth-of-type(arg)` and `:not(one simple)`;
+//! - a compound that is not the last one in its complex (the left side of a
+//!   combinator) may use only a type, `*`, `#id`, `.class`, `[attr]` and
+//!   `[attr=value]`;
+//! - nothing else: no backslash, comment, `~` combinator, `:has`, `:is`,
+//!   `:where` or other pseudo-class, no pseudo-element, no `|` namespace.
+//!
+//! The `::attr(name)` suffix is recognised only at the very end.
 
 use std::collections::{HashMap, HashSet};
 
@@ -19,10 +30,18 @@ use scraper::{ElementRef, Html, Selector};
 
 use crate::error::Error;
 
-/// Longest CSS selector accepted, in bytes.
+/// Longest CSS field string accepted, in bytes.
 pub(crate) const MAX_SELECTOR_BYTES: usize = 1024;
-/// Most top-level combinators (descendant, child, sibling) in one selector.
+/// Most top-level combinators (descendant, child, adjacent) in one field.
 pub(crate) const MAX_COMBINATORS: usize = 8;
+/// Most complex selectors in one comma list.
+pub(crate) const MAX_LIST: usize = 16;
+/// Longest name (type, class, id, attribute), in bytes.
+const MAX_NAME: usize = 128;
+/// Longest attribute value, in bytes.
+const MAX_VALUE: usize = 256;
+/// Longest `nth-*` argument, in bytes.
+const MAX_NTH: usize = 16;
 /// Matches kept for one field. Later matches are dropped with a warning.
 pub(crate) const MAX_MATCHES: usize = 10_000;
 /// Distinct class tokens longer than seven bytes that may share one
@@ -38,165 +57,519 @@ pub(crate) const MAX_TEXT_WORK: u64 = 32 * 1024 * 1024;
 pub(crate) struct CssTarget {
     pub(crate) selector: Selector,
     pub(crate) attr: Option<String>,
-    /// True when the selector tests a class, so the class budget applies.
+    /// True when the selector tests a class (anywhere, including `:not`), so
+    /// the class budget applies. `#id` does not intern, so it does not count.
     pub(crate) may_test_class: bool,
+    /// The text handed to scraper: the canonical form of what was parsed.
+    pub(crate) canonical: String,
 }
 
-/// Compiles a CSS field string, with an optional `::attr(name)` suffix.
-///
-/// # Errors
-/// [`Error::Config`] for an empty, too long, invalid or over-complex selector,
-/// or a malformed `::attr(...)` suffix.
-pub(crate) fn compile(css: &str) -> Result<CssTarget, Error> {
-    let css = css.trim();
-    if css.is_empty() {
-        return Err(Error::Config("empty CSS selector".to_owned()));
-    }
-    if css.len() > MAX_SELECTOR_BYTES {
-        return Err(Error::Config(format!(
-            "CSS selector longer than {MAX_SELECTOR_BYTES} bytes"
-        )));
-    }
-    let (sel_text, attr) = split_attr(css)?;
-    let selector =
-        Selector::parse(sel_text).map_err(|_| Error::Config("invalid CSS selector".to_owned()))?;
-    let facts = lex(sel_text)?;
-    if facts.combinators > MAX_COMBINATORS {
-        return Err(Error::Config(format!(
-            "CSS selector has more than {MAX_COMBINATORS} combinators"
-        )));
-    }
-    Ok(CssTarget {
-        selector,
-        attr,
-        may_test_class: facts.class,
-    })
+/// One simple selector of the grammar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Simple {
+    Id(String),
+    Class(String),
+    Attr {
+        name: String,
+        op: Option<&'static str>,
+        value: Option<String>,
+    },
+    FirstChild,
+    FirstOfType,
+    LastChild,
+    LastOfType,
+    NthChild(String),
+    NthOfType(String),
+    Not(Box<Simple>),
+    /// A type name, only as the argument of `:not`.
+    Type(String),
 }
 
-/// Splits a trailing `::attr(name)` off a field string.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Compound {
+    /// A type name, or `*`.
+    tag: Option<String>,
+    simples: Vec<Simple>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Comb {
+    Descendant,
+    Child,
+    Adjacent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Complex {
+    /// The first compound has no combinator before it.
+    parts: Vec<(Option<Comb>, Compound)>,
+}
+
+fn bad(what: &str) -> Error {
+    Error::Config(format!("CSS selector: {what}"))
+}
+
+/// Recursive descent over the bytes of one field. Only ASCII is consumed, so
+/// every slice taken is valid UTF-8.
+struct Grammar<'a> {
+    s: &'a [u8],
+    pos: usize,
+    combinators: usize,
+}
+
+fn text(bytes: &[u8]) -> Result<String, Error> {
+    std::str::from_utf8(bytes)
+        .map(str::to_owned)
+        .map_err(|_| bad("not valid text"))
+}
+
+fn starts_name(c: u8) -> bool {
+    c.is_ascii_alphabetic() || c == b'_'
+}
+
+fn starts_compound(c: u8) -> bool {
+    starts_name(c) || matches!(c, b'*' | b'#' | b'.' | b'[' | b':')
+}
+
+impl Grammar<'_> {
+    fn peek(&self) -> Option<u8> {
+        self.s.get(self.pos).copied()
+    }
+
+    fn eat(&mut self, c: u8) -> bool {
+        if self.peek() == Some(c) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn skip_ws(&mut self) -> bool {
+        let start = self.pos;
+        while matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'\r' | b'\x0c')) {
+            self.pos += 1;
+        }
+        self.pos > start
+    }
+
+    fn ident(&mut self) -> Result<String, Error> {
+        let start = self.pos;
+        match self.peek() {
+            Some(c) if starts_name(c) => self.pos += 1,
+            _ => return Err(bad("expected a name")),
+        }
+        while matches!(self.peek(), Some(c) if c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+        {
+            self.pos += 1;
+        }
+        if self.pos - start > MAX_NAME {
+            return Err(bad("name too long"));
+        }
+        text(&self.s[start..self.pos])
+    }
+
+    /// A quoted value with no backslash and no line break.
+    fn quoted(&mut self) -> Result<String, Error> {
+        let Some(quote) = self.peek().filter(|c| matches!(c, b'"' | b'\'')) else {
+            return Err(bad("expected a quoted value"));
+        };
+        self.pos += 1;
+        let start = self.pos;
+        loop {
+            match self.peek() {
+                None => return Err(bad("unterminated string")),
+                Some(c) if c == quote => break,
+                Some(b'\\') => return Err(bad("backslash is not supported")),
+                Some(c) if c < 0x20 => return Err(bad("line break in string")),
+                Some(_) => self.pos += 1,
+            }
+        }
+        let value = text(&self.s[start..self.pos])?;
+        self.pos += 1;
+        if value.len() > MAX_VALUE {
+            return Err(bad("attribute value too long"));
+        }
+        Ok(value)
+    }
+
+    fn attr(&mut self) -> Result<Simple, Error> {
+        self.skip_ws();
+        let name = self.ident()?;
+        self.skip_ws();
+        if self.eat(b']') {
+            return Ok(Simple::Attr {
+                name,
+                op: None,
+                value: None,
+            });
+        }
+        let op = ["~=", "^=", "$=", "*=", "|=", "="]
+            .into_iter()
+            .find(|op| self.s[self.pos..].starts_with(op.as_bytes()))
+            .ok_or_else(|| bad("unsupported attribute operator"))?;
+        self.pos += op.len();
+        self.skip_ws();
+        let value = if matches!(self.peek(), Some(b'"' | b'\'')) {
+            self.quoted()?
+        } else {
+            let v = self.ident()?;
+            if v.len() > MAX_VALUE {
+                return Err(bad("attribute value too long"));
+            }
+            v
+        };
+        self.skip_ws();
+        if !self.eat(b']') {
+            return Err(bad("expected ]"));
+        }
+        Ok(Simple::Attr {
+            name,
+            op: Some(op),
+            value: Some(value),
+        })
+    }
+
+    fn simple(&mut self) -> Result<Simple, Error> {
+        match self.peek() {
+            Some(b'#') => {
+                self.pos += 1;
+                Ok(Simple::Id(self.ident()?))
+            }
+            Some(b'.') => {
+                self.pos += 1;
+                Ok(Simple::Class(self.ident()?))
+            }
+            Some(b'[') => {
+                self.pos += 1;
+                self.attr()
+            }
+            Some(b':') => {
+                self.pos += 1;
+                if self.peek() == Some(b':') {
+                    return Err(bad("pseudo-elements are not supported"));
+                }
+                self.pseudo()
+            }
+            _ => Err(bad("expected a selector")),
+        }
+    }
+
+    fn pseudo(&mut self) -> Result<Simple, Error> {
+        let name = self.ident()?.to_ascii_lowercase();
+        let plain = match name.as_str() {
+            "first-child" => Some(Simple::FirstChild),
+            "first-of-type" => Some(Simple::FirstOfType),
+            "last-child" => Some(Simple::LastChild),
+            "last-of-type" => Some(Simple::LastOfType),
+            _ => None,
+        };
+        if let Some(simple) = plain {
+            return Ok(simple);
+        }
+        match name.as_str() {
+            "nth-child" | "nth-of-type" => {
+                if !self.eat(b'(') {
+                    return Err(bad("expected ("));
+                }
+                let start = self.pos;
+                while matches!(self.peek(), Some(c) if c.is_ascii_alphanumeric() || c == b'+' || c == b'-')
+                {
+                    self.pos += 1;
+                }
+                if self.pos - start > MAX_NTH {
+                    return Err(bad("nth argument too long"));
+                }
+                let arg = text(&self.s[start..self.pos])?.to_ascii_lowercase();
+                if !valid_nth(&arg) || !self.eat(b')') {
+                    return Err(bad("unsupported nth argument"));
+                }
+                Ok(if name == "nth-child" {
+                    Simple::NthChild(arg)
+                } else {
+                    Simple::NthOfType(arg)
+                })
+            }
+            "not" => {
+                if !self.eat(b'(') {
+                    return Err(bad("expected ("));
+                }
+                self.skip_ws();
+                let inner = match self.peek() {
+                    Some(c) if starts_name(c) => Simple::Type(self.ident()?),
+                    Some(b'#' | b'.' | b'[') => self.simple()?,
+                    _ => return Err(bad(":not takes one simple selector")),
+                };
+                self.skip_ws();
+                if !self.eat(b')') {
+                    return Err(bad(":not takes one simple selector"));
+                }
+                Ok(Simple::Not(Box::new(inner)))
+            }
+            _ => Err(bad("pseudo-class not allowed")),
+        }
+    }
+
+    fn compound(&mut self) -> Result<Compound, Error> {
+        let tag = match self.peek() {
+            Some(b'*') => {
+                self.pos += 1;
+                Some("*".to_owned())
+            }
+            Some(c) if starts_name(c) => Some(self.ident()?),
+            _ => None,
+        };
+        let mut simples = Vec::new();
+        while matches!(self.peek(), Some(b'#' | b'.' | b'[' | b':')) {
+            simples.push(self.simple()?);
+        }
+        if tag.is_none() && simples.is_empty() {
+            return Err(bad("expected a selector"));
+        }
+        Ok(Compound { tag, simples })
+    }
+
+    fn complex(&mut self) -> Result<Complex, Error> {
+        let mut parts = vec![(None, self.compound()?)];
+        loop {
+            let spaced = self.skip_ws();
+            let comb = match self.peek() {
+                Some(b'>') => {
+                    self.pos += 1;
+                    self.skip_ws();
+                    Comb::Child
+                }
+                Some(b'+') => {
+                    self.pos += 1;
+                    self.skip_ws();
+                    Comb::Adjacent
+                }
+                Some(c) if spaced && starts_compound(c) => Comb::Descendant,
+                _ => break,
+            };
+            self.combinators += 1;
+            if self.combinators > MAX_COMBINATORS {
+                return Err(bad("too many combinators"));
+            }
+            parts.push((Some(comb), self.compound()?));
+        }
+        Ok(Complex { parts })
+    }
+}
+
+/// `an+b` in its CSS forms, `odd`, `even`, or an integer. Digits are capped at
+/// four, so the value fits in scraper's `i32` arithmetic.
+fn valid_nth(arg: &str) -> bool {
+    if matches!(arg, "odd" | "even") {
+        return true;
+    }
+    let b = arg.as_bytes();
+    let digits_at = |from: usize| b[from..].iter().take_while(|c| c.is_ascii_digit()).count();
+    let mut i = 0;
+    if matches!(b.first(), Some(b'+' | b'-')) {
+        i += 1;
+    }
+    let d1 = digits_at(i);
+    i += d1;
+    if d1 > 4 {
+        return false;
+    }
+    if b.get(i) == Some(&b'n') {
+        i += 1;
+        if matches!(b.get(i), Some(b'+' | b'-')) {
+            i += 1;
+            let d2 = digits_at(i);
+            if d2 == 0 || d2 > 4 {
+                return false;
+            }
+            i += d2;
+        }
+        return i == b.len();
+    }
+    d1 >= 1 && i == b.len()
+}
+
+/// The parsed comma list. Every complex selector except its last compound is
+/// checked against the non-subject rule.
+fn parse_list(text_in: &str) -> Result<Vec<Complex>, Error> {
+    let mut g = Grammar {
+        s: text_in.as_bytes(),
+        pos: 0,
+        combinators: 0,
+    };
+    let mut out = Vec::new();
+    loop {
+        g.skip_ws();
+        let complex = g.complex()?;
+        check_non_subject(&complex)?;
+        out.push(complex);
+        if out.len() > MAX_LIST {
+            return Err(bad("too many selectors in one list"));
+        }
+        g.skip_ws();
+        if !g.eat(b',') {
+            break;
+        }
+    }
+    if g.pos != g.s.len() {
+        return Err(bad("unexpected character"));
+    }
+    Ok(out)
+}
+
+/// A compound left of a combinator may use only type, `*`, `#id`, `.class`,
+/// `[attr]` and `[attr=value]`. Pseudo-classes and the other operators are
+/// refused there: scraper evaluates them once per candidate ancestor, and that
+/// cost is not bounded (measured: `[class~=x] p` over a 2 MB class attribute
+/// took 19.9 s).
+fn check_non_subject(c: &Complex) -> Result<(), Error> {
+    let last = c.parts.len().saturating_sub(1);
+    for (i, (_, compound)) in c.parts.iter().enumerate() {
+        if i == last {
+            continue;
+        }
+        for simple in &compound.simples {
+            let allowed = match simple {
+                Simple::Id(_) | Simple::Class(_) => true,
+                Simple::Attr { op, .. } => matches!(op, None | Some("=")),
+                _ => false,
+            };
+            if !allowed {
+                return Err(bad("only a plain selector may come before a combinator"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn has_class(simple: &Simple) -> bool {
+    match simple {
+        Simple::Class(_) => true,
+        Simple::Not(inner) => has_class(inner),
+        _ => false,
+    }
+}
+
+fn write_simple(simple: &Simple, out: &mut String) {
+    match simple {
+        Simple::Id(id) => {
+            out.push('#');
+            out.push_str(id);
+        }
+        Simple::Class(class) => {
+            out.push('.');
+            out.push_str(class);
+        }
+        Simple::Attr { name, op, value } => {
+            out.push('[');
+            out.push_str(name);
+            if let (Some(op), Some(value)) = (op, value) {
+                out.push_str(op);
+                // A value came from one kind of quote, so the other kind is free.
+                let quote = if value.contains('"') { '\'' } else { '"' };
+                out.push(quote);
+                out.push_str(value);
+                out.push(quote);
+            }
+            out.push(']');
+        }
+        Simple::FirstChild => out.push_str(":first-child"),
+        Simple::FirstOfType => out.push_str(":first-of-type"),
+        Simple::LastChild => out.push_str(":last-child"),
+        Simple::LastOfType => out.push_str(":last-of-type"),
+        Simple::NthChild(arg) => {
+            out.push_str(":nth-child(");
+            out.push_str(arg);
+            out.push(')');
+        }
+        Simple::NthOfType(arg) => {
+            out.push_str(":nth-of-type(");
+            out.push_str(arg);
+            out.push(')');
+        }
+        Simple::Not(inner) => {
+            out.push_str(":not(");
+            write_simple(inner, out);
+            out.push(')');
+        }
+        Simple::Type(name) => out.push_str(name),
+    }
+}
+
+/// The canonical text of a parsed list.
+fn canonical(list: &[Complex]) -> String {
+    let mut out = String::new();
+    for (n, complex) in list.iter().enumerate() {
+        if n > 0 {
+            out.push_str(", ");
+        }
+        for (comb, compound) in &complex.parts {
+            match comb {
+                None => {}
+                Some(Comb::Descendant) => out.push(' '),
+                Some(Comb::Child) => out.push_str(" > "),
+                Some(Comb::Adjacent) => out.push_str(" + "),
+            }
+            if let Some(tag) = &compound.tag {
+                out.push_str(tag);
+            }
+            for simple in &compound.simples {
+                write_simple(simple, &mut out);
+            }
+        }
+    }
+    out
+}
+
+/// Split a trailing `::attr(name)` off a field string. Only the very end is
+/// recognised, and only a plain name may sit between the parentheses.
 fn split_attr(css: &str) -> Result<(&str, Option<String>), Error> {
     const MARK: &str = "::attr(";
     let Some(at) = css.rfind(MARK) else {
-        if css.contains("::attr") {
-            return Err(Error::Config("malformed ::attr(...) suffix".to_owned()));
-        }
         return Ok((css, None));
     };
     let inner = css
         .get(at + MARK.len()..)
         .and_then(|rest| rest.strip_suffix(')'))
-        .ok_or_else(|| Error::Config("malformed ::attr(...) suffix".to_owned()))?;
+        .ok_or_else(|| bad("malformed ::attr(...) suffix"))?;
     let valid = !inner.is_empty()
-        && inner.len() <= 128
+        && inner.len() <= MAX_NAME
         && inner
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+            .enumerate()
+            .all(|(i, b)| b.is_ascii_alphanumeric() || b == b'_' || (b == b'-' && i > 0));
     if !valid {
-        return Err(Error::Config(
-            "invalid attribute name in ::attr(...)".to_owned(),
-        ));
+        return Err(bad("invalid attribute name in ::attr(...)"));
     }
     Ok((&css[..at], Some(inner.to_ascii_lowercase())))
 }
 
-/// What the lexer found in a validated selector.
-#[derive(Debug, Default, PartialEq, Eq)]
-struct Facts {
-    /// Top-level combinators: each `>`, `+`, `~`, and each whitespace run.
-    combinators: usize,
-    /// A `.` that starts a class name.
-    class: bool,
-}
-
-fn refuse(what: &str) -> Error {
-    Error::Config(format!("{what} is not supported in v1"))
-}
-
-/// Reads the facts of a selector that scraper has already accepted.
-fn lex(css: &str) -> Result<Facts, Error> {
-    let chars: Vec<char> = css.chars().collect();
-    let mut facts = Facts::default();
-    let mut quote: Option<char> = None;
-    let mut in_bracket = false;
-    let mut escaped = false;
-    // One entry per open parenthesis: true for an `nth-*` argument list.
-    let mut parens: Vec<bool> = Vec::new();
-    let mut in_space = false;
-    for (i, &c) in chars.iter().enumerate() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if c == '\\' {
-            escaped = true;
-            continue;
-        }
-        if let Some(q) = quote {
-            if c == q {
-                quote = None;
-            }
-            continue;
-        }
-        if in_bracket {
-            match c {
-                '"' | '\'' => quote = Some(c),
-                ']' => in_bracket = false,
-                _ => {}
-            }
-            continue;
-        }
-        let in_nth = parens.last().copied().unwrap_or(false);
-        match c {
-            '"' | '\'' => quote = Some(c),
-            '[' => in_bracket = true,
-            '(' => {
-                let name: String = chars[..i]
-                    .iter()
-                    .rev()
-                    .take_while(|ch| ch.is_ascii_alphabetic() || **ch == '-')
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .rev()
-                    .collect();
-                parens.push(name.to_ascii_lowercase().contains("nth-"));
-            }
-            ')' => {
-                parens.pop();
-            }
-            '~' => return Err(refuse("the ~ sibling combinator")),
-            ':' if chars[i + 1..]
-                .iter()
-                .take(4)
-                .collect::<String>()
-                .eq_ignore_ascii_case("has(") =>
-            {
-                return Err(refuse(":has()"));
-            }
-            '.' => facts.class = true,
-            c if c.is_whitespace() => {
-                if !in_nth && !parens.is_empty() {
-                    let before = chars[..i].iter().rev().find(|ch| !ch.is_whitespace());
-                    let after = chars[i + 1..].iter().find(|ch| !ch.is_whitespace());
-                    let joins =
-                        matches!(before, Some(',' | '(')) || matches!(after, Some(',' | ')'));
-                    if !joins {
-                        return Err(refuse("a complex selector inside a pseudo-class"));
-                    }
-                } else if !in_nth && parens.is_empty() && !in_space {
-                    facts.combinators += 1;
-                }
-                in_space = true;
-                continue;
-            }
-            '>' | '+' if !in_nth && !parens.is_empty() => {
-                return Err(refuse("a complex selector inside a pseudo-class"));
-            }
-            '>' | '+' if !in_nth => facts.combinators += 1,
-            _ => {}
-        }
-        in_space = false;
+/// Compiles a CSS field string, with an optional `::attr(name)` suffix.
+///
+/// # Errors
+/// [`Error::Config`] for an empty, too long, or unsupported selector, or a
+/// malformed `::attr(...)` suffix.
+pub(crate) fn compile(css: &str) -> Result<CssTarget, Error> {
+    let css = css.trim();
+    if css.is_empty() {
+        return Err(bad("empty selector"));
     }
-    Ok(facts)
+    if css.len() > MAX_SELECTOR_BYTES {
+        return Err(bad("longer than 1024 bytes"));
+    }
+    let (sel_text, attr) = split_attr(css)?;
+    let list = parse_list(sel_text)?;
+    let may_test_class = list
+        .iter()
+        .any(|c| c.parts.iter().any(|(_, p)| p.simples.iter().any(has_class)));
+    let canonical = canonical(&list);
+    let selector = Selector::parse(&canonical).map_err(|_| bad("not accepted by the parser"))?;
+    Ok(CssTarget {
+        selector,
+        attr,
+        may_test_class,
+        canonical,
+    })
 }
 
 /// Refuses a page with more class tokens than the budget allows. Only a
@@ -354,25 +727,132 @@ mod tests {
     }
 
     #[test]
-    fn nested_and_sibling_combinators_refused() {
+    fn strict_grammar_refuses_bypasses() {
         for bad in [
-            ":is(q div x12) div",
-            "p:not(a b)",
-            "p:has(~ q)",
-            "p:has(q)",
-            "div:is(a > b)",
-            "h2 ~ p",
+            "p/*\"*/ ~ p",
+            "p/*[*/ ~ p",
+            "p/*\"*/:has(q)",
+            "p:\\68 as(q)",
+            "p/*\"*/.price",
             "p ~ p",
-        ] {
-            assert!(matches!(compile(bad), Err(Error::Config(_))), "{bad}");
-        }
-        for ok in [
+            "p:has(q)",
+            ":empty p",
+            ":last-child p",
+            "[class~=zz] p",
+            "p:first-child q",
+            "p::before",
+            "p:hover",
             "div:is(.a, .b)",
-            "p[data-x~='a~b']",
-            "li:nth-child(2n+1)",
-            "div > p",
+            "div:not(p q)",
+            "p,",
+            ",p",
+            "p >",
+            "p:nth-child(x)",
+            "p\\,q",
+            "a{}",
+            "p:not(:first-child)",
+            "*|p",
+            "p|q",
         ] {
-            assert!(compile(ok).is_ok(), "{ok}");
+            assert!(compile(bad).is_err(), "accepted: {bad}");
+        }
+    }
+
+    #[test]
+    fn strict_grammar_accepts_allowed_forms() {
+        for ok in [
+            "div",
+            "*",
+            "#main",
+            ".price",
+            "a[href$=\".pdf\"]",
+            "li:nth-child(2n+1)",
+            "li:nth-of-type(odd)",
+            "p:last-child",
+            "ul > li + li:first-child",
+            "div .a, p#x",
+            "p:not(.x)",
+            "div > p",
+            "[data-x]",
+            "input[type=text]",
+        ] {
+            assert!(compile(ok).is_ok(), "refused: {ok}");
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(4_000))]
+
+        #[test]
+        fn accepted_selectors_are_clean_and_never_panic(
+            input in "[a-z0-9 .#:\\[\\]\"'=~*/(),>+|^$-]{0,48}"
+        ) {
+            if let Ok(target) = compile(&input) {
+                assert_clean(&target.canonical);
+            }
+        }
+    }
+
+    /// Re-tokenises the canonical text with cssparser and fails on any token
+    /// outside the grammar: a comment, `~` as a combinator, a backslash, an
+    /// `@` rule, or a pseudo or function name that is not allowed.
+    fn assert_clean(css: &str) {
+        let mut parser = cssparser::Parser::new(css);
+        walk(&mut parser, css);
+    }
+
+    fn walk(parser: &mut cssparser::Parser<'_>, css: &str) {
+        use cssparser::Token;
+        while let Ok(token) = parser.next_including_whitespace_and_comments().cloned() {
+            match token {
+                Token::Comment(_) | Token::AtKeyword(_) => {
+                    panic!("rejected construct in canonical selector: {css}");
+                }
+                Token::Delim(c) => assert!(
+                    matches!(c, '.' | '*' | '>' | '+' | ',' | '='),
+                    "rejected delimiter {c:?} in canonical selector: {css}"
+                ),
+                Token::Colon => {
+                    let next = parser.next_including_whitespace().cloned();
+                    match next {
+                        Ok(Token::Ident(name)) => assert!(
+                            matches!(
+                                name.to_ascii_lowercase().as_str(),
+                                "first-child" | "first-of-type" | "last-child" | "last-of-type"
+                            ),
+                            "pseudo not allowed: {name} in {css}"
+                        ),
+                        Ok(Token::Function(name)) => assert!(
+                            matches!(
+                                name.to_ascii_lowercase().as_str(),
+                                "nth-child" | "nth-of-type" | "not"
+                            ),
+                            "function not allowed: {name} in {css}"
+                        ),
+                        _ => panic!("bad colon in canonical selector: {css}"),
+                    }
+                }
+                Token::Function(name) => {
+                    assert!(
+                        matches!(
+                            name.to_ascii_lowercase().as_str(),
+                            "nth-child" | "nth-of-type" | "not"
+                        ),
+                        "function not allowed: {name} in {css}"
+                    );
+                    let _ = parser.parse_nested_block(|p| {
+                        walk(p, css);
+                        Ok::<(), cssparser::ParseError<()>>(())
+                    });
+                }
+                Token::ParenthesisBlock | Token::SquareBracketBlock | Token::CurlyBracketBlock => {
+                    let _ = parser.parse_nested_block(|p| {
+                        walk(p, css);
+                        Ok::<(), cssparser::ParseError<()>>(())
+                    });
+                }
+                _ => {}
+            }
         }
     }
 

@@ -246,11 +246,18 @@ fn json_field(
     if matches.is_empty() {
         // A source that looked like a payload but did not parse may have held
         // the value: report that rather than a silent miss (PLAN 4.6.1).
+        // A required field must not be silently lost, so it reports the
+        // parse error. An optional field is listed as missing with a warning,
+        // so one bad marker never fails the whole extraction.
         if !found.broken().is_empty() {
-            return Err(Error::Extraction(format!(
+            let message = format!(
                 "embedded JSON could not be read ({} source(s)) and none has `{path_text}`",
                 found.broken().len()
-            )));
+            );
+            if spec.required {
+                return Err(Error::Extraction(message));
+            }
+            push_warning(warnings, format!("field `{}`: {message}", spec.name));
         }
         return Ok(Attempt::Missing);
     }
@@ -449,6 +456,25 @@ mod tests {
         assert_eq!(out.missing_optional, vec!["nums".to_owned()]);
         assert!(warnings.len() <= 101, "{}", warnings.len());
         assert!(warnings.iter().all(|w| w.len() < 300), "echo not clipped");
+    }
+
+    #[test]
+    fn broken_source_is_warning_for_optional_field() {
+        let page = "<html><body><script>// window.__NUXT__ = set by server\nvar s='window.__NUXT__=';</script><h1>T</h1></body></html>";
+        let mut optional = field("price", "", FieldType::Float, false);
+        optional.selector = Selector::JsonPath("$.price".to_owned());
+        let mut required = optional.clone();
+        required.required = true;
+        let s = schema(vec![field("title", "h1", FieldType::Str, true), optional]);
+        let (out, warnings) = extract_with_warnings(page, &url(), &s).unwrap();
+        assert_eq!(out.fields.get("title"), Some(&json!("T")));
+        assert_eq!(out.missing_optional, vec!["price".to_owned()]);
+        assert!(warnings.iter().any(|w| w.contains("price")), "{warnings:?}");
+        let s = schema(vec![required]);
+        assert!(matches!(
+            extract_with_warnings(page, &url(), &s),
+            Err(Error::Extraction(_))
+        ));
     }
 
     #[test]

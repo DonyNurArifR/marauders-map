@@ -108,7 +108,12 @@ fn grouped(text: &str, sep: char) -> bool {
     let Some(first) = parts.next() else {
         return false;
     };
-    (1..=3).contains(&first.len()) && digits(first) && parts.all(|p| p.len() == 3 && digits(p))
+    // A first group of "0" or with a leading zero is not a thousands group:
+    // "0,999" is the decimal 0.999 and "012,345" is not an integer.
+    (1..=3).contains(&first.len())
+        && !first.starts_with('0')
+        && digits(first)
+        && parts.all(|p| p.len() == 3 && digits(p))
 }
 
 fn without_separators(text: &str) -> String {
@@ -168,7 +173,8 @@ fn decimal_split(body: &str) -> Option<(String, Option<String>)> {
             if !digits(after) {
                 return None;
             }
-            if after.len() == 3 && (1..=3).contains(&before.len()) && digits(before) {
+            let lead_zero = before.starts_with('0');
+            if after.len() == 3 && (1..=3).contains(&before.len()) && !lead_zero && digits(before) {
                 return Some((format!("{before}{after}"), None));
             }
             (before.is_empty() || digits(before))
@@ -298,6 +304,18 @@ mod tests {
         for bad in ["1,23.45", "1.5,5", "1.234.5", "5.", ",,5", "1..5"] {
             assert!(v(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn zero_leading_group_is_not_thousands() {
+        let f = |s| scalar(&FieldType::Float, s, &base());
+        assert_eq!(f("0.125"), Ok(json!(0.125)));
+        assert_eq!(f("0,999"), Ok(json!(0.999)));
+        assert_eq!(f("-0.500"), Ok(json!(-0.5)));
+        assert_eq!(f("012,345"), Ok(json!(12.345)));
+        let i = |s| scalar(&FieldType::Int, s, &base());
+        assert!(i("0.125").is_err());
+        assert!(i("012,345").is_err());
     }
 
     #[test]
