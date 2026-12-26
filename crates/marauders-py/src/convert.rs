@@ -41,7 +41,7 @@ pub(crate) fn config_from_options(options: &Bound<'_, PyDict>) -> Result<Config,
         builder = apply(builder, &name, &value)?;
     }
     if use_cache {
-        builder = builder.cache(Some(memory_store(max_bytes)));
+        builder = builder.cache(Some(memory_store(max_bytes)?));
     }
     builder.build()
 }
@@ -55,15 +55,32 @@ const DEFAULT_CACHE_MAX_BYTES: u64 = 256 * 1024 * 1024;
 /// Process-wide in-memory caches, one per `cache_max_bytes` value. Sharing the
 /// store is what lets a later call hit an earlier call's entries (PLAN 4.15).
 /// Entries stay until evicted; each store is capped at its byte limit.
-static MEMORY_STORES: OnceLock<Mutex<HashMap<u64, Arc<dyn Cache>>>> = OnceLock::new();
+/// The registry and the process that created it. A forked child must not lock
+/// it: the parent may have held the lock at the moment of the fork.
+struct Registry {
+    owner: u32,
+    stores: Mutex<HashMap<u64, Arc<dyn Cache>>>,
+}
 
-fn memory_store(max_bytes: u64) -> Arc<dyn Cache> {
-    let stores = MEMORY_STORES.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut map = stores.lock().unwrap_or_else(PoisonError::into_inner);
-    Arc::clone(
-        map.entry(max_bytes)
-            .or_insert_with(|| Arc::new(MemoryCache::new(MEMORY_CACHE_ENTRIES, max_bytes))),
-    )
+static MEMORY_STORES: OnceLock<Registry> = OnceLock::new();
+
+fn memory_store(max_bytes: u64) -> Result<Arc<dyn Cache>, Error> {
+    let registry = MEMORY_STORES.get_or_init(|| Registry {
+        owner: std::process::id(),
+        stores: Mutex::new(HashMap::new()),
+    });
+    if registry.owner != std::process::id() {
+        return Err(Error::Internal(
+            "response cache used in a forked child; start a new process".to_owned(),
+        ));
+    }
+    let mut map = registry
+        .stores
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    Ok(Arc::clone(map.entry(max_bytes).or_insert_with(|| {
+        Arc::new(MemoryCache::new(MEMORY_CACHE_ENTRIES, max_bytes))
+    })))
 }
 
 #[allow(clippy::too_many_lines)] // one arm per option, in PLAN 4.4.1 order

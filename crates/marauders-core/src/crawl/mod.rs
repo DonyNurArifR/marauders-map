@@ -194,6 +194,9 @@ pub struct CrawlStream {
     /// `enqueue` was called since the loop last went idle.
     dirty: bool,
     done: bool,
+    /// Process that created the stream. A forked child must not touch the
+    /// channels or the task handle, which belong to the parent's runtime.
+    owner: u32,
 }
 
 /// What a bounded wait on the stream produced.
@@ -222,6 +225,20 @@ impl CrawlStream {
         self.summary.as_ref()
     }
 
+    /// `true` in a process forked after the stream was created. Such a stream
+    /// must not be used or dropped there: its channels and task belong to the
+    /// parent's runtime. Call [`leak`](Self::leak) instead of dropping it.
+    #[must_use]
+    pub fn forked(&self) -> bool {
+        std::process::id() != self.owner
+    }
+
+    /// Forgets the stream without running its destructor. For a forked child
+    /// only: dropping the channels there can wake the parent's I/O driver.
+    pub fn leak(self) {
+        std::mem::forget(self);
+    }
+
     /// Offers URLs to the running crawl (PLAN 4.10.4). Each URL is parsed with
     /// [`normalize`]; unparseable or over-long ones are skipped. The rest go
     /// through the frontier rules: scope, dedup, `max_depth` and `max_pages`.
@@ -236,6 +253,9 @@ impl CrawlStream {
     /// [`MAX_PENDING_ENQUEUE`] would be exceeded. [`Error::Internal`] when the
     /// crawl has ended.
     pub fn enqueue(&mut self, urls: &[&str], depth: u16) -> Result<usize, Error> {
+        if self.forked() {
+            return Err(Error::Internal(FORKED.to_owned()));
+        }
         if self.done {
             return Err(Error::Internal("crawl has ended".to_owned()));
         }
@@ -283,6 +303,9 @@ impl CrawlStream {
     /// [`Error::Internal`] when the runtime cannot be used (for example after a
     /// fork) or the call is made from inside an async context.
     pub fn poll_next(&mut self, wait: Option<Duration>) -> Result<Poll, Error> {
+        if self.forked() {
+            return Err(Error::Internal(FORKED.to_owned()));
+        }
         if self.done {
             return Ok(Poll::Ended);
         }
@@ -340,6 +363,11 @@ impl CrawlStream {
     /// Ends the crawl now: no new request starts, in-flight tasks are aborted.
     pub fn cancel(&mut self) {
         self.done = true;
+        if self.forked() {
+            // The handle and channels belong to the parent's runtime: touching
+            // them here can wake its I/O driver. The owner leaks the stream.
+            return;
+        }
         self.rx.close();
         if let Some(handle) = self.handle.take() {
             handle.abort();
@@ -370,6 +398,13 @@ impl Iterator for CrawlStream {
 
 impl Drop for CrawlStream {
     fn drop(&mut self) {
+        if self.forked() {
+            // Not ours to abort: see `leak`. The owner forgets forked streams.
+            if let Some(handle) = self.handle.take() {
+                std::mem::forget(handle);
+            }
+            return;
+        }
         if let Some(handle) = self.handle.take() {
             handle.abort();
         }
@@ -427,8 +462,12 @@ pub(crate) fn crawl_with(
         anchor,
         dirty: false,
         done: false,
+        owner: std::process::id(),
     })
 }
+
+/// Message for a stream used in a process forked after it was created.
+const FORKED: &str = "crawl stream used in a forked child; start a new crawl";
 
 /// What the loop sends to the consumer.
 ///

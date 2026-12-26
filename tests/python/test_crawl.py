@@ -14,7 +14,7 @@ import select
 import socket
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 
 import marauders_map
@@ -24,6 +24,7 @@ from marauders_map import (
     Config,
     ConfigError,
     CrawlError,
+    CrawlIterator,
     CrawlSummary,
     FetchError,
     FetchResult,
@@ -321,40 +322,39 @@ def test_concurrent_next_from_second_thread_is_clean_error(site: Site) -> None:
     crawler.close()
 
 
-@pytest.mark.skipif(not hasattr(os, "fork"), reason="os.fork is POSIX only")
-def test_fork_after_use_raises_marauders_error(site: Site) -> None:
-    crawler = crawl([site.base + "/"], _cfg())
-    assert isinstance(next(crawler), FetchResult)
+def _forked_child_report(crawler: CrawlIterator, spare: list[CrawlIterator], site: Site) -> str:
+    """Forks; the child uses a crawl started before the fork and reports each outcome.
+
+    Returns the child's report, one `step=outcome` line per call. The child never
+    returns into pytest.
+    """
+    read_end, write_end = os.pipe()
     pid = os.fork()
-    if pid == 0:  # child: never return into pytest
-        code = 0
-        try:
-            next(crawler)
-            code = 1  # next() must raise
-        except MaraudersError:
-            pass
-        except BaseException:
-            code = 2
-        try:
-            crawl([site.base + "/"], _cfg())
-            code = code or 3  # crawl() must raise
-        except MaraudersError:
-            pass
-        except BaseException:
-            code = 4
-        # These must return or raise, never hang (the parent waits with a bound).
-        for call in (
-            lambda: crawler.close(),
-            lambda: crawler.summary,
-            lambda: crawler._enqueue([site.base + "/c"], 1),
-        ):
+    if pid == 0:  # child
+        os.close(read_end)
+        lines: list[str] = []
+
+        def step(name: str, call: Callable[[], object]) -> None:
             try:
                 call()
-            except MaraudersError:
-                pass
-            except BaseException:
-                code = code or 5
-        os._exit(code)
+                lines.append(f"{name}=returned")
+            except MaraudersError as exc:
+                lines.append(f"{name}=MaraudersError: {exc}")
+            except BaseException as exc:
+                lines.append(f"{name}=UNEXPECTED {type(exc).__name__}: {exc}")
+
+        step("next", lambda: next(crawler))
+        step("crawl", lambda: crawl([site.base + "/"], _cfg()))
+        step("close", crawler.close)
+        step("summary", lambda: crawler.summary)
+        step("enqueue", lambda: crawler._enqueue([site.base + "/c"], 1))
+        # Dropping the spare iterator in the child runs its destructor path.
+        spare.clear()
+        step("drop", lambda: None)
+        os.write(write_end, "\n".join(lines).encode())
+        os.close(write_end)
+        os._exit(0)
+    os.close(write_end)
     deadline = time.monotonic() + 30
     while True:
         done_pid, status = os.waitpid(pid, os.WNOHANG)
@@ -363,10 +363,37 @@ def test_fork_after_use_raises_marauders_error(site: Site) -> None:
         if time.monotonic() > deadline:
             os.kill(pid, 9)
             os.waitpid(pid, 0)
+            os.close(read_end)
             pytest.fail("forked child hung")
-        time.sleep(0.05)
-    assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0
-    crawler.close()
+        time.sleep(0.02)
+    report = b""
+    while chunk := os.read(read_end, 65536):
+        report += chunk
+    os.close(read_end)
+    assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, report.decode()
+    return report.decode()
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="os.fork is POSIX only")
+def test_fork_after_use_raises_marauders_error(site: Site) -> None:
+    # Repeated forks: a child that touched the parent's runtime or locks failed
+    # in a fraction of forks, so one fork is not enough to see it.
+    for attempt in range(8):
+        crawler = crawl([site.base + "/wide"], _cfg(max_depth=1, per_host_concurrency=4))
+        assert isinstance(next(crawler), FetchResult)
+        time.sleep(0.2)  # let slow pages get in flight before the fork
+        spare = [crawl([site.base + "/wide"], _cfg())]
+        assert isinstance(next(spare[0]), FetchResult)
+        report = _forked_child_report(crawler, spare, site)
+        outcomes = dict(line.split("=", 1) for line in report.splitlines())
+        for name in ("next", "crawl", "summary", "enqueue"):
+            assert outcomes.get(name, "").startswith("MaraudersError"), (
+                f"attempt {attempt}: child report:\n{report}"
+            )
+        # close and dropping are no-ops in a forked child.
+        for name in ("close", "drop"):
+            assert outcomes.get(name) == "returned", f"attempt {attempt}: child report:\n{report}"
+        crawler.close()
 
 
 def test_crawl_rejects_bad_arguments() -> None:
