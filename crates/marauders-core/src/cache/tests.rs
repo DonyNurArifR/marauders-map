@@ -449,6 +449,22 @@ fn no_store_private_and_vary_star_not_cached() {
         "private"
     );
     assert_eq!(stores_for(&[("vary", "Accept-Language, *")]), 0, "Vary: *");
+    // Directives with arguments are still the directive (fix round 2, D).
+    assert_eq!(
+        stores_for(&[("cache-control", "private=\"Set-Cookie\"")]),
+        0,
+        "private with a field name"
+    );
+    assert_eq!(
+        stores_for(&[("cache-control", "max-age=60, no-store=1")]),
+        0,
+        "no-store with an argument"
+    );
+    assert_eq!(
+        stores_for(&[("cache-control", "PRIVATE=\"x\"")]),
+        0,
+        "upper case directive with an argument"
+    );
     assert_eq!(
         stores_for(&[("cache-control", "public, max-age=60")]),
         1,

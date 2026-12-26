@@ -279,6 +279,9 @@ async fn fetch_mode(
         Ok(found) => found,
         Err(_) => Err(deadline.expired()),
     };
+    // Ends the fetch's entry in the crawl's dispatch record, if it never reached
+    // its spacing point (cache hit, refusal, stop, error).
+    gate.start(url);
     if mode == Mode::Page
         && let Ok(fetched) = &result
         && let Some(entry) = cacheable(fetched)
@@ -342,6 +345,9 @@ async fn fetch_inner(
             ));
         }
         let delay = effective_delay(cfg.per_host_delay, decision.crawl_delay);
+        // The spacing point: the crawl may now dispatch the host's next request
+        // (fix round 2, A). Nothing awaits between this and the reservation.
+        gate.start(url);
         slot.space(delay, deadline).await?;
         // The host may have stopped while this hop waited for its slot.
         if let Some(refused) = refusal(gate, &request_url, &current, &warnings) {
@@ -614,8 +620,16 @@ fn not_storable(headers: &[(String, String)]) -> bool {
         if name.eq_ignore_ascii_case("cache-control") {
             value
                 .split(',')
-                .map(|token| token.trim().to_ascii_lowercase())
-                .any(|token| token == "no-store" || token == "private")
+                // A directive may carry an argument: `private="X"` is `private`.
+                .map(|token| {
+                    token
+                        .split('=')
+                        .next()
+                        .unwrap_or_default()
+                        .trim()
+                        .to_ascii_lowercase()
+                })
+                .any(|name| name == "no-store" || name == "private")
         } else if name.eq_ignore_ascii_case("vary") {
             value.split(',').any(|token| token.trim() == "*")
         } else {

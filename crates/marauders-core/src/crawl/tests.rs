@@ -808,3 +808,254 @@ fn sitemaps_seed_the_frontier() {
     let urls = urls_ok(&items);
     assert!(urls.contains("https://sm-seed.test/s1") && urls.contains("https://sm-seed.test/s2"));
 }
+
+/// Delays the reply to chosen URLs, and records when each URL is sent, so a
+/// test can order responses on one host.
+struct Timed {
+    inner: Arc<FakeTransport>,
+    delays: HashMap<String, Duration>,
+    starts: Mutex<Vec<(String, Instant)>>,
+}
+
+impl Timed {
+    fn new(inner: Arc<FakeTransport>, delays: &[(&str, Duration)]) -> Self {
+        Self {
+            inner,
+            delays: delays.iter().map(|(u, d)| ((*u).to_owned(), *d)).collect(),
+            starts: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn first_start(&self, url: &str) -> Instant {
+        lock(&self.starts)
+            .iter()
+            .find(|(u, _)| u == url)
+            .map(|(_, at)| *at)
+            .unwrap()
+    }
+}
+
+impl Transport for Timed {
+    fn get(&self, req: GetRequest) -> BoxFuture<'_, Result<Head, Error>> {
+        Box::pin(async move {
+            let url = req.url.to_string();
+            lock(&self.starts).push((url.clone(), Instant::now()));
+            if let Some(delay) = self.delays.get(&url) {
+                tokio::time::sleep(*delay).await;
+            }
+            self.inner.get(req).await
+        })
+    }
+
+    fn pin(&self, host: &str, addrs: &[IpAddr]) {
+        self.inner.pin(host, addrs);
+    }
+}
+
+#[test]
+fn request_deadline_excludes_spacing_wait() {
+    // Two links are queued at once on one host, 1.5 s apart, with a 1 s request
+    // limit. The second must wait for its spacing, not inside its own deadline.
+    let fake = Arc::new(FakeTransport::default());
+    page(
+        &fake,
+        "https://spacing-a.test/",
+        &["https://spacing-a.test/b", "https://spacing-a.test/c"],
+    );
+    page(&fake, "https://spacing-a.test/b", &[]);
+    page(&fake, "https://spacing-a.test/c", &[]);
+    let (items, summary) = run(
+        cfg()
+            .per_host_delay(Duration::from_millis(1500))
+            .connect_timeout(Duration::from_secs(1))
+            .total_timeout(Duration::from_secs(1))
+            .per_host_concurrency(2),
+        Arc::clone(&fake) as Arc<dyn Transport>,
+        &["https://spacing-a.test/"],
+        Arc::new(HostGate::default()),
+    );
+    assert_eq!(items.len(), 3);
+    assert_eq!(
+        summary.errors, 0,
+        "a spacing wait must not time a request out"
+    );
+}
+
+#[test]
+fn crawl_delay_excludes_spacing_wait() {
+    // Same as above with the spacing from robots.txt Crawl-delay: 3 and a 2 s limit.
+    let fake = Arc::new(FakeTransport::default());
+    fake.reply(
+        "https://crawl-delay.test/robots.txt",
+        200,
+        &[("content-type", "text/plain")],
+        b"User-agent: *\nCrawl-delay: 3\n",
+    );
+    page(
+        &fake,
+        "https://crawl-delay.test/",
+        &["https://crawl-delay.test/b", "https://crawl-delay.test/c"],
+    );
+    page(&fake, "https://crawl-delay.test/b", &[]);
+    page(&fake, "https://crawl-delay.test/c", &[]);
+    let (items, summary) = run(
+        cfg()
+            .robots(RobotsMode::Respect)
+            .connect_timeout(Duration::from_secs(1))
+            .total_timeout(Duration::from_secs(2))
+            .per_host_concurrency(2),
+        Arc::clone(&fake) as Arc<dyn Transport>,
+        &["https://crawl-delay.test/"],
+        Arc::new(HostGate::default()),
+    );
+    assert_eq!(items.len(), 3);
+    assert_eq!(summary.errors, 0, "Crawl-delay must not time a request out");
+}
+
+#[test]
+fn retry_after_defers_host_without_spacing() {
+    // Per-host delay is zero. /a answers 503 with Retry-After: 1 and then 200 on
+    // its retry. /b (slow) links to /c, which is queued while /a's Retry-After
+    // defers the host: /c must not start before that deferral ends.
+    let fake = Arc::new(FakeTransport::default());
+    let retry_after = [("retry-after", "1")];
+    fake.reply("https://retry-after.test/a", 503, &retry_after, b"busy");
+    page(&fake, "https://retry-after.test/a", &[]);
+    page(&fake, "https://retry-after.test/", &[]);
+    page(
+        &fake,
+        "https://retry-after.test/b",
+        &["https://retry-after.test/c"],
+    );
+    page(&fake, "https://retry-after.test/c", &[]);
+    let timed = Arc::new(Timed::new(
+        Arc::clone(&fake),
+        &[("https://retry-after.test/b", Duration::from_millis(300))],
+    ));
+    let (items, _) = run(
+        cfg()
+            .per_host_concurrency(2)
+            .retries(1)
+            .connect_timeout(Duration::from_secs(1))
+            .total_timeout(Duration::from_secs(5)),
+        Arc::clone(&timed) as Arc<dyn Transport>,
+        &["https://retry-after.test/a", "https://retry-after.test/b"],
+        Arc::new(HostGate::default()),
+    );
+    assert_eq!(items.len(), 3, "a, b and c are all reported");
+    let gap = timed
+        .first_start("https://retry-after.test/c")
+        .duration_since(timed.first_start("https://retry-after.test/a"));
+    assert!(
+        gap >= Duration::from_millis(900),
+        "c started {gap:?} after a; Retry-After must defer the host"
+    );
+}
+
+#[test]
+fn stopped_host_queue_refused_without_retry_after_wait() {
+    // Both links answer 503 with Retry-After: 5 and no retries. The first stops
+    // the host; the second is queued behind it and must be refused at once, not
+    // after the 5 s deferral.
+    let fake = Arc::new(FakeTransport::default());
+    let retry_after = [("retry-after", "5")];
+    page(
+        &fake,
+        "https://stop-idle.test/",
+        &["https://stop-idle.test/b", "https://stop-idle.test/c"],
+    );
+    for path in ["b", "c"] {
+        fake.reply(
+            &format!("https://stop-idle.test/{path}"),
+            503,
+            &retry_after,
+            b"busy",
+        );
+    }
+    let started = Instant::now();
+    let (items, summary) = run(
+        cfg()
+            .per_host_concurrency(1)
+            .retries(0)
+            .total_timeout(Duration::from_secs(10)),
+        Arc::clone(&fake) as Arc<dyn Transport>,
+        &["https://stop-idle.test/"],
+        Arc::new(HostGate::default()),
+    );
+    assert_eq!(items.len(), 3);
+    assert_eq!(summary.pages_stopped.values().sum::<usize>(), 2);
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "a stopped host's queue waited {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn stalled_consumer_ends_crawl_at_time_limit() {
+    // 100 links, a 800 ms crawl limit, and a consumer that reads nothing for
+    // 1.5 s. The send bound ends the crawl at the limit, and an item that was not
+    // delivered is not counted.
+    let fake = Arc::new(FakeTransport::default());
+    let kids: Vec<String> = (0..100).map(|i| format!("/s{i}")).collect();
+    let refs: Vec<&str> = kids.iter().map(String::as_str).collect();
+    page(&fake, "https://stall.test/", &refs);
+    for kid in &kids {
+        page(&fake, &format!("https://stall.test{kid}"), &[]);
+    }
+    let guard = Arc::new(RunGuard::new(
+        cfg()
+            .follow_scope(Scope::Any)
+            .per_host_concurrency(4)
+            .max_crawl_duration(Duration::from_millis(800))
+            .build()
+            .unwrap(),
+        Arc::new(AnyPublic),
+        Arc::clone(&fake) as Arc<dyn Transport>,
+    ));
+    let seed = Url::parse("https://stall.test/").unwrap();
+    let mut stream = crawl_with(
+        guard,
+        Arc::new(TokioPause),
+        Arc::new(HostGate::default()),
+        vec![seed],
+    )
+    .unwrap();
+    std::thread::sleep(Duration::from_millis(1500));
+    let items: Vec<CrawlItem> = stream.by_ref().collect();
+    let summary = stream.summary().cloned().unwrap();
+    assert!(items.len() < 101, "got {} items", items.len());
+    let counted = summary.pages_ok
+        + summary.errors
+        + summary.pages_skipped
+        + summary.pages_needs_browser
+        + summary.pages_stopped.values().sum::<usize>();
+    assert_eq!(counted, items.len(), "only delivered items are counted");
+    assert!(
+        summary.elapsed < Duration::from_millis(1400),
+        "the crawl ran {:?} against a 800 ms limit",
+        summary.elapsed
+    );
+}
+
+#[test]
+fn sitemap_drops_reach_the_summary() {
+    // One sitemap URL is out of scope: it is dropped before the frontier and must
+    // still be counted in the summary (PLAN 4.8.2).
+    let fake = Arc::new(FakeTransport::default());
+    page(&fake, "https://sm-drop.test/", &[]);
+    fake.reply(
+        "https://sm-drop.test/sitemap.xml",
+        200,
+        &[("content-type", "application/xml")],
+        b"<?xml version=\"1.0\"?><urlset><url><loc>https://sm-drop.test/s1</loc></url><url><loc>https://elsewhere.test/x</loc></url></urlset>",
+    );
+    page(&fake, "https://sm-drop.test/s1", &[]);
+    let (_, summary) = run(
+        cfg().sitemaps(true),
+        Arc::clone(&fake) as Arc<dyn Transport>,
+        &["https://sm-drop.test/"],
+        Arc::new(HostGate::default()),
+    );
+    assert_eq!(summary.urls_dropped_by_scope, 1);
+}
