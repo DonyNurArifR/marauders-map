@@ -936,6 +936,7 @@ checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 name = "marauders-core"
 version = "0.1.0"
 dependencies = [
+ "encoding_rs",
  "html5ever",
  "proptest",
  "reqwest",
@@ -945,6 +946,7 @@ dependencies = [
  "thiserror",
  "time",
  "tokio",
+ "tracing",
  "url",
  "webpki-roots",
 ]
@@ -2057,7 +2059,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9261c4c33832b1ab2d4467efefbcb48b616461db0bc85dbbb398ef8058d71e77"
 dependencies = [
  "pin-project-lite",
+ "tracing-attributes",
  "tracing-core",
+]
+
+[[package]]
+name = "tracing-attributes"
+version = "0.1.32"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a1bf18edb3c3149ac77584ae2b04ad490ff938f9acf35a61296cf105509fef64"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
 ]
 
 [[package]]

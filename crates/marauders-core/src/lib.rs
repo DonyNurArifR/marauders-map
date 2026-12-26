@@ -7,7 +7,9 @@ mod classify;
 pub mod config;
 mod dom;
 pub mod error;
+pub mod fetch;
 pub mod guard;
+mod limits;
 mod measure;
 pub mod normalize;
 mod plan;
@@ -23,6 +25,7 @@ mod test_support;
 pub use classify::classify;
 pub use config::{Config, ConfigBuilder, RobotsMode, Scope, SsrfMode};
 pub use error::Error;
+pub use fetch::fetch;
 pub use measure::measure;
 pub use plan::plan;
 pub use types::{

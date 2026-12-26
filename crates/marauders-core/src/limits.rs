@@ -1,0 +1,149 @@
+//! Per-host limits (PLAN 4.21): in-flight requests and request spacing.
+//!
+//! One process-wide registry keyed by scheme, host and port, in memory only
+//! (G70). `fetch` and `crawl` share it, so repeated fetches to one host are
+//! spaced like crawl requests. Crawl-delay (4.8.1) raises the spacing through
+//! the caller's `delay` argument; it never lowers it.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::Duration;
+
+use tokio::sync::Notify;
+use tokio::time::Instant;
+use url::Url;
+
+use crate::error::Error;
+
+#[derive(Default)]
+struct HostState {
+    in_flight: usize,
+    /// Earliest start for the next request to this host.
+    next_start: Option<Instant>,
+}
+
+#[derive(Default)]
+struct HostEntry {
+    state: Mutex<HostState>,
+    freed: Notify,
+}
+
+type Registry = Mutex<HashMap<String, Arc<HostEntry>>>;
+
+static REGISTRY: OnceLock<Registry> = OnceLock::new();
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The registry key for `url`: `scheme://host:port`.
+///
+/// # Errors
+/// [`Error::InvalidUrl`] if the URL has no host or no port.
+pub(crate) fn key(url: &Url) -> Result<String, Error> {
+    let host = url
+        .host_str()
+        .ok_or_else(|| Error::InvalidUrl("URL has no host".to_owned()))?;
+    let port = url
+        .port_or_known_default()
+        .ok_or_else(|| Error::InvalidUrl("URL has no port".to_owned()))?;
+    Ok(format!("{}://{host}:{port}", url.scheme()))
+}
+
+fn entry(key: String) -> Arc<HostEntry> {
+    let registry = REGISTRY.get_or_init(|| Mutex::new(HashMap::new()));
+    Arc::clone(lock(registry).entry(key).or_default())
+}
+
+/// One in-flight request slot for a host. Released on drop.
+pub(crate) struct HostSlot {
+    entry: Arc<HostEntry>,
+}
+
+/// Waits for a free slot for `url`'s host, with at most `concurrency`
+/// requests in flight (4.21). The limit is the value of the caller's config.
+/// Retries of one URL keep this slot (4.22).
+///
+/// # Errors
+/// [`Error::InvalidUrl`] if the URL has no host or port.
+pub(crate) async fn acquire(url: &Url, concurrency: u16) -> Result<HostSlot, Error> {
+    let entry = entry(key(url)?);
+    let limit = usize::from(concurrency.max(1));
+    loop {
+        {
+            let mut state = lock(&entry.state);
+            if state.in_flight < limit {
+                state.in_flight += 1;
+                drop(state);
+                return Ok(HostSlot { entry });
+            }
+        }
+        entry.freed.notified().await;
+    }
+}
+
+impl HostSlot {
+    /// Waits until this host's spacing allows the next request start. Starts
+    /// are reserved in order, `delay` apart, so concurrent callers queue.
+    pub(crate) async fn space(&self, delay: Duration) {
+        if delay.is_zero() {
+            return;
+        }
+        let ready = {
+            let mut state = lock(&self.entry.state);
+            let now = Instant::now();
+            let at = state.next_start.map_or(now, |next| next.max(now));
+            state.next_start = Some(at + delay);
+            at
+        };
+        tokio::time::sleep_until(ready).await;
+    }
+}
+
+impl Drop for HostSlot {
+    fn drop(&mut self) {
+        {
+            let mut state = lock(&self.entry.state);
+            state.in_flight = state.in_flight.saturating_sub(1);
+        }
+        self.entry.freed.notify_one();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use url::Url;
+
+    use super::acquire;
+    use crate::runtime::block_on;
+
+    #[test]
+    fn concurrency_limit_blocks_second_slot_until_release() {
+        let url = Url::parse("http://limit-test.invalid:8080/").unwrap();
+        let outcome = block_on(async {
+            let first = acquire(&url, 1).await.unwrap();
+            let blocked = tokio::time::timeout(Duration::from_millis(100), acquire(&url, 1)).await;
+            drop(first);
+            let second = tokio::time::timeout(Duration::from_secs(5), acquire(&url, 1)).await;
+            (blocked.is_err(), second.is_ok())
+        })
+        .unwrap();
+        assert_eq!(outcome, (true, true));
+    }
+
+    #[test]
+    fn space_reserves_start_times_in_order() {
+        let url = Url::parse("http://spacing-test.invalid:8081/").unwrap();
+        let elapsed = block_on(async {
+            let slot = acquire(&url, 2).await.unwrap();
+            let started = tokio::time::Instant::now();
+            slot.space(Duration::from_millis(150)).await;
+            slot.space(Duration::from_millis(150)).await;
+            started.elapsed()
+        })
+        .unwrap();
+        assert!(elapsed >= Duration::from_millis(150), "elapsed {elapsed:?}");
+    }
+}

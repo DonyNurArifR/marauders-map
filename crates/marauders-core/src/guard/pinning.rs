@@ -210,6 +210,7 @@ impl ReqwestTransport {
             .tls_backend_preconfigured(tls_config()?)
             .connect_timeout(cfg.connect_timeout)
             .read_timeout(cfg.read_idle_timeout)
+            .cookie_store(cfg.cookies)
             .user_agent(cfg.user_agent.clone());
         if let Some(proxy) = &cfg.proxy {
             let p = reqwest::Proxy::all(proxy.as_str())
