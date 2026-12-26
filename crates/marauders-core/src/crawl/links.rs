@@ -95,7 +95,10 @@ fn candidate_link(element: &ElementRef<'_>, base: &Url, follow_nofollow: bool) -
     if has_skipped_scheme(raw) {
         return None;
     }
-    let joined = base.join(raw).ok()?;
+    // A join keeps the base's userinfo, so it is stripped here.
+    let mut joined = base.join(raw).ok()?;
+    let _ = joined.set_username("");
+    let _ = joined.set_password(None);
     let url = normalize(joined.as_str()).ok()?;
     if !matches!(url.scheme(), "http" | "https") || url.as_str().len() > MAX_URL_LEN {
         return None;
@@ -207,5 +210,11 @@ mod tests {
         });
         let got = extract_links(&many, &page(), false).unwrap();
         assert_eq!(got.len(), super::MAX_LINKS_PER_PAGE);
+    }
+
+    #[test]
+    fn links_strip_userinfo() {
+        let html = r#"<a href="https://user:secret@www.example.test/a">a</a>"#;
+        assert_eq!(urls(html, false), vec!["https://www.example.test/a"]);
     }
 }

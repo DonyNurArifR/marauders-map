@@ -14,28 +14,17 @@ const LIST_DATA: &[u8] = include_bytes!("../data/public_suffix_list.dat");
 static LIST: OnceLock<Option<List>> = OnceLock::new();
 
 fn list() -> Option<&'static List> {
-    LIST.get_or_init(|| List::from_bytes(LIST_DATA).ok())
-        .as_ref()
+    LIST.get_or_init(load).as_ref()
+}
+
+/// A fresh parse of the vendored list, for a store that owns its copy.
+pub(crate) fn load() -> Option<List> {
+    List::from_bytes(LIST_DATA).ok()
 }
 
 /// Lowercase, without a trailing dot, for lookups.
 fn lookup_name(name: &str) -> String {
     name.trim_end_matches('.').to_ascii_lowercase()
-}
-
-/// `true` when `domain` is a public suffix: a name no cookie may be scoped to.
-/// The implicit `*` rule applies, so an unlisted last label counts too. Fails
-/// closed (returns `true`) for an empty name or when the list cannot be read.
-pub(crate) fn is_public_suffix(domain: &str) -> bool {
-    let name = lookup_name(domain);
-    if name.is_empty() {
-        return true;
-    }
-    let Some(list) = list() else {
-        return true;
-    };
-    list.suffix(name.as_bytes())
-        .is_none_or(|suffix| suffix.as_bytes() == name.as_bytes())
 }
 
 /// The registrable domain (eTLD+1) of `host`. `None` for an IP literal, a

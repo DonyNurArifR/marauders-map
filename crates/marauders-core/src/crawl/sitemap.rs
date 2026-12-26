@@ -47,6 +47,9 @@ pub struct SitemapReport {
     pub requests: u32,
     /// Warnings with no URL, query or page text in them.
     pub warnings: Vec<String>,
+    /// Stops from a host (SSRF, robots, rate limit, login, challenge, ...). A
+    /// host that stops gets no further sitemap requests in this run.
+    pub stops: Vec<StopReason>,
 }
 
 /// Reads the sitemaps at `seeds` and the children of any index among them
@@ -78,21 +81,26 @@ pub(crate) async fn read_with(
         }
     }
     while let Some((url, depth)) = run.queue.pop_front() {
+        let host = url.host_str().unwrap_or_default().to_owned();
+        if run.stopped_hosts.contains(&host) {
+            continue;
+        }
         if run.report.requests >= MAX_SITEMAP_REQUESTS {
             run.warn(MSG_BUDGET);
             break;
         }
         run.report.requests += 1;
-        let body = match load(guard, pause, &url).await {
-            Ok(body) => body,
-            Err(message) => {
-                run.warn(message);
+        let parsed = match load(guard, pause, &url).await {
+            Ok(parsed) => parsed,
+            Err(Failure::Stop(reason)) => {
+                run.warn(MSG_STOPPED);
+                if !run.report.stops.contains(&reason) {
+                    run.report.stops.push(reason);
+                }
+                run.stopped_hosts.insert(host);
                 continue;
             }
-        };
-        let parsed = match parse(&body) {
-            Ok(parsed) => parsed,
-            Err(message) => {
+            Err(Failure::Message(message)) => {
                 run.warn(message);
                 continue;
             }
@@ -118,9 +126,8 @@ const MSG_DOCTYPE: &str = "sitemap refused: DOCTYPE declarations are not read";
 const MSG_ROOT: &str = "sitemap root is neither urlset nor sitemapindex; skipped";
 const MSG_GZIP: &str = "sitemap gzip could not be read; skipped";
 const MSG_GZIP_CAP: &str = "sitemap over 50 MiB decoded; skipped";
-const MSG_SSRF: &str = "sitemap address refused by SSRF guard; skipped";
-const MSG_ROBOTS: &str = "sitemap disallowed by robots.txt; skipped";
-const MSG_STOPPED: &str = "sitemap request stopped; skipped";
+const MSG_STOPPED: &str = "sitemap request stopped; host gets no further sitemap requests";
+const MSG_HOST_CAP: &str = "sitemap URL cap of 50000 reached; further URLs dropped";
 const MSG_STATUS: &str = "sitemap status not successful; skipped";
 const MSG_TIMEOUT: &str = "sitemap request timed out; skipped";
 const MSG_NETWORK: &str = "sitemap network error; skipped";
@@ -132,8 +139,11 @@ struct Run<'a> {
     origin: &'a Url,
     scope: Scope,
     queue: VecDeque<(Url, u8)>,
+    /// Sitemaps ever queued, seeds included. Capped at the request budget.
+    queued: u32,
     visited: HashSet<String>,
     seen_urls: HashSet<String>,
+    stopped_hosts: HashSet<String>,
     report: SitemapReport,
 }
 
@@ -143,8 +153,10 @@ impl<'a> Run<'a> {
             origin,
             scope,
             queue: VecDeque::new(),
+            queued: 0,
             visited: HashSet::new(),
             seen_urls: HashSet::new(),
+            stopped_hosts: HashSet::new(),
             report: SitemapReport::default(),
         }
     }
@@ -155,9 +167,15 @@ impl<'a> Run<'a> {
         }
     }
 
-    /// Queues a sitemap once, at `depth`.
+    /// Queues a sitemap once, at `depth`. Nothing is queued past the request
+    /// budget, so the queue and the visited set are bounded by it.
     fn enqueue(&mut self, url: Url, depth: u8) {
+        if self.queued >= MAX_SITEMAP_REQUESTS {
+            self.warn(MSG_BUDGET);
+            return;
+        }
         if self.visited.insert(url.as_str().to_owned()) {
+            self.queued += 1;
             self.queue.push_back((url, depth));
         }
     }
@@ -169,9 +187,10 @@ impl<'a> Run<'a> {
             self.report.dropped_by_limit += 1;
             return;
         }
-        let Ok(url) = normalize(trimmed) else {
+        let Ok(mut url) = normalize(trimmed) else {
             return;
         };
+        strip_userinfo(&mut url);
         if !matches!(url.scheme(), "http" | "https") {
             return;
         }
@@ -181,7 +200,10 @@ impl<'a> Run<'a> {
         }
         match kind {
             Kind::UrlSet => {
-                if self.seen_urls.insert(url.as_str().to_owned()) {
+                if self.report.urls.len() >= MAX_SITEMAP_URLS {
+                    self.warn(MSG_HOST_CAP);
+                    self.report.dropped_by_limit += 1;
+                } else if self.seen_urls.insert(url.as_str().to_owned()) {
                     self.report.urls.push(url);
                 }
             }
@@ -196,24 +218,43 @@ impl<'a> Run<'a> {
     }
 }
 
-/// Sends one sitemap request through the pipeline and returns its decoded
-/// bytes. A stop, a non-success status or a failed request is a warning.
-async fn load(guard: &RunGuard, pause: &dyn Pause, url: &Url) -> Result<Vec<u8>, &'static str> {
+/// Why one sitemap request produced no sitemap: a stop from the host (a value
+/// for the report), or a warning.
+enum Failure {
+    Stop(StopReason),
+    Message(&'static str),
+}
+
+/// Sends one sitemap request through the pipeline, then decodes and parses the
+/// body on the blocking pool, bounded by the total deadline.
+async fn load(guard: &RunGuard, pause: &dyn Pause, url: &Url) -> Result<Parsed, Failure> {
     let Fetched { result, raw } = fetch_raw_with(guard, pause, url)
         .await
-        .map_err(|e| error_message(&e))?;
-    if let FetchPlan::StopAndReport { reason } = &result.plan {
-        return Err(match reason {
-            StopReason::SsrfBlocked { .. } => MSG_SSRF,
-            StopReason::RobotsDisallowed => MSG_ROBOTS,
-            _ => MSG_STOPPED,
-        });
+        .map_err(|e| Failure::Message(error_message(&e)))?;
+    if let FetchPlan::StopAndReport { reason } = result.plan {
+        return Err(Failure::Stop(reason));
+    }
+    // 401 is not a pipeline stop; for a sitemap it means a login wall.
+    if result.status == 401 {
+        return Err(Failure::Stop(StopReason::LoginWall));
     }
     if !(200..300).contains(&result.status) {
-        return Err(MSG_STATUS);
+        return Err(Failure::Message(MSG_STATUS));
     }
-    let bytes = raw.ok_or(MSG_FAILED)?;
-    decode(bytes, url)
+    let bytes = raw.ok_or(Failure::Message(MSG_FAILED))?;
+    let work = tokio::task::spawn_blocking(move || decode(bytes).and_then(|body| parse(&body)));
+    match tokio::time::timeout(guard.cfg.total_timeout, work).await {
+        Ok(Ok(Ok(parsed))) => Ok(parsed),
+        Ok(Ok(Err(message))) => Err(Failure::Message(message)),
+        Ok(Err(_)) => Err(Failure::Message(MSG_FAILED)),
+        Err(_) => Err(Failure::Message(MSG_TIMEOUT)),
+    }
+}
+
+/// Removes userinfo: a sitemap URL never carries credentials into the frontier.
+fn strip_userinfo(url: &mut Url) {
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
 }
 
 fn error_message(error: &Error) -> &'static str {
@@ -226,11 +267,11 @@ fn error_message(error: &Error) -> &'static str {
     }
 }
 
-/// Gunzips when the URL ends in `.gz` or the bytes start with the gzip magic,
-/// with the decoded size capped (PLAN 4.8.2). Plain bodies get the same cap.
-fn decode(bytes: Vec<u8>, url: &Url) -> Result<Vec<u8>, &'static str> {
-    let gzipped =
-        bytes.starts_with(&[0x1f, 0x8b]) || url.path().to_ascii_lowercase().ends_with(".gz");
+/// Gunzips when the bytes start with the gzip magic, with the decoded size
+/// capped (PLAN 4.8.2). The URL name is not used; `Content-Encoding` is decoded
+/// by the client. Plain bodies get the same cap.
+fn decode(bytes: Vec<u8>) -> Result<Vec<u8>, &'static str> {
+    let gzipped = bytes.starts_with(&[0x1f, 0x8b]);
     let cap = MAX_SITEMAP_DECODED_BYTES;
     if !gzipped {
         return if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > cap {
@@ -264,16 +305,20 @@ struct Parsed {
     truncated: bool,
 }
 
-/// Parses one sitemap (PLAN 4.8.2). Linear: one pass over events, no
-/// recursion, and no DTD or entity expansion. A DOCTYPE, an unknown entity or
-/// malformed XML rejects the whole document.
+/// Parses one sitemap (PLAN 4.8.2). Linear: one pass over events with an
+/// element depth counter, no recursion, and no DTD or entity expansion. A
+/// DOCTYPE, an undefined entity or malformed XML rejects the whole document.
+/// Only a `loc` that is a direct child of `url` or `sitemap` counts, so
+/// extension elements such as `image:loc` are ignored.
 fn parse(xml: &[u8]) -> Result<Parsed, &'static str> {
     let mut reader = Reader::from_reader(xml);
     reader.config_mut().trim_text(true);
     let mut buf = Vec::new();
     let mut kind: Option<Kind> = None;
-    let mut in_entry = false;
-    let mut in_loc = false;
+    // Element depth of the current `url` or `sitemap`, and of the open `loc`.
+    let mut depth: usize = 0;
+    let mut entry_depth: Option<usize> = None;
+    let mut loc_depth: Option<usize> = None;
     let mut text = String::new();
     let mut locs = Vec::new();
     let mut truncated = false;
@@ -285,6 +330,7 @@ fn parse(xml: &[u8]) -> Result<Parsed, &'static str> {
             Event::Eof => break,
             Event::DocType(_) => return Err(MSG_DOCTYPE),
             Event::Start(start) => {
+                depth += 1;
                 let name = start.local_name();
                 match kind {
                     None => {
@@ -295,42 +341,41 @@ fn parse(xml: &[u8]) -> Result<Parsed, &'static str> {
                         });
                     }
                     Some(_) if name.as_ref() == "url" || name.as_ref() == "sitemap" => {
-                        in_entry = true;
+                        entry_depth = Some(depth);
                     }
-                    Some(_) if name.as_ref() == "loc" && in_entry => {
-                        in_loc = true;
+                    Some(_) if name.as_ref() == "loc" && entry_depth == Some(depth - 1) => {
+                        loc_depth = Some(depth);
                         text.clear();
                     }
                     Some(_) => {}
                 }
             }
-            Event::End(end) => match end.local_name().as_ref() {
-                "loc" if in_loc => {
-                    in_loc = false;
+            Event::End(end) => {
+                let name = end.local_name();
+                if loc_depth == Some(depth) && name.as_ref() == "loc" {
+                    loc_depth = None;
                     if locs.len() >= MAX_SITEMAP_URLS {
                         truncated = true;
                         break;
                     }
                     locs.push(std::mem::take(&mut text));
                 }
-                "url" | "sitemap" => in_entry = false,
-                _ => {}
-            },
-            Event::Text(content) if in_loc => {
-                let piece = {
-                    let piece: &str = &content;
-                    piece
-                };
+                if entry_depth == Some(depth)
+                    && (name.as_ref() == "url" || name.as_ref() == "sitemap")
+                {
+                    entry_depth = None;
+                }
+                depth = depth.saturating_sub(1);
+            }
+            Event::Text(content) if loc_depth.is_some() => {
+                let piece: &str = &content;
                 append_bounded(&mut text, piece);
             }
-            Event::CData(content) if in_loc => {
-                let piece = {
-                    let piece: &str = &content;
-                    piece
-                };
+            Event::CData(content) if loc_depth.is_some() => {
+                let piece: &str = &content;
                 append_bounded(&mut text, piece);
             }
-            Event::GeneralRef(reference) if in_loc => {
+            Event::GeneralRef(reference) if loc_depth.is_some() => {
                 let piece = resolve_reference(&reference)?;
                 append_bounded(&mut text, piece.encode_utf8(&mut [0u8; 4]));
             }

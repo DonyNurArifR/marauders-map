@@ -278,7 +278,7 @@ impl ReqwestTransport {
             .read_timeout(cfg.read_idle_timeout)
             .user_agent(cfg.user_agent.clone());
         if cfg.cookies {
-            builder = builder.cookie_provider(Arc::new(PslCookieStore::default()));
+            builder = builder.cookie_provider(Arc::new(PslCookieStore::new()?));
         }
         if let Some(proxy) = &cfg.proxy {
             let p = reqwest::Proxy::all(proxy.as_str())

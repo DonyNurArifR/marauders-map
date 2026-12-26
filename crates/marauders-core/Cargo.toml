@@ -9,6 +9,7 @@ license.workspace = true
 [dependencies]
 cssparser.workspace = true
 encoding_rs.workspace = true
+cookie_store.workspace = true
 flate2.workspace = true
 publicsuffix.workspace = true
 reqwest.workspace = true

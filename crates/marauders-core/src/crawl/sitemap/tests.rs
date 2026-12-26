@@ -19,6 +19,7 @@ use crate::guard::pinning::Transport;
 use crate::resolver::Resolver;
 use crate::runtime::block_on;
 use crate::test_support::{FakeTransport, MapResolver};
+use crate::types::StopReason;
 
 const SITE: &str = "https://site.test";
 
@@ -277,4 +278,135 @@ fn sitemap_undefined_entity_is_malformed() {
     let report = read(&t, &["https://site.test/bad.xml"], Scope::SameHost);
     assert!(report.urls.is_empty());
     assert!(report.warnings.iter().any(|w| w.contains("malformed")));
+}
+
+#[test]
+fn sitemap_total_url_cap_across_run() {
+    // Two sitemaps of 30,000 distinct URLs each: the run keeps 50,000 in total.
+    let t = Arc::new(FakeTransport::default());
+    let half = |offset: usize| -> Vec<String> {
+        (offset..offset + 30_000)
+            .map(|i| format!("{SITE}/q{i}"))
+            .collect()
+    };
+    xml_reply(
+        &t,
+        "https://site.test/sitemap.xml",
+        &index(&[format!("{SITE}/a.xml"), format!("{SITE}/b.xml")]),
+    );
+    xml_reply(&t, "https://site.test/a.xml", &urlset(&half(0)));
+    xml_reply(&t, "https://site.test/b.xml", &urlset(&half(30_000)));
+    let report = read(&t, &["https://site.test/sitemap.xml"], Scope::SameHost);
+    assert_eq!(report.urls.len(), MAX_SITEMAP_URLS);
+    assert!(
+        report.warnings.iter().any(|w| w.contains("50000")),
+        "{:?}",
+        report.warnings
+    );
+}
+
+#[test]
+fn sitemap_stop_ends_host_requests_and_is_returned() {
+    // A 429 on the first child stops the host: the other children are not requested.
+    let t = Arc::new(FakeTransport::default());
+    xml_reply(
+        &t,
+        "https://site.test/sitemap.xml",
+        &index(&[
+            format!("{SITE}/a.xml"),
+            format!("{SITE}/b.xml"),
+            format!("{SITE}/c.xml"),
+        ]),
+    );
+    t.reply("https://site.test/a.xml", 429, &[], b"");
+    xml_reply(
+        &t,
+        "https://site.test/b.xml",
+        &urlset(&[format!("{SITE}/b")]),
+    );
+    let report = read(&t, &["https://site.test/sitemap.xml"], Scope::SameHost);
+    let sent: Vec<String> = t.sent().into_iter().map(|s| s.url).collect();
+    assert_eq!(
+        sent,
+        vec!["https://site.test/sitemap.xml", "https://site.test/a.xml"]
+    );
+    assert_eq!(
+        report.stops,
+        vec![StopReason::RateLimited {
+            retry_after_secs: None
+        }]
+    );
+    assert!(report.urls.is_empty());
+}
+
+#[test]
+fn sitemap_401_is_login_wall_stop() {
+    let t = Arc::new(FakeTransport::default());
+    xml_reply(
+        &t,
+        "https://site.test/sitemap.xml",
+        &index(&[format!("{SITE}/a.xml"), format!("{SITE}/b.xml")]),
+    );
+    t.reply("https://site.test/a.xml", 401, &[], b"");
+    xml_reply(
+        &t,
+        "https://site.test/b.xml",
+        &urlset(&[format!("{SITE}/b")]),
+    );
+    let report = read(&t, &["https://site.test/sitemap.xml"], Scope::SameHost);
+    assert_eq!(t.sent().len(), 2);
+    assert_eq!(report.stops, vec![StopReason::LoginWall]);
+}
+
+#[test]
+fn sitemap_gz_magic_only() {
+    // A `.gz` name with plain XML is read as XML: the decision is by magic bytes.
+    // A gzip body under a plain name is gunzipped.
+    let t = Arc::new(FakeTransport::default());
+    xml_reply(
+        &t,
+        "https://site.test/plain.xml.gz",
+        &urlset(&[format!("{SITE}/plain")]),
+    );
+    t.reply(
+        "https://site.test/zipped.xml",
+        200,
+        &[("Content-Type", "application/xml")],
+        &gzip(&urlset(&[format!("{SITE}/zipped")])),
+    );
+    let report = read(
+        &t,
+        &[
+            "https://site.test/plain.xml.gz",
+            "https://site.test/zipped.xml",
+        ],
+        Scope::SameHost,
+    );
+    assert_eq!(
+        page_urls(&report),
+        vec!["https://site.test/plain", "https://site.test/zipped"]
+    );
+}
+
+#[test]
+fn sitemap_image_loc_ignored() {
+    let t = Arc::new(FakeTransport::default());
+    let body = format!(
+        r#"<urlset xmlns:image="http://www.google.com/schemas/sitemap-image/1.1"><url><loc>{SITE}/page</loc><image:image><image:loc>{SITE}/img.png</image:loc></image:image></url></urlset>"#
+    );
+    xml_reply(&t, "https://site.test/img.xml", body.as_bytes());
+    let report = read(&t, &["https://site.test/img.xml"], Scope::SameHost);
+    assert_eq!(page_urls(&report), vec!["https://site.test/page"]);
+}
+
+#[test]
+fn sitemap_userinfo_stripped() {
+    let t = Arc::new(FakeTransport::default());
+    xml_reply(
+        &t,
+        "https://site.test/creds.xml",
+        &urlset(&["https://user:secret@site.test/x".to_owned()]),
+    );
+    let report = read(&t, &["https://site.test/creds.xml"], Scope::SameHost);
+    assert_eq!(page_urls(&report), vec!["https://site.test/x"]);
 }

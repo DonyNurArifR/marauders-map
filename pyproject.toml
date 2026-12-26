@@ -8,6 +8,11 @@ name = "marauders-map"
 dynamic = ["version"]
 description = "Web scraping library with a Rust core"
 license = "MIT OR Apache-2.0"
+# Bundled third-party data in the wheel: the public suffix list (MPL-2.0).
+license-files = [
+    "crates/marauders-core/data/NOTICE.txt",
+    "crates/marauders-core/data/MPL-2.0.txt",
+]
 requires-python = ">=3.10"
 classifiers = [
     "Programming Language :: Python :: 3",
