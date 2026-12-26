@@ -8,28 +8,43 @@ use tokio::runtime::{Handle, Runtime};
 
 use crate::error::Error;
 
-static RUNTIME: OnceLock<Result<Runtime, String>> = OnceLock::new();
+/// The runtime and the process that built it. A forked child inherits the
+/// memory but not the worker threads, so it must not use this runtime.
+static RUNTIME: OnceLock<Result<(u32, Runtime), String>> = OnceLock::new();
 
 /// Returns the shared runtime, creating it on the first call. Worker threads
 /// equal the CPU count, capped at 8 (4.21).
 ///
 /// # Errors
 /// [`Error::Internal`] if the runtime cannot be built.
+///
+/// A process forked after the runtime was built gets [`Error::Internal`]
+/// instead of a runtime with no worker threads (which panics).
+///
+/// # Errors
+/// [`Error::Internal`] if the runtime cannot be built, or if this process was
+/// forked from the one that built it.
 pub fn runtime() -> Result<&'static Runtime, Error> {
-    match RUNTIME.get_or_init(|| build().map_err(|e| e.to_string())) {
-        Ok(rt) => Ok(rt),
+    let pid = std::process::id();
+    match RUNTIME.get_or_init(|| build(pid).map_err(|e| e.to_string())) {
+        Ok((owner, rt)) if *owner == pid => Ok(rt),
+        Ok(_) => Err(Error::Internal(
+            "tokio runtime cannot be used in a process forked from its parent; start a new process"
+                .to_owned(),
+        )),
         Err(msg) => Err(Error::Internal(format!("tokio runtime unavailable: {msg}"))),
     }
 }
 
-fn build() -> std::io::Result<Runtime> {
+fn build(pid: u32) -> std::io::Result<(u32, Runtime)> {
     let threads = std::thread::available_parallelism()
         .map_or(1, NonZeroUsize::get)
         .min(8);
-    tokio::runtime::Builder::new_multi_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(threads)
         .enable_all()
-        .build()
+        .build()?;
+    Ok((pid, runtime))
 }
 
 /// Runs `fut` to completion on the shared runtime for a synchronous caller.
