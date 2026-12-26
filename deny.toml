@@ -40,3 +40,10 @@ allow-git = []
 [[licenses.exceptions]]
 crate = "target-lexicon"
 allow = ["Apache-2.0 WITH LLVM-exception"]
+
+# `webpki-root-certs` is a data-only crate of CA certificates, pulled by
+# reqwest's `rustls` feature through rustls-platform-verifier. Its license is
+# CDLA-Permissive-2.0, allowed for this crate only. See DECISIONS.md.
+[[licenses.exceptions]]
+crate = "webpki-root-certs"
+allow = ["CDLA-Permissive-2.0"]
