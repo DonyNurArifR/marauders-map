@@ -1,0 +1,61 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/marauders-core",
+    "crates/marauders-py",
+    "crates/marauders-ffi",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98.0"
+license = "MIT OR Apache-2.0"
+
+# Versions from PLAN Section 3. A crate uses one with `workspace = true`;
+# Cargo.lock records it once a member does.
+[workspace.dependencies]
+marauders-core = { path = "crates/marauders-core", version = "0.1.0" }
+
+encoding_rs = "0.8.44"
+publicsuffix = "2.3.0"
+pyo3 = { version = "0.30.1", features = ["abi3-py310"] }
+pyo3-log = "0.13.5"
+reqwest = { version = "0.13.5", default-features = false, features = [
+    "rustls",
+    "http2",
+    "gzip",
+    "brotli",
+    "deflate",
+    "cookies",
+    "socks",
+    "charset",
+    "stream",
+] }
+robotstxt = "0.3.0"
+scraper = "0.29.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+serde_yaml_ng = "0.10.0"
+skyscraper = "0.7.0"
+thiserror = "2.0.24"
+time = "0.3.55"
+tokio = { version = "1.55.0", features = ["rt-multi-thread"] }
+tracing = "0.1.45"
+url = "2.5.9"
+webpki-roots = "1.0.12"
+
+# Build and dev tools
+cbindgen = "0.29.4"
+criterion = "0.8.2"
+proptest = "1.12.0"
+
+# `unsafe_code = "forbid"` applies to marauders-core only, so it is set in that
+# crate's lib.rs; the binding crates need unsafe code.
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+# Allow-list for pedantic lints.
+# `Signals` is a flat record of independent measurements (PLAN 4.2).
+struct_excessive_bools = "allow"
