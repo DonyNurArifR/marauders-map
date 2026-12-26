@@ -19,8 +19,9 @@ A Python web scraping library with a Rust core. It fetches public web pages, cla
 | Page classification and stop reasons | yes | yes |
 | `robots.txt` and SSRF checks | yes | yes |
 | Field extraction (CSS, embedded JSON) | yes | yes |
-| Crawling, cache | not yet | not yet |
-| Browser rendering, command line tool | not applicable | not yet |
+| Crawling (scope, depth and page limits, sitemaps) | yes | yes |
+| Response cache (in memory, per process) | yes | yes |
+| Browser rendering, command line tool | not yet | not yet |
 
 ## Build from source
 
@@ -74,6 +75,32 @@ print(data.missing_optional)  # optional fields that were not found
 
 A refusal by a site is a normal result, not an exception. Errors (bad config, network failure) raise subclasses of `MaraudersError`.
 
+### Crawl a site
+
+`crawl` follows links from one or more seed URLs and yields each page as it finishes. Pages come back in completion order.
+
+```python
+from marauders_map import Config, CrawlError, crawl
+
+cfg = Config(max_pages=50, max_depth=2, per_host_delay=1.0)
+with crawl(["https://example.com/"], config=cfg) as pages:
+    for item in pages:
+        if isinstance(item, CrawlError):
+            print("error:", item.error)
+        elif item.plan.kind == "use_http":
+            print(item.url, item.kind)
+        else:
+            print(item.url, item.plan.kind)   # a stop, a skip, or needs_browser
+
+print(pages.summary)  # counts, once the crawl has ended
+```
+
+Links are followed within `follow_scope` (the same host by default), up to `max_depth` and `max_pages`. Each URL goes through the same `robots.txt`, SSRF and per-host checks as `fetch`. A stop is an item, not an exception. Leaving the `with` block (or calling `close()`) cancels the crawl.
+
+Pass `cache=True` to `Config` to keep successful pages in memory for `cache_ttl` seconds (one hour by default). Calls with the same `cache_max_bytes` share the cache. Responses that set cookies, stops and skips are never cached. The cache is not on disk yet.
+
+Limits of the crawl: pages are fetched over plain HTTP, so links that appear only after JavaScript runs are not found. A page that needs a browser is returned with its plan (`needs_browser`) and its links are not followed. `browser=True` is not available yet.
+
 ## Develop
 
 ```sh
@@ -93,6 +120,7 @@ Design notes are in [`docs/adr/`](docs/adr/).
 - No CAPTCHA solving, fingerprint spoofing or anti-bot evasion.
 - No login handling and no access to private or paid content.
 - GET requests only.
+- Crawling does not render JavaScript. Pages that need a browser are returned as `needs_browser` and their links are not followed.
 - Schema selectors are a restricted subset of CSS, to keep hostile pages from stalling extraction. XPath is not supported.
 
 ## License

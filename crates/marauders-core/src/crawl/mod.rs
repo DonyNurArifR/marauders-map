@@ -11,6 +11,7 @@ pub mod sitemap;
 mod tests;
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -22,7 +23,7 @@ use url::Url;
 use frontier::{Frontier, host_key};
 
 use crate::config::Config;
-use crate::crawl::links::extract_links;
+use crate::crawl::links::{MAX_URL_LEN, extract_links};
 use crate::crawl::scope::in_scope;
 use crate::crawl::sitemap::read_gated;
 use crate::error::Error;
@@ -35,6 +36,11 @@ use crate::types::{CrawlError, FetchPlan, FetchResult, Link, LinkKind, StopReaso
 
 /// Items buffered between the crawl loop and the consumer (4.21).
 const CHANNEL_CAPACITY: usize = 64;
+/// URLs accepted in one [`CrawlStream::enqueue`] call.
+pub const MAX_ENQUEUE_URLS: usize = 1_000;
+/// URLs accepted by `enqueue` but not yet offered to the frontier. Bounds the
+/// memory a consumer can tie up without iterating.
+pub const MAX_PENDING_ENQUEUE: usize = 10_000;
 /// Requests in flight at once across all hosts. Per-host limits are applied
 /// by the scheduler and the fetch pipeline.
 const MAX_IN_FLIGHT: usize = 32;
@@ -177,12 +183,35 @@ pub(crate) fn is_host_stop(reason: &StopReason) -> bool {
 /// order. When it ends, [`summary`](Self::summary) is available. Dropping it
 /// cancels the crawl: no new request starts, and in-flight tasks are aborted.
 pub struct CrawlStream {
-    rx: mpsc::Receiver<CrawlItem>,
+    rx: mpsc::Receiver<Event>,
+    commands: mpsc::UnboundedSender<Command>,
+    /// URLs accepted by `enqueue` and not yet offered (shared with the loop).
+    pending: Arc<AtomicUsize>,
     handle: Option<JoinHandle<CrawlSummary>>,
     summary: Option<CrawlSummary>,
     /// The first seed, used to name the URL of an error item.
     anchor: Option<Url>,
+    /// `enqueue` was called since the loop last went idle.
+    dirty: bool,
     done: bool,
+}
+
+/// What a bounded wait on the stream produced.
+#[derive(Debug)]
+pub enum Poll {
+    /// The next item and its depth (boxed: it is much larger than the other variants).
+    Item(Box<CrawlItem>, u16),
+    /// Nothing arrived within the wait. The crawl is still running.
+    Pending,
+    /// The crawl has ended. [`CrawlStream::summary`] is set unless it was cancelled.
+    Ended,
+}
+
+/// Outcome of one receive, before the protocol is applied.
+enum Recv {
+    Event(Event),
+    Closed,
+    TimedOut,
 }
 
 impl CrawlStream {
@@ -193,13 +222,127 @@ impl CrawlStream {
         self.summary.as_ref()
     }
 
-    /// Waits for the loop to finish and keeps its summary.
-    fn finish(&mut self) {
-        self.done = true;
-        if let Some(handle) = self.handle.take()
-            && let Ok(Ok(summary)) = runtime::block_on(handle)
+    /// Offers URLs to the running crawl (PLAN 4.10.4). Each URL is parsed with
+    /// [`normalize`]; unparseable or over-long ones are skipped. The rest go
+    /// through the frontier rules: scope, dedup, `max_depth` and `max_pages`.
+    /// Robots, SSRF and host stops still apply when each URL is fetched.
+    ///
+    /// Returns how many URLs were parsed and handed over, before the frontier
+    /// applies its limits. A crawl that is waiting for the consumer resumes to
+    /// fetch them.
+    ///
+    /// # Errors
+    /// [`Error::Config`] for more than [`MAX_ENQUEUE_URLS`] inputs or when
+    /// [`MAX_PENDING_ENQUEUE`] would be exceeded. [`Error::Internal`] when the
+    /// crawl has ended.
+    pub fn enqueue(&mut self, urls: &[&str], depth: u16) -> Result<usize, Error> {
+        if self.done {
+            return Err(Error::Internal("crawl has ended".to_owned()));
+        }
+        if urls.len() > MAX_ENQUEUE_URLS {
+            return Err(Error::Config(format!(
+                "at most {MAX_ENQUEUE_URLS} URLs per enqueue call"
+            )));
+        }
+        let parsed: Vec<Url> = urls
+            .iter()
+            .filter(|raw| raw.len() <= MAX_URL_LEN)
+            .filter_map(|raw| normalize(raw).ok())
+            .filter(|url| url.as_str().len() <= MAX_URL_LEN)
+            .collect();
+        let count = parsed.len();
+        if count == 0 {
+            return Ok(0);
+        }
+        if self.pending.load(Ordering::SeqCst) + count > MAX_PENDING_ENQUEUE {
+            return Err(Error::Config(
+                "too many URLs are waiting to be queued; iterate the crawl first".to_owned(),
+            ));
+        }
+        self.pending.fetch_add(count, Ordering::SeqCst);
+        if self
+            .commands
+            .send(Command::Enqueue {
+                urls: parsed,
+                depth,
+            })
+            .is_err()
         {
-            self.summary = Some(summary);
+            self.pending.fetch_sub(count, Ordering::SeqCst);
+            return Err(Error::Internal("crawl has ended".to_owned()));
+        }
+        self.dirty = true;
+        Ok(count)
+    }
+
+    /// Waits up to `wait` for the next item (`None` waits without a limit),
+    /// applying the idle protocol: when the loop reports `Idle`, the stream
+    /// either resumes (URLs were enqueued since) or finishes.
+    ///
+    /// # Errors
+    /// [`Error::Internal`] when the runtime cannot be used (for example after a
+    /// fork) or the call is made from inside an async context.
+    pub fn poll_next(&mut self, wait: Option<Duration>) -> Result<Poll, Error> {
+        if self.done {
+            return Ok(Poll::Ended);
+        }
+        match self.recv_event(wait)? {
+            Recv::TimedOut => Ok(Poll::Pending),
+            Recv::Closed => {
+                self.finish()?;
+                Ok(Poll::Ended)
+            }
+            Recv::Event(Event::Item(item, depth)) => Ok(Poll::Item(item, depth)),
+            Recv::Event(Event::Idle) if self.dirty => {
+                self.dirty = false;
+                // The loop is alive: it is waiting for this command. If it is
+                // gone, the next receive reports `Closed`.
+                let _ = self.commands.send(Command::Resume);
+                Ok(Poll::Pending)
+            }
+            Recv::Event(Event::Idle) => {
+                let _ = self.commands.send(Command::Finish);
+                self.finish()?;
+                Ok(Poll::Ended)
+            }
+        }
+    }
+
+    fn recv_event(&mut self, wait: Option<Duration>) -> Result<Recv, Error> {
+        let rx = &mut self.rx;
+        Ok(match wait {
+            None => runtime::block_on(rx.recv())?.map_or(Recv::Closed, Recv::Event),
+            // The timer is created inside the async block so it sees the runtime.
+            Some(wait) => {
+                match runtime::block_on(async { tokio::time::timeout(wait, rx.recv()).await })? {
+                    Ok(Some(event)) => Recv::Event(event),
+                    Ok(None) => Recv::Closed,
+                    Err(_elapsed) => Recv::TimedOut,
+                }
+            }
+        })
+    }
+
+    /// Ends the stream and keeps the loop's summary when it has one.
+    fn finish(&mut self) -> Result<(), Error> {
+        self.done = true;
+        self.rx.close();
+        if let Some(handle) = self.handle.take() {
+            // Waiting for the loop's last step: it returns at once after `Finish`
+            // or when the channel closed.
+            if let Ok(summary) = runtime::block_on(handle)? {
+                self.summary = Some(summary);
+            }
+        }
+        Ok(())
+    }
+
+    /// Ends the crawl now: no new request starts, in-flight tasks are aborted.
+    pub fn cancel(&mut self) {
+        self.done = true;
+        self.rx.close();
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
         }
     }
 }
@@ -208,24 +351,18 @@ impl Iterator for CrawlStream {
     type Item = CrawlItem;
 
     fn next(&mut self) -> Option<CrawlItem> {
-        if self.done {
-            return None;
-        }
-        match runtime::block_on(self.rx.recv()) {
-            Ok(Some(item)) => Some(item),
-            Ok(None) => {
-                self.finish();
-                None
-            }
-            Err(error) => {
-                // Called from an async context: report once, then end. Never panic.
-                self.done = true;
-                self.rx.close();
-                if let Some(handle) = self.handle.take() {
-                    handle.abort();
+        loop {
+            match self.poll_next(None) {
+                Ok(Poll::Item(item, _)) => return Some(*item),
+                Ok(Poll::Pending) => {}
+                Ok(Poll::Ended) => return None,
+                Err(error) => {
+                    // Called from an async context or after a fork: report once,
+                    // then end. Never panic.
+                    self.cancel();
+                    let url = self.anchor.clone()?;
+                    return Some(Err(CrawlError { url, error }));
                 }
-                let url = self.anchor.clone()?;
-                Some(Err(CrawlError { url, error }))
             }
         }
     }
@@ -271,16 +408,68 @@ pub(crate) fn crawl_with(
     seeds: Vec<Url>,
 ) -> Result<CrawlStream, Error> {
     let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
+    let (commands, command_rx) = mpsc::unbounded_channel();
+    let pending = Arc::new(AtomicUsize::new(0));
     let anchor = seeds.first().cloned();
     let shared = Shared { guard, pause, gate };
-    let handle = runtime::runtime()?.spawn(run(shared, seeds, tx));
+    let ports = Ports {
+        tx,
+        commands: command_rx,
+        pending: Arc::clone(&pending),
+    };
+    let handle = runtime::runtime()?.spawn(run(shared, seeds, ports));
     Ok(CrawlStream {
         rx,
+        commands,
+        pending,
         handle: Some(handle),
         summary: None,
         anchor,
+        dirty: false,
         done: false,
     })
+}
+
+/// What the loop sends to the consumer.
+///
+/// Idle protocol (PLAN 4.10.4). The loop sends `Idle` only when nothing is
+/// queued or in flight, then waits for a command. The consumer sends `Resume`
+/// (it called `enqueue` since the last `Idle`) or `Finish` (it did not). So the
+/// loop cannot end while the consumer still holds an item: the consumer only
+/// answers `Idle` by asking for the next event, after it has finished with the
+/// item it holds, and enqueues made meanwhile are taken before the answer.
+enum Event {
+    /// One finished item and its depth (boxed to keep the channel small).
+    Item(Box<CrawlItem>, u16),
+    /// Nothing is queued or in flight. The consumer answers with `Resume` or
+    /// `Finish`, and the loop waits for that answer.
+    Idle,
+}
+
+/// What the consumer sends to the loop.
+enum Command {
+    /// URLs already parsed by [`CrawlStream::enqueue`].
+    Enqueue { urls: Vec<Url>, depth: u16 },
+    /// Continue after `Idle`: the consumer enqueued URLs meanwhile.
+    Resume,
+    /// End the crawl after `Idle`.
+    Finish,
+}
+
+/// The loop's ends of the channels.
+struct Ports {
+    tx: mpsc::Sender<Event>,
+    commands: mpsc::UnboundedReceiver<Command>,
+    pending: Arc<AtomicUsize>,
+}
+
+/// Offers enqueued URLs to the frontier and releases their pending count.
+fn take_enqueued(frontier: &mut Frontier, urls: Vec<Url>, depth: u16, pending: &AtomicUsize) {
+    let count = urls.len();
+    for url in urls {
+        frontier.offer(url, depth);
+    }
+    pending.fetch_sub(count, Ordering::SeqCst);
 }
 
 /// What every fetch task of one crawl shares.
@@ -299,7 +488,7 @@ struct Done {
 }
 
 /// The crawl loop (PLAN 4.10.1, 4.21). Runs on the shared runtime.
-async fn run(shared: Shared, seeds: Vec<Url>, tx: mpsc::Sender<CrawlItem>) -> CrawlSummary {
+async fn run(shared: Shared, seeds: Vec<Url>, mut ports: Ports) -> CrawlSummary {
     let started = Instant::now();
     let mut summary = CrawlSummary::default();
     if let Some(origin) = seeds.first().cloned() {
@@ -316,7 +505,7 @@ async fn run(shared: Shared, seeds: Vec<Url>, tx: mpsc::Sender<CrawlItem>) -> Cr
             &shared,
             Arc::new(origin),
             seeds,
-            &tx,
+            &mut ports,
             &mut frontier,
             &mut summary,
             until,
@@ -338,13 +527,41 @@ fn before(until: Option<Instant>) -> bool {
 
 /// Sends one item, bounded by the crawl time limit (item 3): a slow consumer
 /// cannot extend the crawl. `false` when the consumer is gone or time is up.
-async fn send(tx: &mpsc::Sender<CrawlItem>, item: CrawlItem, until: Option<Instant>) -> bool {
+async fn send(tx: &mpsc::Sender<Event>, event: Event, until: Option<Instant>) -> bool {
     match until {
         Some(until) => matches!(
-            tokio::time::timeout_at(until, tx.send(item)).await,
+            tokio::time::timeout_at(until, tx.send(event)).await,
             Ok(Ok(()))
         ),
-        None => tx.send(item).await.is_ok(),
+        None => tx.send(event).await.is_ok(),
+    }
+}
+
+/// Offers the enqueued URLs that are waiting. `Resume` and `Finish` only answer
+/// an `Idle` and are handled by [`idle`], so they are not expected here.
+fn drain_enqueues(ports: &mut Ports, frontier: &mut Frontier) {
+    while let Ok(command) = ports.commands.try_recv() {
+        if let Command::Enqueue { urls, depth } = command {
+            take_enqueued(frontier, urls, depth, &ports.pending);
+        }
+    }
+}
+
+/// The loop has nothing queued or in flight. Reports `Idle` and serves
+/// commands until the consumer answers. `true` to keep crawling (`Resume`),
+/// `false` to end (`Finish`, a dropped consumer, or the time limit).
+async fn idle(ports: &mut Ports, frontier: &mut Frontier, until: Option<Instant>) -> bool {
+    if !send(&ports.tx, Event::Idle, until).await {
+        return false;
+    }
+    loop {
+        match ports.commands.recv().await {
+            Some(Command::Enqueue { urls, depth }) => {
+                take_enqueued(frontier, urls, depth, &ports.pending);
+            }
+            Some(Command::Resume) => return true,
+            Some(Command::Finish) | None => return false,
+        }
     }
 }
 
@@ -378,12 +595,12 @@ async fn drive(
     shared: &Shared,
     origin: Arc<Url>,
     seeds: Vec<Url>,
-    tx: &mpsc::Sender<CrawlItem>,
+    ports: &mut Ports,
     frontier: &mut Frontier,
     summary: &mut CrawlSummary,
     until: Option<Instant>,
 ) {
-    if !seed(shared, &origin, seeds, tx, frontier, summary, until).await {
+    if !seed(shared, &origin, seeds, ports, frontier, summary, until).await {
         return;
     }
     let cap = usize::from(shared.guard.cfg.per_host_concurrency.max(1));
@@ -391,6 +608,7 @@ async fn drive(
     let mut task_hosts: HashMap<Id, (String, Url)> = HashMap::new();
     let mut in_flight: HashMap<String, usize> = HashMap::new();
     loop {
+        drain_enqueues(ports, frontier);
         while tasks.len() < MAX_IN_FLIGHT && before(until) {
             let now = Instant::now();
             let busy = &in_flight;
@@ -413,7 +631,10 @@ async fn drive(
         }
         if tasks.is_empty() {
             if !frontier.has_pending() {
-                return;
+                if !idle(ports, frontier, until).await {
+                    return;
+                }
+                continue;
             }
             // Work waits on host spacing or Retry-After: check again shortly.
             let nap = until.map_or(POLL, |until| {
@@ -426,11 +647,11 @@ async fn drive(
             tokio::time::sleep(nap).await;
             continue;
         }
-        let wake = if frontier.has_pending() {
-            Some(Instant::now() + POLL)
-        } else {
-            None
-        };
+        // Wake when a waiting URL may be ready, when enqueued URLs wait to be
+        // offered (so an enqueue never waits for a task to end), or when the
+        // crawl time limit passes.
+        let wake = (frontier.has_pending() || ports.pending.load(Ordering::SeqCst) > 0)
+            .then(|| Instant::now() + POLL);
         let joined = match (wake, until) {
             (None, None) => tasks.join_next_with_id().await,
             (wake, until) => {
@@ -470,7 +691,13 @@ async fn drive(
             frontier.offer(link.url, done.depth.saturating_add(1));
         }
         let tally = tally(&done.item);
-        if !send(tx, done.item, until).await {
+        if !send(
+            &ports.tx,
+            Event::Item(Box::new(done.item), done.depth),
+            until,
+        )
+        .await
+        {
             return;
         }
         summary.add(tally);
@@ -483,7 +710,7 @@ async fn seed(
     shared: &Shared,
     origin: &Arc<Url>,
     seeds: Vec<Url>,
-    tx: &mpsc::Sender<CrawlItem>,
+    ports: &mut Ports,
     frontier: &mut Frontier,
     summary: &mut CrawlSummary,
     until: Option<Instant>,
@@ -494,9 +721,12 @@ async fn seed(
                 frontier.offer(url, 0);
             }
             Err(error) => {
-                let item = Err(CrawlError { url: seed, error });
+                let item = Err(CrawlError {
+                    url: frontier::without_userinfo(seed),
+                    error,
+                });
                 let tally = tally(&item);
-                if !send(tx, item, until).await {
+                if !send(&ports.tx, Event::Item(Box::new(item), 0), until).await {
                     return false;
                 }
                 summary.add(tally);

@@ -11,6 +11,14 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal, TypeAlias
 
+from marauders_map.errors import (
+    ConfigError,
+    ExtractionError,
+    FetchError,
+    MaraudersError,
+    RequiredFieldMissing,
+)
+
 SiteKind: TypeAlias = Literal[
     "Static",
     "ServerRendered",
@@ -206,6 +214,72 @@ def fetch_result_from_native(data: dict[str, Any]) -> FetchResult:
     )
 
 
+@dataclass(frozen=True)
+class CrawlError:
+    """An item of a crawl that failed: a network error, a timeout, an oversize
+    body or an internal error (PLAN 4.10.5). Stops are never errors; they are
+    `StopPlan` results. `error` carries the message, which never holds a URL's
+    userinfo or a page body.
+    """
+
+    url: str
+    error: MaraudersError
+
+
+@dataclass(frozen=True)
+class CrawlSummary:
+    """Counts for a finished crawl (PLAN 4.10.6).
+
+    `pages_ok + sum(pages_stopped.values()) + pages_skipped + pages_needs_browser
+    + errors` equals the number of items the crawl yielded. `pages_stopped` counts
+    stops per reason name (for example `robots_disallowed`). `from_cache` counts
+    the `pages_ok` served from the cache. `elapsed` is in seconds.
+    """
+
+    pages_ok: int
+    pages_stopped: dict[str, int]
+    pages_skipped: int
+    pages_needs_browser: int
+    errors: int
+    from_cache: int
+    elapsed: float
+    urls_discovered: int
+    urls_dropped_by_scope: int
+    urls_dropped_by_limit: int
+
+
+_ERROR_CLASSES: dict[str, type[MaraudersError]] = {
+    "ConfigError": ConfigError,
+    "FetchError": FetchError,
+    "ExtractionError": ExtractionError,
+    "RequiredFieldMissing": RequiredFieldMissing,
+    "MaraudersError": MaraudersError,
+}
+
+
+def crawl_error_from_native(data: dict[str, Any]) -> CrawlError:
+    """Builds a `CrawlError` from the native error dict."""
+    cls = _ERROR_CLASSES.get(str(data["error_class"]), MaraudersError)
+    return CrawlError(url=str(data["url"]), error=cls(str(data["message"])))
+
+
+def crawl_summary_from_native(data: dict[str, Any]) -> CrawlSummary:
+    """Builds a `CrawlSummary` from the native summary dict."""
+    stopped = {str(k): int(v) for k, v in dict(data["pages_stopped"]).items()}
+    return CrawlSummary(
+        pages_ok=int(data["pages_ok"]),
+        pages_stopped=stopped,
+        pages_skipped=int(data["pages_skipped"]),
+        pages_needs_browser=int(data["pages_needs_browser"]),
+        errors=int(data["errors"]),
+        from_cache=int(data["from_cache"]),
+        elapsed=float(data["elapsed"]),
+        urls_discovered=int(data["urls_discovered"]),
+        urls_dropped_by_scope=int(data["urls_dropped_by_scope"]),
+        urls_dropped_by_limit=int(data["urls_dropped_by_limit"]),
+    )
+
+
 def _opt_int(value: object) -> int | None:
     if value is None:
         return None
@@ -219,6 +293,8 @@ def _opt_str(value: object) -> str | None:
 
 
 __all__ = [
+    "CrawlError",
+    "CrawlSummary",
     "ExtractSource",
     "Extracted",
     "FetchResult",

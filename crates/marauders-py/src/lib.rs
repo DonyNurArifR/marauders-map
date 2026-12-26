@@ -9,6 +9,7 @@
 //! events reach Python `logging` through `pyo3-log` under `marauders_map.*`.
 
 mod convert;
+mod crawl_iter;
 mod errors;
 mod extract;
 
@@ -112,5 +113,6 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(classify, m)?)?;
     m.add_function(wrap_pyfunction!(plan, m)?)?;
     extract::register(m)?;
+    crawl_iter::register(m)?;
     Ok(())
 }

@@ -61,6 +61,9 @@ impl Frontier {
     /// Offers a normalized URL found at `depth`. A URL refused by depth is not
     /// remembered, so a later, shallower discovery can still enqueue it.
     pub(crate) fn offer(&mut self, url: Url, depth: u16) -> Offer {
+        // Credentials never take part in dedup or reach a request (a URL with
+        // `user:pw@` is the same page as one without it).
+        let url = without_userinfo(url);
         if self.seen.contains(url.as_str()) {
             return Offer::Known;
         }
@@ -128,6 +131,19 @@ impl Frontier {
             self.dropped_by_limit,
         )
     }
+}
+
+/// `url` without userinfo. Crawl URLs never carry credentials: they would be
+/// sent, logged and returned in results, and would make one page look like
+/// several in the dedup set.
+pub(crate) fn without_userinfo(mut url: Url) -> Url {
+    if !url.username().is_empty() || url.password().is_some() {
+        // Both calls fail only for URLs that cannot have credentials, which
+        // are not http(s); nothing to strip there.
+        let _ = url.set_username("");
+        let _ = url.set_password(None);
+    }
+    url
 }
 
 /// The per-host key used for queues and for the per-host limits.

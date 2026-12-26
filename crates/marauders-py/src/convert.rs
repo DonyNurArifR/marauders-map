@@ -5,12 +5,15 @@
 //! `OverflowError`. Results go back to Python as plain dicts and lists; the
 //! Python layer builds the frozen dataclasses from them.
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use marauders_core::normalize::normalize;
 use marauders_core::{
-    Config, ConfigBuilder, Error, FetchPlan, FetchResult, ResponseParts, RobotsMode, Scope,
-    Signals, SiteKind, SkipReason, SsrfMode, StopReason, classify, measure, plan,
+    Cache, Config, ConfigBuilder, Error, FetchPlan, FetchResult, MemoryCache, ResponseParts,
+    RobotsMode, Scope, Signals, SiteKind, SkipReason, SsrfMode, StopReason, classify, measure,
+    plan,
 };
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyBool, PyDict, PyList, PyTuple};
@@ -23,13 +26,44 @@ use url::Url;
 /// unsupported feature (`cache`), or a value out of range.
 pub(crate) fn config_from_options(options: &Bound<'_, PyDict>) -> Result<Config, Error> {
     let mut builder = Config::builder();
+    let mut use_cache = false;
+    let mut max_bytes = DEFAULT_CACHE_MAX_BYTES;
     for (key, value) in options.iter() {
         let name: String = key
             .extract()
             .map_err(|_| Error::Config("option names must be strings".to_owned()))?;
+        if name == "cache" {
+            use_cache = flag(&name, &value)?;
+        }
+        if name == "cache_max_bytes" {
+            max_bytes = int(&name, &value)?;
+        }
         builder = apply(builder, &name, &value)?;
     }
+    if use_cache {
+        builder = builder.cache(Some(memory_store(max_bytes)));
+    }
     builder.build()
+}
+
+/// Entry cap of the in-memory store (PLAN 4.15). Bytes are capped by
+/// `cache_max_bytes`.
+const MEMORY_CACHE_ENTRIES: usize = 1_000;
+/// Default `cache_max_bytes` (PLAN 4.4.1).
+const DEFAULT_CACHE_MAX_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Process-wide in-memory caches, one per `cache_max_bytes` value. Sharing the
+/// store is what lets a later call hit an earlier call's entries (PLAN 4.15).
+/// Entries stay until evicted; each store is capped at its byte limit.
+static MEMORY_STORES: OnceLock<Mutex<HashMap<u64, Arc<dyn Cache>>>> = OnceLock::new();
+
+fn memory_store(max_bytes: u64) -> Arc<dyn Cache> {
+    let stores = MEMORY_STORES.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = stores.lock().unwrap_or_else(PoisonError::into_inner);
+    Arc::clone(
+        map.entry(max_bytes)
+            .or_insert_with(|| Arc::new(MemoryCache::new(MEMORY_CACHE_ENTRIES, max_bytes))),
+    )
 }
 
 #[allow(clippy::too_many_lines)] // one arm per option, in PLAN 4.4.1 order
@@ -67,12 +101,9 @@ fn apply(b: ConfigBuilder, name: &str, v: &Bound<'_, PyAny>) -> Result<ConfigBui
         "follow_nofollow" => b.follow_nofollow(flag(name, v)?),
         "sitemaps" => b.sitemaps(flag(name, v)?),
         // The cache is T4.7. Until it exists, `cache = False` is the only value.
+        // Read in `config_from_options`, which attaches the shared store.
         "cache" => {
-            if flag(name, v)? {
-                return Err(Error::Config(
-                    "cache = True is not available yet (the cache lands in T4.7)".to_owned(),
-                ));
-            }
+            flag(name, v)?;
             b
         }
         "cache_ttl" => b.cache_ttl(secs(name, v)?),
