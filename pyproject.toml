@@ -4,7 +4,8 @@ build-backend = "maturin"
 
 [project]
 name = "marauders-map"
-version = "0.1.0"
+# The version comes from the workspace Cargo.toml (`[workspace.package]`).
+dynamic = ["version"]
 description = "Web scraping library with a Rust core"
 license = "MIT OR Apache-2.0"
 requires-python = ">=3.10"
@@ -19,11 +20,31 @@ classifiers = [
 ]
 dependencies = []
 
+[project.optional-dependencies]
+browser = ["playwright"]
+cli = ["typer"]
+# Development tools. Pinned so CI and local runs use the same versions.
+dev = [
+    # filelock: pip-audit's HTTP cache imports it. 3.x has known CVEs and 4.x
+    # needs Python 3.11, so the audit runs on 3.11+ (CI uses 3.13).
+    "filelock==4.7.0; python_version >= '3.11'",
+    "maturin==1.17.1",
+    "mypy==2.5.0",
+    "pip-audit==2.10.1",
+    "pytest==9.2.0",
+    "pytest-cov==7.1.0",
+    "ruff==0.17.8",
+]
+
 [tool.maturin]
 manifest-path = "crates/marauders-py/Cargo.toml"
 module-name = "marauders_map._native"
 python-source = "python"
-features = ["pyo3/extension-module"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests/python"]
+
+[tool.mypy]
+strict = true
+python_version = "3.10"
+files = ["python"]

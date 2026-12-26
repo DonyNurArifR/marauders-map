@@ -1,0 +1,42 @@
+# cargo-deny policy (PLAN 8.2). Run: `cargo deny check`.
+
+[graph]
+all-features = true
+
+[advisories]
+version = 2
+# Vulnerabilities are errors by default in cargo-deny 0.22; yanked crates are
+# denied by default too. No advisory is ignored.
+ignore = []
+
+[licenses]
+version = 2
+# PLAN 8.2 list, plus Unicode-3.0 (the successor of Unicode-DFS-2016). The
+# `url` and `idna` crates use it through `unicode-ident`. See DECISIONS.md.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-DFS-2016",
+    "Unicode-3.0",
+]
+confidence-threshold = 0.9
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
+
+# `target-lexicon` is a build-time dependency of pyo3-build-config. Its license
+# is Apache-2.0 with the LLVM exception, allowed for this crate only. See DECISIONS.md.
+[[licenses.exceptions]]
+crate = "target-lexicon"
+allow = ["Apache-2.0 WITH LLVM-exception"]
