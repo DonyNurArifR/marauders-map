@@ -1,0 +1,29 @@
+[build-system]
+requires = ["maturin==1.17.1"]
+build-backend = "maturin"
+
+[project]
+name = "marauders-map"
+version = "0.1.0"
+description = "Web scraping library with a Rust core"
+license = "MIT OR Apache-2.0"
+requires-python = ">=3.10"
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Typing :: Typed",
+]
+dependencies = []
+
+[tool.maturin]
+manifest-path = "crates/marauders-py/Cargo.toml"
+module-name = "marauders_map._native"
+python-source = "python"
+features = ["pyo3/extension-module"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests/python"]
