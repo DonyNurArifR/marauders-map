@@ -33,7 +33,8 @@ fn guard(transport: &Arc<FakeTransport>) -> RunGuard {
         MapResolver::default()
             .with("site.test", &["93.184.216.34"])
             .with("other.test", &["93.184.216.35"])
-            .with("internal.test", &["10.0.0.5"]),
+            .with("internal.test", &["10.0.0.5"])
+            .with("b.site.test", &["93.184.216.36"]),
     );
     RunGuard::new(cfg, resolver, Arc::clone(transport) as Arc<dyn Transport>)
 }
@@ -409,4 +410,119 @@ fn sitemap_userinfo_stripped() {
     );
     let report = read(&t, &["https://site.test/creds.xml"], Scope::SameHost);
     assert_eq!(page_urls(&report), vec!["https://site.test/x"]);
+}
+
+#[test]
+fn sitemap_stop_applies_to_final_host() {
+    // a.xml redirects to b.site.test, which answers 429. The stop belongs to
+    // b.site.test, so site.test/c.xml is still requested.
+    let t = Arc::new(FakeTransport::default());
+    xml_reply(
+        &t,
+        "https://site.test/sitemap.xml",
+        &index(&[format!("{SITE}/a.xml"), format!("{SITE}/c.xml")]),
+    );
+    t.reply(
+        "https://site.test/a.xml",
+        302,
+        &[("Location", "https://b.site.test/direct.xml")],
+        b"",
+    );
+    t.reply("https://b.site.test/direct.xml", 429, &[], b"");
+    xml_reply(
+        &t,
+        "https://site.test/c.xml",
+        &urlset(&[format!("{SITE}/c")]),
+    );
+    let report = read(&t, &["https://site.test/sitemap.xml"], Scope::Any);
+    let sent: Vec<String> = t.sent().into_iter().map(|s| s.url).collect();
+    assert!(sent.contains(&format!("{SITE}/c.xml")), "{sent:?}");
+    assert_eq!(
+        report.stops,
+        vec![StopReason::RateLimited {
+            retry_after_secs: None
+        }]
+    );
+    assert_eq!(page_urls(&report), vec!["https://site.test/c"]);
+}
+
+#[test]
+fn sitemap_redirect_into_stopped_host_refused() {
+    // b.site.test is stopped by its first child; a redirect into it is refused
+    // at its hop, so b.site.test/second.xml is never sent.
+    let t = Arc::new(FakeTransport::default());
+    xml_reply(
+        &t,
+        "https://site.test/sitemap.xml",
+        &index(&[
+            "https://b.site.test/first.xml".to_owned(),
+            format!("{SITE}/a.xml"),
+        ]),
+    );
+    t.reply("https://b.site.test/first.xml", 429, &[], b"");
+    t.reply(
+        "https://site.test/a.xml",
+        302,
+        &[("Location", "https://b.site.test/second.xml")],
+        b"",
+    );
+    xml_reply(
+        &t,
+        "https://b.site.test/second.xml",
+        &urlset(&["https://b.site.test/p".to_owned()]),
+    );
+    let report = read(&t, &["https://site.test/sitemap.xml"], Scope::Any);
+    let sent: Vec<String> = t.sent().into_iter().map(|s| s.url).collect();
+    assert!(
+        !sent.contains(&"https://b.site.test/second.xml".to_owned()),
+        "{sent:?}"
+    );
+    assert_eq!(
+        report.stops,
+        vec![StopReason::RateLimited {
+            retry_after_secs: None
+        }]
+    );
+    assert!(report.urls.is_empty());
+}
+
+#[test]
+fn sitemap_401_at_final_host_stops_that_host() {
+    // a.xml redirects to b.site.test/x.xml, which answers 401: b.site.test gets
+    // no further sitemap request; site.test/c.xml still does.
+    let t = Arc::new(FakeTransport::default());
+    xml_reply(
+        &t,
+        "https://site.test/sitemap.xml",
+        &index(&[
+            format!("{SITE}/a.xml"),
+            "https://b.site.test/y.xml".to_owned(),
+            format!("{SITE}/c.xml"),
+        ]),
+    );
+    t.reply(
+        "https://site.test/a.xml",
+        302,
+        &[("Location", "https://b.site.test/x.xml")],
+        b"",
+    );
+    t.reply("https://b.site.test/x.xml", 401, &[], b"");
+    xml_reply(
+        &t,
+        "https://b.site.test/y.xml",
+        &urlset(&["https://b.site.test/p".to_owned()]),
+    );
+    xml_reply(
+        &t,
+        "https://site.test/c.xml",
+        &urlset(&[format!("{SITE}/c")]),
+    );
+    let report = read(&t, &["https://site.test/sitemap.xml"], Scope::Any);
+    let sent: Vec<String> = t.sent().into_iter().map(|s| s.url).collect();
+    assert!(
+        !sent.contains(&"https://b.site.test/y.xml".to_owned()),
+        "{sent:?}"
+    );
+    assert!(sent.contains(&format!("{SITE}/c.xml")), "{sent:?}");
+    assert_eq!(report.stops, vec![StopReason::LoginWall]);
 }

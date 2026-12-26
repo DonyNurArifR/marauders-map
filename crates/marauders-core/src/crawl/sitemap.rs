@@ -7,7 +7,7 @@
 #[cfg(test)]
 mod tests;
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Read;
 
 use flate2::read::MultiGzDecoder;
@@ -82,7 +82,7 @@ pub(crate) async fn read_with(
     }
     while let Some((url, depth)) = run.queue.pop_front() {
         let host = url.host_str().unwrap_or_default().to_owned();
-        if run.stopped_hosts.contains(&host) {
+        if run.stopped_hosts.contains_key(&host) {
             continue;
         }
         if run.report.requests >= MAX_SITEMAP_REQUESTS {
@@ -90,14 +90,17 @@ pub(crate) async fn read_with(
             break;
         }
         run.report.requests += 1;
-        let parsed = match load(guard, pause, &url).await {
+        let parsed = match load(guard, pause, &url, &run.stopped_hosts).await {
             Ok(parsed) => parsed,
-            Err(Failure::Stop(reason)) => {
+            Err(Failure::Stop {
+                reason,
+                host: stop_host,
+            }) => {
                 run.warn(MSG_STOPPED);
                 if !run.report.stops.contains(&reason) {
-                    run.report.stops.push(reason);
+                    run.report.stops.push(reason.clone());
                 }
-                run.stopped_hosts.insert(host);
+                run.stopped_hosts.insert(stop_host, reason);
                 continue;
             }
             Err(Failure::Message(message)) => {
@@ -143,7 +146,9 @@ struct Run<'a> {
     queued: u32,
     visited: HashSet<String>,
     seen_urls: HashSet<String>,
-    stopped_hosts: HashSet<String>,
+    /// Hosts stopped in this run, with the reason. Their sitemap requests,
+    /// and redirects into them, are refused.
+    stopped_hosts: HashMap<String, StopReason>,
     report: SitemapReport,
 }
 
@@ -156,7 +161,7 @@ impl<'a> Run<'a> {
             queued: 0,
             visited: HashSet::new(),
             seen_urls: HashSet::new(),
-            stopped_hosts: HashSet::new(),
+            stopped_hosts: HashMap::new(),
             report: SitemapReport::default(),
         }
     }
@@ -221,22 +226,48 @@ impl<'a> Run<'a> {
 /// Why one sitemap request produced no sitemap: a stop from the host (a value
 /// for the report), or a warning.
 enum Failure {
-    Stop(StopReason),
+    /// A stop, and the host where it happened (the final hop's host).
+    Stop {
+        reason: StopReason,
+        host: String,
+    },
     Message(&'static str),
+}
+
+/// Host of the hop where a stop happened, or of the final URL when unknown.
+fn stop_host(hop: Option<&Url>, fallback: &Url) -> String {
+    hop.unwrap_or(fallback)
+        .host_str()
+        .unwrap_or_default()
+        .to_owned()
 }
 
 /// Sends one sitemap request through the pipeline, then decodes and parses the
 /// body on the blocking pool, bounded by the total deadline.
-async fn load(guard: &RunGuard, pause: &dyn Pause, url: &Url) -> Result<Parsed, Failure> {
-    let Fetched { result, raw } = fetch_raw_with(guard, pause, url)
+async fn load(
+    guard: &RunGuard,
+    pause: &dyn Pause,
+    url: &Url,
+    gate: &HashMap<String, StopReason>,
+) -> Result<Parsed, Failure> {
+    let Fetched {
+        result,
+        raw,
+        stop_hop,
+    } = fetch_raw_with(guard, pause, url, gate)
         .await
         .map_err(|e| Failure::Message(error_message(&e)))?;
     if let FetchPlan::StopAndReport { reason } = result.plan {
-        return Err(Failure::Stop(reason));
+        let host = stop_host(stop_hop.as_ref(), &result.final_url);
+        return Err(Failure::Stop { reason, host });
     }
     // 401 is not a pipeline stop; for a sitemap it means a login wall.
     if result.status == 401 {
-        return Err(Failure::Stop(StopReason::LoginWall));
+        let host = stop_host(None, &result.final_url);
+        return Err(Failure::Stop {
+            reason: StopReason::LoginWall,
+            host,
+        });
     }
     if !(200..300).contains(&result.status) {
         return Err(Failure::Message(MSG_STATUS));

@@ -17,6 +17,7 @@ mod decode;
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
 use std::fmt::Write as _;
 use std::hash::{BuildHasher, Hasher};
@@ -79,10 +80,26 @@ pub(crate) enum Mode {
 pub(crate) struct Fetched {
     pub(crate) result: FetchResult,
     pub(crate) raw: Option<Vec<u8>>,
+    /// The hop where a stop happened, for stop results only. Host-level
+    /// stops (sitemaps) are recorded against this URL's host.
+    pub(crate) stop_hop: Option<Url>,
 }
 
 fn plain(result: FetchResult) -> Fetched {
-    Fetched { result, raw: None }
+    Fetched {
+        result,
+        raw: None,
+        stop_hop: None,
+    }
+}
+
+/// A stop result, with the hop where it happened.
+fn stopped(result: FetchResult, hop: &Url) -> Fetched {
+    Fetched {
+        result,
+        raw: None,
+        stop_hop: Some(hop.clone()),
+    }
 }
 
 /// The one deadline of a fetch call: `total_timeout` from its start. It bounds
@@ -164,7 +181,7 @@ pub(crate) async fn fetch_with(
     pause: &dyn Pause,
     url: &Url,
 ) -> Result<FetchResult, Error> {
-    fetch_mode(guard, pause, url, Mode::Page)
+    fetch_mode(guard, pause, url, Mode::Page, &HashMap::new())
         .await
         .map(|fetched| fetched.result)
 }
@@ -174,12 +191,16 @@ pub(crate) async fn fetch_with(
 ///
 /// # Errors
 /// As [`fetch_with`].
+///
+/// `gate` holds hosts already stopped in this run. A hop to one of them is
+/// refused at that hop, before any request is sent (4.8.2).
 pub(crate) async fn fetch_raw_with(
     guard: &RunGuard,
     pause: &dyn Pause,
     url: &Url,
+    gate: &HashMap<String, StopReason>,
 ) -> Result<Fetched, Error> {
-    fetch_mode(guard, pause, url, Mode::Raw).await
+    fetch_mode(guard, pause, url, Mode::Raw, gate).await
 }
 
 async fn fetch_mode(
@@ -187,6 +208,7 @@ async fn fetch_mode(
     pause: &dyn Pause,
     url: &Url,
     mode: Mode,
+    gate: &HashMap<String, StopReason>,
 ) -> Result<Fetched, Error> {
     let deadline = Deadline::new(guard.cfg.total_timeout);
     let started = Instant::now();
@@ -198,7 +220,7 @@ async fn fetch_mode(
         plan = tracing::field::Empty,
         elapsed_ms = tracing::field::Empty,
     );
-    let run = fetch_inner(guard, pause, url, deadline, mode).instrument(span.clone());
+    let run = fetch_inner(guard, pause, url, deadline, mode, gate).instrument(span.clone());
     let result = match tokio::time::timeout_at(deadline.at(), run).await {
         Ok(found) => found,
         Err(_) => Err(deadline.expired()),
@@ -221,6 +243,7 @@ async fn fetch_inner(
     url: &Url,
     deadline: Deadline,
     mode: Mode,
+    gate: &HashMap<String, StopReason>,
 ) -> Result<Fetched, Error> {
     let cfg = &guard.cfg;
     let mut request_url = normalize(url.as_str())?;
@@ -232,6 +255,19 @@ async fn fetch_inner(
     // The last redirect hop: its URL, status and headers, for stops on a later hop.
     let mut previous: Option<Hop> = None;
     loop {
+        // Per-hop gate: a hop to a host stopped earlier in the run is refused
+        // here, before the slot wait and before any request (4.8.2).
+        if let Some(reason) = current.host_str().and_then(|host| gate.get(host)) {
+            let result = stop_result(
+                &request_url,
+                &current,
+                0,
+                Vec::new(),
+                reason.clone(),
+                warnings,
+            );
+            return Ok(stopped(result, &current));
+        }
         let slot = limits::acquire(&current, cfg.per_host_concurrency).await?;
         let decision = check_with_retries(guard, pause, &current, deadline).await?;
         merge(&mut warnings, decision.warnings);
@@ -239,14 +275,10 @@ async fn fetch_inner(
             let (final_url, status, headers) = previous
                 .take()
                 .unwrap_or_else(|| (current.clone(), 0, Vec::new()));
-            return Ok(plain(stop_result(
-                &request_url,
-                &final_url,
-                status,
-                headers,
-                reason,
-                warnings,
-            )));
+            return Ok(stopped(
+                stop_result(&request_url, &final_url, status, headers, reason, warnings),
+                &current,
+            ));
         }
         let delay = effective_delay(cfg.per_host_delay, decision.crawl_delay);
         slot.space(delay, deadline).await?;
@@ -266,7 +298,7 @@ async fn fetch_inner(
         if is_stop(&current, &head) {
             return stop_response(&request_url, &current, head, warnings, cfg.max_dom_nodes)
                 .await
-                .map(plain);
+                .map(|result| stopped(result, &current));
         }
         if let Some(location) = redirect_location(&head) {
             // A redirect body is never read (I5).
@@ -277,14 +309,17 @@ async fn fetch_inner(
             } = head;
             drop(body);
             if redirects >= cfg.max_redirects {
-                return Ok(plain(stop_result(
-                    &request_url,
+                return Ok(stopped(
+                    stop_result(
+                        &request_url,
+                        &current,
+                        status,
+                        headers,
+                        StopReason::RedirectLimit,
+                        warnings,
+                    ),
                     &current,
-                    status,
-                    headers,
-                    StopReason::RedirectLimit,
-                    warnings,
-                )));
+                ));
             }
             let joined = current
                 .join(&location)
@@ -334,6 +369,7 @@ fn raw_body(
     Ok(Fetched {
         result: finish(request_url, current, status, headers, outcome, warnings),
         raw: Some(body),
+        stop_hop: None,
     })
 }
 
