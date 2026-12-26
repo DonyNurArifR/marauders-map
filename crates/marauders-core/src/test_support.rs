@@ -123,3 +123,15 @@ impl Transport for FakeTransport {
         lock(&self.pins).push((host.to_owned(), addrs.to_vec()));
     }
 }
+
+/// Resolver that takes `delay` before answering. Used to check the DNS bound.
+pub struct SlowResolver {
+    pub delay: std::time::Duration,
+}
+
+impl Resolver for SlowResolver {
+    fn resolve(&self, _host: &str) -> Result<Vec<IpAddr>, Error> {
+        std::thread::sleep(self.delay);
+        Ok(vec![IpAddr::from([93, 184, 216, 34])])
+    }
+}

@@ -1,21 +1,21 @@
-//! robots.txt fetch and rules (PLAN 4.8.1).
+//! robots.txt fetch and rules (PLAN 4.8.1). Parsing and matching live in
+//! `rfc9309`.
 
 use std::net::IpAddr;
 use std::time::Duration;
 
-use robotstxt::DefaultMatcher;
 use url::Url;
 
 use super::pinning::{GetRequest, RawResponse};
+use super::rfc9309::{Parsed, RobotsTxt, product_token};
 use super::{Admission, RunGuard};
 use crate::error::Error;
+use crate::normalize::normalize;
 use crate::types::StopReason;
 
 /// Bytes of robots.txt read at most (4.8.1). RFC 9309 allows crawlers to stop
 /// at 500 KiB; the rest is ignored.
 pub(crate) const ROBOTS_MAX_BYTES: u64 = 500 * 1024;
-/// Upper bound for a Crawl-delay (4.8.1).
-const CRAWL_DELAY_CAP: Duration = Duration::from_secs(60);
 /// Redirects followed for robots.txt (4.8.1).
 const MAX_REDIRECTS: u8 = 5;
 /// Wait before the single retry of an unavailable robots.txt (4.8.1).
@@ -23,9 +23,16 @@ pub(crate) const ROBOTS_RETRY_DELAY: Duration = Duration::from_secs(5);
 const ROBOTS_ACCEPT: &str = "text/plain, */*;q=0.1";
 
 /// `/robots.txt` on the same scheme, host and port as `url`, without
-/// credentials, query or fragment.
+/// credentials, query or fragment. A trailing dot on the host is dropped, so
+/// `host.` and `host` share one cache entry and one pin.
 pub(crate) fn robots_url(url: &Url) -> Url {
     let mut robots = url.clone();
+    if let Some(host) = url.host_str() {
+        let trimmed = host.trim_end_matches('.');
+        if trimmed != host {
+            let _ = robots.set_host(Some(trimmed));
+        }
+    }
     robots.set_path("/robots.txt");
     robots.set_query(None);
     robots.set_fragment(None);
@@ -35,22 +42,22 @@ pub(crate) fn robots_url(url: &Url) -> Url {
     robots
 }
 
-/// Product token of `user_agent` (the text before the first `/`), or `*` if
-/// that is empty.
-pub(crate) fn agent_token(user_agent: &str) -> &str {
-    user_agent
-        .split('/')
-        .next()
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-        .unwrap_or("*")
+/// Token used to select robots groups: the product token of the configured
+/// user agent, or `*` if empty.
+pub(crate) fn agent_token(user_agent: &str) -> String {
+    let token = product_token(user_agent);
+    if token.is_empty() {
+        "*".to_owned()
+    } else {
+        token
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Policy {
     AllowAll,
     DisallowAll,
-    Rules(String),
+    Rules(RobotsTxt),
 }
 
 /// Parsed rules for one origin, cached for the run.
@@ -78,21 +85,25 @@ impl HostRules {
         }
     }
 
-    /// `true` if `agent` may fetch `url` under these rules.
-    pub(crate) fn allows(&self, url: &Url, agent: &str) -> bool {
+    /// `true` if the agent with `token` may fetch `url` under these rules.
+    pub(crate) fn allows(&self, url: &Url, token: &str) -> bool {
         match &self.policy {
             Policy::AllowAll => true,
             Policy::DisallowAll => false,
-            Policy::Rules(body) => {
-                let mut matcher = DefaultMatcher::default();
-                matcher.one_agent_allowed_by_robots(body, agent, url.as_str())
-            }
+            Policy::Rules(rules) => rules.allows(path_and_query(url).as_bytes(), token),
         }
     }
 
     /// The stop for a disallowed URL, or `None` if it may be fetched.
-    pub(crate) fn stop_for(&self, url: &Url, agent: &str) -> Option<StopReason> {
-        (!self.allows(url, agent)).then_some(StopReason::RobotsDisallowed)
+    pub(crate) fn stop_for(&self, url: &Url, token: &str) -> Option<StopReason> {
+        (!self.allows(url, token)).then_some(StopReason::RobotsDisallowed)
+    }
+}
+
+fn path_and_query(url: &Url) -> String {
+    match url.query() {
+        Some(q) => format!("{}?{q}", url.path()),
+        None => url.path().to_owned(),
     }
 }
 
@@ -134,8 +145,8 @@ impl RunGuard {
         HostRules::disallow_all(warnings)
     }
 
-    /// One fetch with its redirect hops. Each hop is validated and pinned
-    /// before it is sent (4.5 step 5, 4.9.3).
+    /// One fetch with its redirect hops. Each hop is normalized, validated and
+    /// pinned before it is sent (4.5 step 5, 4.9.3).
     async fn fetch_robots_once(&self, robots: &Url) -> Result<Fetched, Error> {
         let mut url = robots.clone();
         let mut redirects: u8 = 0;
@@ -161,6 +172,7 @@ impl RunGuard {
                 let next = resp
                     .header("location")
                     .and_then(|loc| url.join(loc).ok())
+                    .and_then(|joined| normalize(joined.as_str()).ok())
                     .filter(|u| matches!(u.scheme(), "http" | "https"));
                 let Some(next) = next else {
                     return Ok(Fetched::Unavailable(format!(
@@ -173,7 +185,7 @@ impl RunGuard {
                 continue;
             }
             let agent = agent_token(&self.cfg.user_agent);
-            return Ok(classify(&resp, agent));
+            return Ok(classify(&resp, &agent));
         }
     }
 }
@@ -203,89 +215,27 @@ fn parse_body(resp: &RawResponse, agent: &str) -> Fetched {
     if truncated {
         warnings.push("robots.txt truncated at 500 KiB".to_owned());
     }
-    if !has_rule_lines(text) {
+    let rules = match RobotsTxt::parse(text) {
+        Parsed::Rules(rules) => rules,
+        Parsed::TooComplex(reason) => {
+            warnings.push(format!("robots.txt exceeds parser bounds ({reason})"));
+            return Fetched::Rules(HostRules::disallow_all(warnings));
+        }
+    };
+    let crawl_delay = rules.crawl_delay(agent);
+    if !rules.has_rules() {
         warnings.push("robots.txt has no rules; all URLs allowed".to_owned());
         return Fetched::Rules(HostRules {
             warnings,
-            crawl_delay: crawl_delay_for(text, agent),
+            crawl_delay,
             policy: Policy::AllowAll,
         });
     }
     Fetched::Rules(HostRules {
         warnings,
-        crawl_delay: crawl_delay_for(text, agent),
-        policy: Policy::Rules(text.to_owned()),
+        crawl_delay,
+        policy: Policy::Rules(rules),
     })
-}
-
-/// Splits a robots line into a lowercase key and a trimmed value, ignoring
-/// comments. `None` for lines without a `:`.
-fn directive(line: &str) -> Option<(String, &str)> {
-    let line = line.split('#').next().unwrap_or("");
-    let (key, value) = line.split_once(':')?;
-    Some((key.trim().to_ascii_lowercase(), value.trim()))
-}
-
-fn has_rule_lines(text: &str) -> bool {
-    text.lines()
-        .filter_map(directive)
-        .any(|(key, _)| key == "allow" || key == "disallow")
-}
-
-struct Group {
-    agents: Vec<String>,
-    delay: Option<Duration>,
-}
-
-/// Crawl-delay of the group that names `agent`, or else of the `*` group.
-/// Only the first valid Crawl-delay in a group counts. A group that names
-/// `agent` without a delay gives `None`, even if `*` has one.
-fn crawl_delay_for(text: &str, agent: &str) -> Option<Duration> {
-    let mut groups: Vec<Group> = Vec::new();
-    let mut in_agent_lines = false;
-    for (key, value) in text.lines().filter_map(directive) {
-        match key.as_str() {
-            "user-agent" => {
-                if !in_agent_lines {
-                    groups.push(Group {
-                        agents: Vec::new(),
-                        delay: None,
-                    });
-                }
-                in_agent_lines = true;
-                if let Some(group) = groups.last_mut() {
-                    group.agents.push(value.to_ascii_lowercase());
-                }
-            }
-            "crawl-delay" => {
-                in_agent_lines = false;
-                if let Some(group) = groups.last_mut().filter(|g| g.delay.is_none()) {
-                    group.delay = parse_delay(value);
-                }
-            }
-            _ => in_agent_lines = false,
-        }
-    }
-    let token = agent.to_ascii_lowercase();
-    let named = groups.iter().find(|g| g.agents.contains(&token));
-    match named {
-        Some(group) => group.delay,
-        None => groups
-            .iter()
-            .find(|g| g.agents.iter().any(|a| a == "*"))
-            .and_then(|g| g.delay),
-    }
-}
-
-/// Seconds, capped at [`CRAWL_DELAY_CAP`]. Negative and NaN values are ignored.
-fn parse_delay(value: &str) -> Option<Duration> {
-    let secs: f64 = value.parse().ok()?;
-    if secs.is_nan() || secs < 0.0 {
-        return None;
-    }
-    Some(Duration::from_secs_f64(
-        secs.min(CRAWL_DELAY_CAP.as_secs_f64()),
-    ))
 }
 
 #[cfg(test)]
@@ -295,7 +245,7 @@ mod tests {
 
     use url::Url;
 
-    use super::{ROBOTS_MAX_BYTES, crawl_delay_for};
+    use super::ROBOTS_MAX_BYTES;
     use crate::config::Config;
     use crate::guard::RunGuard;
     use crate::guard::pinning::Transport;
@@ -432,26 +382,6 @@ mod tests {
     }
 
     #[test]
-    fn crawl_delay_group_rules() {
-        let body = "User-agent: marauders-map\nCrawl-delay: 7\n\nUser-agent: *\nCrawl-delay: 3\n";
-        assert_eq!(
-            crawl_delay_for(body, "marauders-map"),
-            Some(Duration::from_secs(7))
-        );
-        assert_eq!(
-            crawl_delay_for(body, "other-bot"),
-            Some(Duration::from_secs(3))
-        );
-        let named_without =
-            "User-agent: marauders-map\nDisallow: /x\n\nUser-agent: *\nCrawl-delay: 3\n";
-        assert_eq!(crawl_delay_for(named_without, "marauders-map"), None);
-        assert_eq!(
-            crawl_delay_for("User-agent: *\nCrawl-delay: nan\n", "x"),
-            None
-        );
-    }
-
-    #[test]
     fn robots_body_capped_500kib() {
         // A rule placed after the cap must not apply.
         let mut body = b"User-agent: *\n".to_vec();
@@ -517,5 +447,38 @@ mod tests {
         let d = check(&guard(&t), PAGE);
         assert_eq!(d.stop, None);
         assert!(d.warnings.iter().any(|w| w.contains("no rules")));
+    }
+
+    #[test]
+    fn trailing_dot_host_shares_robots_cache_entry() {
+        let t = Arc::new(FakeTransport::default());
+        t.reply(ROBOTS, 200, &[], b"User-agent: *\nDisallow: /a\n");
+        let g = guard(&t);
+        check(&g, "https://example.test./a");
+        let d = check(&g, "https://example.test/b");
+        assert_eq!(d.stop, None);
+        assert_eq!(t.sent().iter().filter(|s| s.url == ROBOTS).count(), 1);
+        assert!(t.sent().iter().all(|s| !s.url.contains("test.")));
+    }
+
+    #[test]
+    fn robots_redirect_target_is_normalized() {
+        let t = Arc::new(FakeTransport::default());
+        t.reply(
+            ROBOTS,
+            302,
+            &[("Location", "HTTPS://Other.TEST:443/robots.txt#frag")],
+            b"",
+        );
+        t.reply("https://other.test/robots.txt", 404, &[], b"");
+        check(&guard(&t), PAGE);
+        let urls: Vec<String> = t.sent().into_iter().map(|s| s.url).collect();
+        assert_eq!(
+            urls,
+            vec![
+                ROBOTS.to_owned(),
+                "https://other.test/robots.txt".to_owned()
+            ]
+        );
     }
 }

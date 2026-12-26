@@ -5,6 +5,7 @@
 //! host, consults robots, and writes the pin for the host (4.9.3).
 
 pub mod pinning;
+pub mod rfc9309;
 pub mod robots;
 pub mod ssrf;
 
@@ -19,11 +20,13 @@ use url::{Host, Url};
 use crate::config::{Config, RobotsMode, SsrfMode};
 use crate::error::Error;
 use crate::resolver::{Resolver, SystemResolver};
+use crate::runtime;
 use crate::types::StopReason;
 
 pub use pinning::{BoxFuture, GetRequest, RawResponse, ReqwestTransport, Transport};
 
-/// Warning on every result when a proxy is set and the guard is on (4.9.4).
+/// Warning on every result when an HTTP or HTTPS proxy is set and the guard is
+/// on: the proxy connects, so the address cannot be pinned (4.9.4).
 pub const PROXY_PINNING_WARNING: &str = "ssrf pinning unavailable with proxy";
 
 /// Result of guarding one URL. Warnings come with the decision, not as errors.
@@ -44,31 +47,39 @@ pub fn effective_delay(per_host_delay: Duration, crawl_delay: Option<Duration>) 
     crawl_delay.map_or(per_host_delay, |c| c.max(per_host_delay))
 }
 
-/// SSRF check for one URL with the system resolver (4.9.2). Blocking DNS: do
-/// not call it on an async executor thread. Never panics.
+/// SSRF and robots check for one URL (4.2: "4.9 and 4.8.1"), with the system
+/// resolver and the reqwest transport.
+///
+/// This is blocking. It builds a client and a fresh robots cache per call, so
+/// the robots file is fetched on each call; use [`RunGuard`] for many URLs.
+/// It never panics: called inside a Tokio runtime it returns
+/// [`Error::Internal`] instead of blocking there.
 ///
 /// # Errors
-/// [`Error::Network`] when the host does not resolve. [`Error::InvalidUrl`]
-/// when the URL has no host.
+/// [`Error::Network`] when the host does not resolve or robots.txt cannot be
+/// reached, [`Error::Timeout`] when DNS takes longer than `connect_timeout`,
+/// [`Error::InvalidUrl`] for a non-http(s) URL, [`Error::Internal`] when called
+/// inside an async context.
 pub fn check_request(url: &Url, cfg: &Config) -> Result<Option<StopReason>, Error> {
-    check_request_with(url, cfg, &SystemResolver)
+    let guard = RunGuard::with_reqwest(cfg.clone())?;
+    run_check(&guard, url)
 }
 
-/// [`check_request`] with an injected resolver.
+/// [`check_request`] with an injected resolver and transport (tests).
+#[cfg(test)]
 pub(crate) fn check_request_with(
     url: &Url,
     cfg: &Config,
-    resolver: &dyn Resolver,
+    resolver: Arc<dyn Resolver>,
+    transport: Arc<dyn Transport>,
 ) -> Result<Option<StopReason>, Error> {
-    if cfg.ssrf == SsrfMode::Allow {
-        return Ok(None);
-    }
-    match ssrf::validate(url, resolver)? {
-        ssrf::Verdict::Refused(addr) => Ok(Some(StopReason::SsrfBlocked {
-            address: addr.to_string(),
-        })),
-        ssrf::Verdict::Allowed(_) => Ok(None),
-    }
+    let guard = RunGuard::new(cfg.clone(), resolver, transport);
+    run_check(&guard, url)
+}
+
+fn run_check(guard: &RunGuard, url: &Url) -> Result<Option<StopReason>, Error> {
+    let decision = runtime::block_on(guard.check(url))??;
+    Ok(decision.stop)
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -129,9 +140,13 @@ impl RunGuard {
     /// Guards one URL right before it is sent. Steps: policy warnings, SSRF
     /// check (4.9.2), robots (4.8.1), then the pin for the host (4.9.3).
     ///
+    /// Needs a Tokio runtime with time and blocking-pool support (the
+    /// `runtime` module provides one).
+    ///
     /// # Errors
     /// [`Error::InvalidUrl`] for a non-http(s) URL, [`Error::Network`] when the
-    /// host does not resolve.
+    /// host does not resolve, [`Error::Timeout`] when DNS exceeds
+    /// `connect_timeout`.
     pub async fn check(&self, url: &Url) -> Result<Decision, Error> {
         if !matches!(url.scheme(), "http" | "https") {
             return Err(Error::InvalidUrl(format!(
@@ -152,7 +167,7 @@ impl RunGuard {
             }
             Admission::Passed(addrs) => addrs,
         };
-        if self.cfg.ssrf == SsrfMode::Block && self.cfg.proxy.is_some() {
+        if self.cfg.ssrf == SsrfMode::Block && !pinning::proxy_pins(&self.cfg) {
             warnings.push(PROXY_PINNING_WARNING.to_owned());
         }
         let mut crawl_delay = None;
@@ -160,8 +175,8 @@ impl RunGuard {
             let rules = self.robots_for(url).await;
             warnings.extend(rules.warnings.iter().cloned());
             crawl_delay = rules.crawl_delay;
-            let agent = robots::agent_token(&self.cfg.user_agent);
-            if let Some(stop) = rules.stop_for(url, agent) {
+            let token = robots::agent_token(&self.cfg.user_agent);
+            if let Some(stop) = rules.stop_for(url, &token) {
                 return Ok(Decision {
                     stop: Some(stop),
                     warnings,
@@ -178,7 +193,8 @@ impl RunGuard {
         })
     }
 
-    /// SSRF check (4.9.2). With `ssrf = allow` nothing is resolved.
+    /// SSRF check (4.9.2). With `ssrf = allow` nothing is resolved. The lookup
+    /// runs on the blocking pool and is bounded by `connect_timeout`.
     pub(crate) async fn admit(&self, url: &Url) -> Result<Admission, Error> {
         if self.cfg.ssrf == SsrfMode::Allow {
             return Ok(Admission::Passed(Vec::new()));
@@ -186,17 +202,17 @@ impl RunGuard {
         let verdict = if matches!(url.host(), Some(Host::Domain(_)))
             && tokio::runtime::Handle::try_current().is_ok()
         {
-            // The lookup may block, so it runs on the blocking pool.
             let resolver = Arc::clone(&self.resolver);
             let target = url.clone();
-            let joined =
-                tokio::task::spawn_blocking(move || ssrf::validate(&target, resolver.as_ref()))
-                    .await;
-            match joined {
-                Ok(result) => result?,
-                Err(e) => return Err(Error::Internal(format!("dns task failed: {e}"))),
+            let task =
+                tokio::task::spawn_blocking(move || ssrf::validate(&target, resolver.as_ref()));
+            match tokio::time::timeout(self.cfg.connect_timeout, task).await {
+                Ok(Ok(result)) => result?,
+                Ok(Err(e)) => return Err(Error::Internal(format!("dns task failed: {e}"))),
+                Err(_) => return Err(Error::Timeout(self.cfg.connect_timeout)),
             }
         } else {
+            // No runtime to bound the lookup with; the caller accepts blocking here.
             ssrf::validate(url, self.resolver.as_ref())?
         };
         Ok(match verdict {
@@ -206,13 +222,13 @@ impl RunGuard {
     }
 
     /// Writes the pin for a domain host (4.9.3). Skipped for IP literals, with
-    /// no addresses (`ssrf = allow`), and with a proxy (4.9.4).
+    /// no addresses (`ssrf = allow`), and with an HTTP or HTTPS proxy (4.9.4).
     pub(crate) fn pin_for(&self, url: &Url, addrs: &[IpAddr]) {
-        if addrs.is_empty() || self.cfg.proxy.is_some() {
+        if addrs.is_empty() || !pinning::proxy_pins(&self.cfg) {
             return;
         }
         if let Some(Host::Domain(host)) = url.host() {
-            self.transport.pin(host, addrs);
+            self.transport.pin(host.trim_end_matches('.'), addrs);
         }
     }
 
@@ -245,9 +261,11 @@ mod tests {
 
     use super::{PROXY_PINNING_WARNING, RunGuard, check_request_with, effective_delay};
     use crate::config::{Config, RobotsMode, SsrfMode};
+    use crate::error::Error;
     use crate::guard::pinning::Transport;
+    use crate::resolver::Resolver;
     use crate::runtime::block_on;
-    use crate::test_support::{FakeTransport, MapResolver};
+    use crate::test_support::{FakeTransport, MapResolver, SlowResolver};
     use crate::types::StopReason;
 
     fn ip(s: &str) -> IpAddr {
@@ -265,7 +283,7 @@ mod tests {
     fn guard(cfg: Config, t: &Arc<FakeTransport>, r: &Arc<MapResolver>) -> RunGuard {
         RunGuard::new(
             cfg,
-            Arc::clone(r) as Arc<dyn crate::resolver::Resolver>,
+            Arc::clone(r) as Arc<dyn Resolver>,
             Arc::clone(t) as Arc<dyn Transport>,
         )
         .with_retry_delay(Duration::ZERO)
@@ -277,26 +295,80 @@ mod tests {
             .unwrap()
     }
 
+    fn proxy(s: &str) -> Config {
+        Config::builder()
+            .proxy(Some(Url::parse(s).unwrap()))
+            .build()
+            .unwrap()
+    }
+
     #[test]
     fn check_request_allow_skips_resolution() {
-        let r = MapResolver::default();
-        let cfg = Config::builder().ssrf(SsrfMode::Allow).build().unwrap();
+        let r = Arc::new(MapResolver::default());
+        let t = Arc::new(FakeTransport::default());
+        let cfg = Config::builder()
+            .ssrf(SsrfMode::Allow)
+            .robots(RobotsMode::Ignore)
+            .build()
+            .unwrap();
         let url = Url::parse("http://internal.test/").unwrap();
-        assert_eq!(check_request_with(&url, &cfg, &r).unwrap(), None);
+        assert_eq!(
+            check_request_with(
+                &url,
+                &cfg,
+                Arc::clone(&r) as Arc<dyn Resolver>,
+                Arc::clone(&t) as Arc<dyn Transport>
+            )
+            .unwrap(),
+            None
+        );
         assert_eq!(r.calls(), 0);
     }
 
     #[test]
     fn check_request_block_refuses_private_host() {
-        let r = MapResolver::default().with("internal.test", &["10.0.0.5"]);
+        let r: Arc<dyn Resolver> =
+            Arc::new(MapResolver::default().with("internal.test", &["10.0.0.5"]));
+        let t: Arc<dyn Transport> = Arc::new(FakeTransport::default());
         let url = Url::parse("http://internal.test/").unwrap();
-        let stop = check_request_with(&url, &Config::default(), &r).unwrap();
+        let stop = check_request_with(&url, &Config::default(), r, t).unwrap();
         assert_eq!(
             stop,
             Some(StopReason::SsrfBlocked {
                 address: "10.0.0.5".to_owned()
             })
         );
+    }
+
+    #[test]
+    fn check_request_includes_robots() {
+        let r: Arc<dyn Resolver> =
+            Arc::new(MapResolver::default().with("example.test", &["93.184.216.34"]));
+        let t = Arc::new(FakeTransport::default());
+        t.reply(
+            "https://example.test/robots.txt",
+            200,
+            &[],
+            b"User-agent: *\nDisallow: /x\n",
+        );
+        let url = Url::parse("https://example.test/x").unwrap();
+        let stop = check_request_with(
+            &url,
+            &Config::default(),
+            r,
+            Arc::clone(&t) as Arc<dyn Transport>,
+        )
+        .unwrap();
+        assert_eq!(stop, Some(StopReason::RobotsDisallowed));
+    }
+
+    #[test]
+    fn check_request_inside_async_context_is_an_error_not_a_panic() {
+        let outer = block_on(async {
+            let url = Url::parse("https://example.test/").unwrap();
+            super::check_request(&url, &Config::default())
+        });
+        assert!(matches!(outer, Ok(Err(Error::Internal(_)))));
     }
 
     #[test]
@@ -320,10 +392,8 @@ mod tests {
         assert_eq!(d.stop, None);
         let sent = t.sent();
         assert_eq!(sent.len(), 2);
-        // Each hop was sent with the pin for its own host already in place.
         assert_eq!(sent[0].pinned, Some(vec![ip("93.184.216.34")]));
         assert_eq!(sent[1].pinned, Some(vec![ip("93.184.216.35")]));
-        // The page host is pinned last, with the validated list.
         assert_eq!(
             t.pins().last(),
             Some(&("example.test".to_owned(), vec![ip("93.184.216.34")]))
@@ -348,18 +418,53 @@ mod tests {
     }
 
     #[test]
-    fn proxy_adds_pinning_warning_and_pins_nothing() {
+    fn http_proxy_adds_pinning_warning_and_pins_nothing() {
         let t = Arc::new(FakeTransport::default());
         t.reply("https://example.test/robots.txt", 404, &[], b"");
         let r = resolver();
-        let cfg = Config::builder()
-            .proxy(Some(Url::parse("http://proxy.test:3128").unwrap()))
-            .build()
-            .unwrap();
-        let d = check(&guard(cfg, &t, &r), "https://example.test/page");
+        let d = check(
+            &guard(proxy("http://proxy.test:3128"), &t, &r),
+            "https://example.test/page",
+        );
         assert_eq!(d.stop, None);
         assert!(d.warnings.iter().any(|w| w == PROXY_PINNING_WARNING));
         assert!(t.pins().is_empty());
+    }
+
+    #[test]
+    fn socks5_proxy_keeps_pinning_and_has_no_pinning_warning() {
+        let t = Arc::new(FakeTransport::default());
+        t.reply("https://example.test/robots.txt", 404, &[], b"");
+        let r = resolver();
+        let d = check(
+            &guard(proxy("socks5://proxy.test:1080"), &t, &r),
+            "https://example.test/page",
+        );
+        assert_eq!(d.stop, None);
+        assert!(!d.warnings.iter().any(|w| w == PROXY_PINNING_WARNING));
+        assert_eq!(
+            t.pins().last(),
+            Some(&("example.test".to_owned(), vec![ip("93.184.216.34")]))
+        );
+    }
+
+    #[test]
+    fn dns_lookup_is_bounded_by_connect_timeout() {
+        let t = Arc::new(FakeTransport::default());
+        let slow: Arc<dyn Resolver> = Arc::new(SlowResolver {
+            delay: Duration::from_secs(3),
+        });
+        let cfg = Config::builder()
+            .connect_timeout(Duration::from_secs(1))
+            .total_timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let g = RunGuard::new(cfg, slow, Arc::clone(&t) as Arc<dyn Transport>);
+        let started = std::time::Instant::now();
+        let result = block_on(g.check(&Url::parse("https://slow.test/").unwrap())).unwrap();
+        assert!(matches!(result, Err(Error::Timeout(_))));
+        assert!(started.elapsed() < Duration::from_millis(2500));
+        assert!(t.sent().is_empty());
     }
 
     #[test]
@@ -378,11 +483,8 @@ mod tests {
     #[test]
     fn check_refuses_private_page_host_before_robots() {
         let t = Arc::new(FakeTransport::default());
-        let r = MapResolver::default().with("example.test", &["192.168.1.9"]);
-        let d = check(
-            &guard(Config::default(), &t, &Arc::new(r)),
-            "https://example.test/",
-        );
+        let r = Arc::new(MapResolver::default().with("example.test", &["192.168.1.9"]));
+        let d = check(&guard(Config::default(), &t, &r), "https://example.test/");
         assert!(matches!(d.stop, Some(StopReason::SsrfBlocked { .. })));
         assert!(t.sent().is_empty(), "no robots request to a refused host");
     }
@@ -393,7 +495,7 @@ mod tests {
         let g = guard(Config::default(), &t, &resolver());
         let url = Url::parse("ftp://example.test/").unwrap();
         let err = block_on(g.check(&url)).unwrap().unwrap_err();
-        assert!(matches!(err, crate::error::Error::InvalidUrl(_)));
+        assert!(matches!(err, Error::InvalidUrl(_)));
     }
 
     #[test]

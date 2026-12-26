@@ -27,6 +27,8 @@ pub(crate) fn validate(url: &Url, resolver: &dyn Resolver) -> Result<Verdict, Er
         Some(Host::Ipv4(a)) => Ok(verdict_for(&[IpAddr::V4(a)])),
         Some(Host::Ipv6(a)) => Ok(verdict_for(&[IpAddr::V6(a)])),
         Some(Host::Domain(name)) => {
+            // `host.` and `host` name the same DNS entry.
+            let name = name.trim_end_matches('.');
             let addrs = resolver.resolve(name)?;
             if addrs.is_empty() {
                 return Err(Error::Network(format!("no addresses for {name}")));
@@ -101,11 +103,19 @@ fn refused_v6(addr: std::net::Ipv6Addr) -> bool {
     if s[0] == 0x2002 {
         return refused_v4(embedded(s[1], s[2]));
     }
-    // fc00::/7, fe80::/10, ff00::/8, 2001:db8::/32.
+    // ::ffff:0:0:0/96 (SIIT translated form): IPv4 in the low 32 bits (fix round 1).
+    if s[..4].iter().all(|&x| x == 0) && s[4] == 0xffff && s[5] == 0 {
+        return refused_v4(embedded(s[6], s[7]));
+    }
+    // fc00::/7, fe80::/10, ff00::/8, 2001:db8::/32. Refused by ruling with no
+    // embedded check: 64:ff9b:1::/48 (local-use NAT64) and fec0::/10
+    // (deprecated site-local).
     (s[0] & 0xfe00) == 0xfc00
         || (s[0] & 0xffc0) == 0xfe80
+        || (s[0] & 0xffc0) == 0xfec0
         || (s[0] & 0xff00) == 0xff00
         || (s[0] == 0x2001 && s[1] == 0x0db8)
+        || (s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0x0001)
 }
 
 #[cfg(test)]
@@ -190,6 +200,23 @@ mod tests {
         for s in ["64:ff9b::8.8.8.8", "2002:5db8:d822::"] {
             assert!(!is_refused(ip(s)), "{s} must be allowed");
         }
+    }
+
+    #[test]
+    fn extra_ranges_refused_by_ruling() {
+        // Translated form, local-use NAT64 and site-local.
+        for s in [
+            "::ffff:0:10.0.0.1",
+            "::ffff:0:127.0.0.1",
+            "64:ff9b:1::1",
+            "64:ff9b:1:ffff::8.8.8.8",
+            "fec0::1",
+            "feff::1",
+        ] {
+            assert!(is_refused(ip(s)), "{s} must be refused");
+        }
+        assert!(!is_refused(ip("::ffff:0:8.8.8.8")));
+        assert!(!is_refused(ip("64:ff9b::8.8.8.8")));
     }
 
     #[test]
