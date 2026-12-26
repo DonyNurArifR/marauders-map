@@ -1,0 +1,1 @@
+{"status": 302, "path": "/redirect/loop", "content_type": "text/html", "headers": [["Location", "/redirect/loop"]]}

@@ -1,0 +1,1 @@
+{"status": 302, "path": "/redirect", "content_type": "text/html", "headers": [["Location", "http://10.0.0.1/admin"]]}
