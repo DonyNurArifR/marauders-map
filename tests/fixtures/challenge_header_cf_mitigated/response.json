@@ -1,0 +1,6 @@
+{
+  "status": 503,
+  "path": "/",
+  "content_type": "text/html",
+  "headers": [["cf-mitigated", "challenge"]]
+}

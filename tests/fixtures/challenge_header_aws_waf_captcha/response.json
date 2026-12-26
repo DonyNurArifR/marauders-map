@@ -1,0 +1,6 @@
+{
+  "status": 405,
+  "path": "/",
+  "content_type": "text/html",
+  "headers": [["x-amzn-waf-action", "captcha"]]
+}

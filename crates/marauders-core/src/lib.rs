@@ -2,19 +2,29 @@
 
 #![forbid(unsafe_code)]
 
+mod challenge;
+mod classify;
 pub mod config;
+mod dom;
 pub mod error;
 pub mod guard;
+mod measure;
 pub mod normalize;
+mod plan;
 pub mod resolver;
 pub mod runtime;
 pub mod types;
 
 #[cfg(test)]
+mod test_fixtures;
+#[cfg(test)]
 mod test_support;
 
+pub use classify::classify;
 pub use config::{Config, ConfigBuilder, RobotsMode, Scope, SsrfMode};
 pub use error::Error;
+pub use measure::measure;
+pub use plan::plan;
 pub use types::{
     Cache, CacheEntry, CacheError, CacheKey, CrawlError, ExtractSource, Extracted, FetchPlan,
     FetchResult, FieldSpec, FieldType, Link, LinkKind, ResponseParts, Schema, Selector, Signals,

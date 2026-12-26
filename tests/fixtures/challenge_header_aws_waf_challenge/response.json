@@ -1,0 +1,6 @@
+{
+  "status": 202,
+  "path": "/",
+  "content_type": "text/html",
+  "headers": [["x-amzn-waf-action", "challenge"]]
+}

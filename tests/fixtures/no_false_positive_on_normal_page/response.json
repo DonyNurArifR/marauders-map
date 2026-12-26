@@ -1,0 +1,6 @@
+{
+  "status": 200,
+  "path": "/blog/forms",
+  "content_type": "text/html",
+  "headers": [["content-type", "text/html; charset=utf-8"]]
+}
