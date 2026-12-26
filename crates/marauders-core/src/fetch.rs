@@ -17,7 +17,6 @@ mod decode;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
 use std::fmt::Write as _;
 use std::hash::{BuildHasher, Hasher};
@@ -31,6 +30,7 @@ use url::Url;
 
 use crate::classify::classify;
 use crate::config::Config;
+use crate::crawl::HostGate;
 use crate::error::Error;
 use crate::guard::pinning::{BoxFuture, GetRequest, Head, RawResponse, read_capped};
 use crate::guard::{Decision, RunGuard, effective_delay};
@@ -181,7 +181,7 @@ pub(crate) async fn fetch_with(
     pause: &dyn Pause,
     url: &Url,
 ) -> Result<FetchResult, Error> {
-    fetch_mode(guard, pause, url, Mode::Page, &HashMap::new())
+    fetch_mode(guard, pause, url, Mode::Page, &HostGate::default())
         .await
         .map(|fetched| fetched.result)
 }
@@ -198,9 +198,23 @@ pub(crate) async fn fetch_raw_with(
     guard: &RunGuard,
     pause: &dyn Pause,
     url: &Url,
-    gate: &HashMap<String, StopReason>,
+    gate: &HostGate,
 ) -> Result<Fetched, Error> {
     fetch_mode(guard, pause, url, Mode::Raw, gate).await
+}
+
+/// A page fetch for crawl (4.10): the same pipeline as [`fetch_with`], with the
+/// run's gate of hosts stopped so far.
+///
+/// # Errors
+/// As [`fetch_with`].
+pub(crate) async fn fetch_gated(
+    guard: &RunGuard,
+    pause: &dyn Pause,
+    url: &Url,
+    gate: &HostGate,
+) -> Result<Fetched, Error> {
+    fetch_mode(guard, pause, url, Mode::Page, gate).await
 }
 
 async fn fetch_mode(
@@ -208,7 +222,7 @@ async fn fetch_mode(
     pause: &dyn Pause,
     url: &Url,
     mode: Mode,
-    gate: &HashMap<String, StopReason>,
+    gate: &HostGate,
 ) -> Result<Fetched, Error> {
     let deadline = Deadline::new(guard.cfg.total_timeout);
     let started = Instant::now();
@@ -243,7 +257,7 @@ async fn fetch_inner(
     url: &Url,
     deadline: Deadline,
     mode: Mode,
-    gate: &HashMap<String, StopReason>,
+    gate: &HostGate,
 ) -> Result<Fetched, Error> {
     let cfg = &guard.cfg;
     let mut request_url = normalize(url.as_str())?;
@@ -257,16 +271,8 @@ async fn fetch_inner(
     loop {
         // Per-hop gate: a hop to a host stopped earlier in the run is refused
         // here, before the slot wait and before any request (4.8.2).
-        if let Some(reason) = current.host_str().and_then(|host| gate.get(host)) {
-            let result = stop_result(
-                &request_url,
-                &current,
-                0,
-                Vec::new(),
-                reason.clone(),
-                warnings,
-            );
-            return Ok(stopped(result, &current));
+        if let Some(refused) = refusal(gate, &request_url, &current, &warnings) {
+            return Ok(refused);
         }
         let slot = limits::acquire(&current, cfg.per_host_concurrency).await?;
         let decision = check_with_retries(guard, pause, &current, deadline).await?;
@@ -282,9 +288,16 @@ async fn fetch_inner(
         }
         let delay = effective_delay(cfg.per_host_delay, decision.crawl_delay);
         slot.space(delay, deadline).await?;
-        let head = match send_with_retries(guard, pause, &slot, &current, deadline, delay, mode)
-            .await?
-        {
+        // The host may have stopped while this hop waited for its slot.
+        if let Some(refused) = refusal(gate, &request_url, &current, &warnings) {
+            return Ok(refused);
+        }
+        let hop = Slotted {
+            slot: &slot,
+            url: &current,
+            spacing: delay,
+        };
+        let head = match send_with_retries(guard, pause, hop, deadline, mode, gate).await? {
             Arrived::Body(resp) => {
                 if mode == Mode::Raw {
                     return raw_body(&request_url, &current, resp, warnings, cfg.max_body_bytes);
@@ -424,6 +437,34 @@ async fn stop_response(
         outcome,
         warnings,
     ))
+}
+
+/// The slot, URL and spacing of one hop, for the retry loop.
+#[derive(Clone, Copy)]
+struct Slotted<'a> {
+    slot: &'a HostSlot,
+    url: &'a Url,
+    spacing: Duration,
+}
+
+/// Refusal for a hop to a host stopped earlier in the run (4.8.2): a stop
+/// result with no request sent.
+fn refusal(
+    gate: &HostGate,
+    request_url: &Url,
+    current: &Url,
+    warnings: &[String],
+) -> Option<Fetched> {
+    let reason = gate.get(current.host_str()?)?;
+    let result = stop_result(
+        request_url,
+        current,
+        0,
+        Vec::new(),
+        reason,
+        warnings.to_vec(),
+    );
+    Some(stopped(result, current))
 }
 
 /// What a send returns: a response whose body was read because it is a page,
@@ -680,13 +721,13 @@ enum Attempt {
 async fn send_with_retries(
     guard: &RunGuard,
     pause: &dyn Pause,
-    slot: &HostSlot,
-    url: &Url,
+    hop: Slotted<'_>,
     deadline: Deadline,
-    spacing: Duration,
     mode: Mode,
+    gate: &HostGate,
 ) -> Result<Arrived, Error> {
     let cfg = &guard.cfg;
+    let Slotted { slot, url, spacing } = hop;
     let allowed = 1 + u32::from(cfg.retries);
     let mut attempt: u32 = 1;
     loop {
@@ -718,6 +759,10 @@ async fn send_with_retries(
         tracing::debug!(attempt, delay_ms = delay.as_millis(), "retrying");
         pause.pause(delay).await;
         if slot.space(spacing, deadline).await.is_err() {
+            return settle(result);
+        }
+        // A retry is a request to the host: not sent once the host has stopped.
+        if url.host_str().and_then(|host| gate.get(host)).is_some() {
             return settle(result);
         }
         attempt += 1;

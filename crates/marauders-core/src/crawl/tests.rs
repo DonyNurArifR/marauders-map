@@ -1,0 +1,522 @@
+//! Crawl loop tests (PLAN 4.10, 4.21). Fake resolver and transport only; no
+//! network. Hosts are unique per test because the per-host registry is
+//! process-wide.
+
+use std::collections::{BTreeSet, HashMap};
+use std::fmt::Write as _;
+use std::net::IpAddr;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use url::Url;
+
+use super::frontier::{Frontier, Offer};
+use super::{CrawlItem, CrawlSummary, HostGate, crawl_with};
+use crate::config::{Config, ConfigBuilder, RobotsMode, Scope};
+use crate::error::Error;
+use crate::fetch::TokioPause;
+use crate::guard::RunGuard;
+use crate::guard::pinning::{BoxFuture, GetRequest, Head, Transport};
+use crate::resolver::Resolver;
+use crate::test_support::FakeTransport;
+use crate::types::{FetchPlan, StopReason};
+
+const HTML: &[(&str, &str)] = &[("content-type", "text/html; charset=utf-8")];
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Resolves every name to a public address.
+struct AnyPublic;
+
+impl Resolver for AnyPublic {
+    fn resolve(&self, _host: &str) -> Result<Vec<IpAddr>, Error> {
+        Ok(vec![IpAddr::from([93, 184, 216, 34])])
+    }
+}
+
+/// Wraps the fake transport: counts concurrent `get` calls per host, records
+/// when each request started, and holds each `get` for `delay`.
+struct Probe {
+    inner: Arc<FakeTransport>,
+    delay: Duration,
+    live: Mutex<HashMap<String, usize>>,
+    peak: Mutex<HashMap<String, usize>>,
+    starts: Mutex<Vec<(String, Instant)>>,
+}
+
+impl Probe {
+    fn new(inner: Arc<FakeTransport>, delay: Duration) -> Self {
+        Self {
+            inner,
+            delay,
+            live: Mutex::new(HashMap::new()),
+            peak: Mutex::new(HashMap::new()),
+            starts: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn peak(&self, host: &str) -> usize {
+        lock(&self.peak).get(host).copied().unwrap_or(0)
+    }
+
+    fn starts_for(&self, host: &str) -> Vec<Instant> {
+        lock(&self.starts)
+            .iter()
+            .filter(|(h, _)| h == host)
+            .map(|(_, at)| *at)
+            .collect()
+    }
+
+    fn requests(&self) -> usize {
+        lock(&self.starts).len()
+    }
+}
+
+impl Transport for Probe {
+    fn get(&self, req: GetRequest) -> BoxFuture<'_, Result<Head, Error>> {
+        Box::pin(async move {
+            let host = req.url.host_str().unwrap_or_default().to_owned();
+            lock(&self.starts).push((host.clone(), Instant::now()));
+            {
+                let mut live = lock(&self.live);
+                let now = live.entry(host.clone()).or_insert(0);
+                *now += 1;
+                let current = *now;
+                let mut peak = lock(&self.peak);
+                let top = peak.entry(host.clone()).or_insert(0);
+                *top = (*top).max(current);
+            }
+            tokio::time::sleep(self.delay).await;
+            if let Some(n) = lock(&self.live).get_mut(&host) {
+                *n = n.saturating_sub(1);
+            }
+            self.inner.get(req).await
+        })
+    }
+
+    fn pin(&self, host: &str, addrs: &[IpAddr]) {
+        self.inner.pin(host, addrs);
+    }
+}
+
+/// Visible text above the 200-character "little text" line (classify.rs), so
+/// the page plans as `UseHttp` and its links are read.
+fn html(links: &[&str]) -> Vec<u8> {
+    let mut anchors = String::new();
+    for href in links {
+        let _ = write!(anchors, "<a href=\"{href}\">link</a>");
+    }
+    let filler = "Lorem ipsum dolor sit amet, consectetur adipiscing elit. ".repeat(6);
+    format!("<html><body><p>{filler}</p>{anchors}</body></html>").into_bytes()
+}
+
+fn page(fake: &FakeTransport, url: &str, links: &[&str]) {
+    fake.reply(url, 200, HTML, &html(links));
+}
+
+fn cfg() -> ConfigBuilder {
+    Config::builder()
+        .robots(RobotsMode::Ignore)
+        .per_host_delay(Duration::ZERO)
+        .retry_backoff(Duration::ZERO)
+}
+
+/// Runs a crawl to the end and returns its items and summary.
+fn run(
+    builder: ConfigBuilder,
+    transport: Arc<dyn Transport>,
+    seeds: &[&str],
+    gate: Arc<HostGate>,
+) -> (Vec<CrawlItem>, CrawlSummary) {
+    let cfg = builder.build().unwrap();
+    let guard = Arc::new(RunGuard::new(cfg, Arc::new(AnyPublic), transport));
+    let seeds: Vec<Url> = seeds.iter().map(|s| Url::parse(s).unwrap()).collect();
+    let mut stream = crawl_with(guard, Arc::new(TokioPause), gate, seeds).unwrap();
+    let items: Vec<CrawlItem> = stream.by_ref().collect();
+    let summary = stream.summary().cloned().unwrap();
+    (items, summary)
+}
+
+fn urls_ok(items: &[CrawlItem]) -> BTreeSet<String> {
+    items
+        .iter()
+        .filter_map(|i| i.as_ref().ok())
+        .map(|r| r.url.as_str().to_owned())
+        .collect()
+}
+
+fn sent_urls(transport: &FakeTransport) -> Vec<String> {
+    transport.sent().into_iter().map(|s| s.url).collect()
+}
+
+#[test]
+fn per_host_concurrency_never_exceeded() {
+    let fake = Arc::new(FakeTransport::default());
+    let kids: Vec<String> = (0..10).map(|i| format!("/k{i}")).collect();
+    let refs: Vec<&str> = kids.iter().map(String::as_str).collect();
+    page(&fake, "https://conc-probe.test/", &refs);
+    for kid in &kids {
+        page(&fake, &format!("https://conc-probe.test{kid}"), &[]);
+    }
+    let probe = Arc::new(Probe::new(fake, Duration::from_millis(30)));
+    let (items, _) = run(
+        cfg().per_host_concurrency(2),
+        Arc::clone(&probe) as Arc<dyn Transport>,
+        &["https://conc-probe.test/"],
+        Arc::new(HostGate::default()),
+    );
+    assert_eq!(items.len(), 11);
+    let peak = probe.peak("conc-probe.test");
+    assert!(peak <= 2, "peak concurrency {peak} exceeds the limit of 2");
+    assert!(
+        peak >= 2,
+        "the test never ran two requests at once (peak {peak})"
+    );
+}
+
+#[test]
+fn per_host_delay_respected() {
+    let fake = Arc::new(FakeTransport::default());
+    let kids = ["/d0", "/d1", "/d2", "/d3"];
+    page(&fake, "https://delay-probe.test/", &kids);
+    for kid in kids {
+        page(&fake, &format!("https://delay-probe.test{kid}"), &[]);
+    }
+    let probe = Arc::new(Probe::new(fake, Duration::ZERO));
+    let delay = Duration::from_millis(200);
+    let (items, _) = run(
+        cfg().per_host_delay(delay).per_host_concurrency(2),
+        Arc::clone(&probe) as Arc<dyn Transport>,
+        &["https://delay-probe.test/"],
+        Arc::new(HostGate::default()),
+    );
+    assert_eq!(items.len(), 5);
+    let mut starts = probe.starts_for("delay-probe.test");
+    starts.sort();
+    assert_eq!(starts.len(), 5);
+    let floor = delay.mul_f64(0.8);
+    for pair in starts.windows(2) {
+        let gap = pair[1].duration_since(pair[0]);
+        assert!(
+            gap >= floor,
+            "gap {gap:?} is under the 20% tolerance of {delay:?}"
+        );
+    }
+}
+
+#[test]
+fn max_pages_respected_under_concurrency() {
+    let fake = Arc::new(FakeTransport::default());
+    let kids: Vec<String> = (0..50).map(|i| format!("/m{i}")).collect();
+    let refs: Vec<&str> = kids.iter().map(String::as_str).collect();
+    page(&fake, "https://pages-cap.test/", &refs);
+    for kid in &kids {
+        page(&fake, &format!("https://pages-cap.test{kid}"), &[]);
+    }
+    let probe = Arc::new(Probe::new(fake, Duration::from_millis(5)));
+    let (items, summary) = run(
+        cfg().max_pages(5).per_host_concurrency(8),
+        Arc::clone(&probe) as Arc<dyn Transport>,
+        &["https://pages-cap.test/"],
+        Arc::new(HostGate::default()),
+    );
+    assert_eq!(items.len(), 5, "no more than max_pages items");
+    assert_eq!(probe.requests(), 5, "no more than max_pages requests");
+    assert_eq!(summary.urls_dropped_by_limit, 46);
+}
+
+#[test]
+fn max_depth_respected() {
+    let fake = Arc::new(FakeTransport::default());
+    let chain = ["https://depth.test/", "/c1", "/c2", "/c3", "/c4"];
+    page(&fake, chain[0], &["/c1"]);
+    page(&fake, "https://depth.test/c1", &["/c2"]);
+    page(&fake, "https://depth.test/c2", &["/c3"]);
+    page(&fake, "https://depth.test/c3", &["/c4"]);
+    page(&fake, "https://depth.test/c4", &[]);
+    let (items, _) = run(
+        cfg().max_depth(2),
+        Arc::clone(&fake) as Arc<dyn Transport>,
+        &["https://depth.test/"],
+        Arc::new(HostGate::default()),
+    );
+    let got = urls_ok(&items);
+    let want: BTreeSet<String> = [
+        "https://depth.test/",
+        "https://depth.test/c1",
+        "https://depth.test/c2",
+    ]
+    .iter()
+    .map(|s| (*s).to_owned())
+    .collect();
+    assert_eq!(got, want);
+}
+
+#[test]
+fn dedup_prevents_refetch() {
+    let fake = Arc::new(FakeTransport::default());
+    page(&fake, "https://dedup.test/", &["/a", "/a", "/b"]);
+    page(&fake, "https://dedup.test/a", &["/b", "/"]);
+    page(&fake, "https://dedup.test/b", &["/a", "/"]);
+    let fake_arc = Arc::clone(&fake);
+    let (items, summary) = run(
+        cfg(),
+        Arc::clone(&fake) as Arc<dyn Transport>,
+        &["https://dedup.test/"],
+        Arc::new(HostGate::default()),
+    );
+    assert_eq!(items.len(), 3);
+    let sent = sent_urls(&fake_arc);
+    let unique: BTreeSet<&String> = sent.iter().collect();
+    assert_eq!(sent.len(), 3, "each URL is requested once: {sent:?}");
+    assert_eq!(unique.len(), sent.len());
+    assert_eq!(summary.pages_ok, 3);
+}
+
+#[test]
+fn summary_counts_match_items() {
+    // Each outcome sits on its own host, so the order of concurrent requests
+    // cannot change the counts. A stop ends its host's requests for the run;
+    // the stop host here has one URL, so nothing else is refused.
+    let fake = Arc::new(FakeTransport::default());
+    page(
+        &fake,
+        "https://summary.test/",
+        &[
+            "/ok",
+            "https://summary-stop.test/stop",
+            "https://summary-skip.test/skip",
+            "https://summary-err.test/err",
+        ],
+    );
+    page(&fake, "https://summary.test/ok", &[]);
+    fake.reply(
+        "https://summary-stop.test/stop",
+        429,
+        &[("retry-after", "30")],
+        b"slow",
+    );
+    fake.reply(
+        "https://summary-skip.test/skip",
+        200,
+        &[("content-type", "image/png")],
+        b"\x89PNG",
+    );
+    fake.fail("https://summary-err.test/err");
+    let (items, summary) = run(
+        cfg().follow_scope(Scope::Any),
+        Arc::clone(&fake) as Arc<dyn Transport>,
+        &["https://summary.test/"],
+        Arc::new(HostGate::default()),
+    );
+    assert_eq!(items.len(), 5);
+    let mut ok = 0;
+    let mut stopped = 0;
+    let mut skipped = 0;
+    let mut errors = 0;
+    for item in &items {
+        match item {
+            Ok(r) => match &r.plan {
+                FetchPlan::UseHttp => ok += 1,
+                FetchPlan::StopAndReport { .. } => stopped += 1,
+                FetchPlan::Skip { .. } => skipped += 1,
+                FetchPlan::NeedsBrowser { .. } => {}
+            },
+            Err(_) => errors += 1,
+        }
+    }
+    assert_eq!(summary.pages_ok, ok);
+    assert_eq!(summary.pages_stopped.values().sum::<usize>(), stopped);
+    assert_eq!(summary.pages_skipped, skipped);
+    assert_eq!(summary.errors, errors);
+    assert_eq!(summary.pages_stopped.get("RateLimited"), Some(&1));
+    assert_eq!((ok, stopped, skipped, errors), (2, 1, 1, 1));
+    assert_eq!(summary.urls_discovered, 5, "seed plus four links");
+}
+
+#[test]
+fn stopped_pages_not_followed() {
+    let fake = Arc::new(FakeTransport::default());
+    page(&fake, "https://stop-links.test/", &["/blocked"]);
+    fake.reply(
+        "https://stop-links.test/blocked",
+        429,
+        &[("retry-after", "10")],
+        &html(&["/after"]),
+    );
+    let (items, _) = run(
+        cfg(),
+        Arc::clone(&fake) as Arc<dyn Transport>,
+        &["https://stop-links.test/"],
+        Arc::new(HostGate::default()),
+    );
+    assert_eq!(items.len(), 2);
+    let sent = sent_urls(&fake);
+    assert!(
+        !sent.iter().any(|u| u.ends_with("/after")),
+        "links of a stopped page are not followed: {sent:?}"
+    );
+}
+
+#[test]
+fn scope_applies_to_final_url() {
+    let fake = Arc::new(FakeTransport::default());
+    page(&fake, "https://scope-final.test/", &["/go"]);
+    fake.reply(
+        "https://scope-final.test/go",
+        302,
+        &[("location", "https://other-final.test/landing")],
+        b"",
+    );
+    page(
+        &fake,
+        "https://other-final.test/landing",
+        &["https://scope-final.test/inside"],
+    );
+    page(&fake, "https://scope-final.test/inside", &[]);
+    let (items, _) = run(
+        cfg().follow_scope(Scope::SameHost),
+        Arc::clone(&fake) as Arc<dyn Transport>,
+        &["https://scope-final.test/"],
+        Arc::new(HostGate::default()),
+    );
+    assert_eq!(
+        items.len(),
+        2,
+        "the redirected page itself is still yielded"
+    );
+    let sent = sent_urls(&fake);
+    assert!(
+        !sent.iter().any(|u| u.ends_with("/inside")),
+        "links from a page redirected out of scope are not followed: {sent:?}"
+    );
+}
+
+#[test]
+fn stopped_host_gets_no_request() {
+    let fake = Arc::new(FakeTransport::default());
+    page(&fake, "https://gated-seed.test/", &[]);
+    let gate = Arc::new(HostGate::default());
+    gate.insert(
+        "gated-seed.test",
+        StopReason::RateLimited {
+            retry_after_secs: None,
+        },
+    );
+    let (items, _) = run(
+        cfg(),
+        Arc::clone(&fake) as Arc<dyn Transport>,
+        &["https://gated-seed.test/"],
+        gate,
+    );
+    assert!(
+        sent_urls(&fake).is_empty(),
+        "a stopped host gets no request"
+    );
+    assert_eq!(items.len(), 1);
+    assert!(matches!(
+        items[0].as_ref().map(|r| &r.plan),
+        Ok(FetchPlan::StopAndReport { .. })
+    ));
+}
+
+#[test]
+fn redirect_into_stopped_host_refused() {
+    let fake = Arc::new(FakeTransport::default());
+    fake.reply(
+        "https://gate-redirect.test/x",
+        302,
+        &[("location", "https://gated-target.test/y")],
+        b"",
+    );
+    page(&fake, "https://gated-target.test/y", &[]);
+    let gate = Arc::new(HostGate::default());
+    gate.insert("gated-target.test", StopReason::Forbidden);
+    let (items, _) = run(
+        cfg(),
+        Arc::clone(&fake) as Arc<dyn Transport>,
+        &["https://gate-redirect.test/x"],
+        gate,
+    );
+    assert_eq!(items.len(), 1);
+    let sent = sent_urls(&fake);
+    assert_eq!(sent, vec!["https://gate-redirect.test/x".to_owned()]);
+    assert!(matches!(
+        items[0].as_ref().map(|r| &r.plan),
+        Ok(FetchPlan::StopAndReport {
+            reason: StopReason::Forbidden
+        })
+    ));
+}
+
+#[test]
+fn dropping_stream_cancels_work() {
+    let fake = Arc::new(FakeTransport::default());
+    let kids: Vec<String> = (0..40).map(|i| format!("/x{i}")).collect();
+    let refs: Vec<&str> = kids.iter().map(String::as_str).collect();
+    page(&fake, "https://cancel.test/", &refs);
+    for kid in &kids {
+        page(&fake, &format!("https://cancel.test{kid}"), &[]);
+    }
+    let probe = Arc::new(Probe::new(fake, Duration::from_millis(20)));
+    let cfg = cfg().per_host_concurrency(2).build().unwrap();
+    let guard = Arc::new(RunGuard::new(
+        cfg,
+        Arc::new(AnyPublic),
+        Arc::clone(&probe) as Arc<dyn Transport>,
+    ));
+    let seeds = vec![Url::parse("https://cancel.test/").unwrap()];
+    let mut stream = crawl_with(
+        guard,
+        Arc::new(TokioPause),
+        Arc::new(HostGate::default()),
+        seeds,
+    )
+    .unwrap();
+    let first = stream.next();
+    assert!(first.is_some());
+    drop(stream);
+    std::thread::sleep(Duration::from_millis(300));
+    let before = probe.requests();
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        probe.requests(),
+        before,
+        "no new requests after the stream is dropped"
+    );
+}
+
+#[test]
+fn frontier_is_bounded_regardless_of_links() {
+    let origin = Url::parse("https://frontier.test/").unwrap();
+    let mut frontier = Frontier::new(origin.clone(), Scope::SameHost, 10, 5);
+    assert_eq!(frontier.offer(origin, 0), Offer::Enqueued);
+    for i in 0..10_000 {
+        let url = Url::parse(&format!("https://frontier.test/f{i}")).unwrap();
+        let _ = frontier.offer(url, 1);
+    }
+    assert!(
+        frontier.queued() <= 5,
+        "queue holds {} URLs",
+        frontier.queued()
+    );
+    assert!(
+        frontier.seen() <= 5,
+        "seen set holds {} URLs",
+        frontier.seen()
+    );
+}
+
+#[test]
+fn frontier_limits_depth_and_scope() {
+    let origin = Url::parse("https://frontier-rules.test/").unwrap();
+    let mut frontier = Frontier::new(origin, Scope::SameHost, 1, 100);
+    let inside = Url::parse("https://frontier-rules.test/a").unwrap();
+    let outside = Url::parse("https://elsewhere.test/a").unwrap();
+    assert_eq!(frontier.offer(inside.clone(), 2), Offer::Limit);
+    assert_eq!(frontier.offer(outside, 1), Offer::OutOfScope);
+    assert_eq!(frontier.offer(inside.clone(), 1), Offer::Enqueued);
+    assert_eq!(frontier.offer(inside, 1), Offer::Known);
+}

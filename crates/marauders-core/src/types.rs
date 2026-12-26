@@ -147,6 +147,25 @@ pub enum StopReason {
     },
 }
 
+impl StopReason {
+    /// Stable name of the reason, used as the key in
+    /// [`CrawlSummary::pages_stopped`](crate::crawl::CrawlSummary::pages_stopped).
+    #[must_use]
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Challenge { .. } => "Challenge",
+            Self::Captcha { .. } => "Captcha",
+            Self::LoginWall => "LoginWall",
+            Self::RateLimited { .. } => "RateLimited",
+            Self::Forbidden => "Forbidden",
+            Self::RobotsDisallowed => "RobotsDisallowed",
+            Self::SsrfBlocked { .. } => "SsrfBlocked",
+            Self::RedirectLimit => "RedirectLimit",
+            Self::ServerError { .. } => "ServerError",
+        }
+    }
+}
+
 /// The outcome of fetching one URL.
 #[derive(Debug, Clone)]
 pub struct FetchResult {

@@ -7,7 +7,7 @@
 #[cfg(test)]
 mod tests;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 use std::io::Read;
 
 use flate2::read::MultiGzDecoder;
@@ -16,6 +16,7 @@ use quick_xml::events::{BytesRef, Event};
 use url::Url;
 
 use crate::config::Scope;
+use crate::crawl::HostGate;
 use crate::crawl::links::MAX_URL_LEN;
 use crate::crawl::scope::in_scope;
 use crate::error::Error;
@@ -82,7 +83,7 @@ pub(crate) async fn read_with(
     }
     while let Some((url, depth)) = run.queue.pop_front() {
         let host = url.host_str().unwrap_or_default().to_owned();
-        if run.stopped_hosts.contains_key(&host) {
+        if run.stopped_hosts.get(&host).is_some() {
             continue;
         }
         if run.report.requests >= MAX_SITEMAP_REQUESTS {
@@ -100,7 +101,7 @@ pub(crate) async fn read_with(
                 if !run.report.stops.contains(&reason) {
                     run.report.stops.push(reason.clone());
                 }
-                run.stopped_hosts.insert(stop_host, reason);
+                run.stopped_hosts.insert(&stop_host, reason);
                 continue;
             }
             Err(Failure::Message(message)) => {
@@ -148,7 +149,7 @@ struct Run<'a> {
     seen_urls: HashSet<String>,
     /// Hosts stopped in this run, with the reason. Their sitemap requests,
     /// and redirects into them, are refused.
-    stopped_hosts: HashMap<String, StopReason>,
+    stopped_hosts: HostGate,
     report: SitemapReport,
 }
 
@@ -161,7 +162,7 @@ impl<'a> Run<'a> {
             queued: 0,
             visited: HashSet::new(),
             seen_urls: HashSet::new(),
-            stopped_hosts: HashMap::new(),
+            stopped_hosts: HostGate::default(),
             report: SitemapReport::default(),
         }
     }
@@ -248,7 +249,7 @@ async fn load(
     guard: &RunGuard,
     pause: &dyn Pause,
     url: &Url,
-    gate: &HashMap<String, StopReason>,
+    gate: &HostGate,
 ) -> Result<Parsed, Failure> {
     let Fetched {
         result,
