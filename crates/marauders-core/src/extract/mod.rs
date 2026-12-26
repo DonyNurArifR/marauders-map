@@ -27,7 +27,6 @@ pub(crate) mod embedded_json;
 pub(crate) mod fallback;
 pub(crate) mod jsonpath;
 pub(crate) mod main_content;
-#[allow(dead_code, reason = "called by the schema API in T3.6")]
 pub(crate) mod schema;
 #[allow(dead_code, reason = "helpers for the T3.6 schema and API layer")]
 pub(crate) mod selectors;

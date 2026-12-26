@@ -28,6 +28,51 @@ pub(crate) fn to_py(py: Python<'_>, err: &Error) -> PyErr {
     }
 }
 
+/// Converts a schema error from core into `SchemaError`. Core reports schema
+/// problems as `Error::Config("schema: ...")`; the text names schema keys and
+/// field names only, never page content.
+pub(crate) fn schema_to_py(py: Python<'_>, err: &Error) -> PyErr {
+    let message = match err {
+        Error::Config(m) => m.clone(),
+        other => other.to_string(),
+    };
+    match build(py, "SchemaError", &message) {
+        Ok(exc) => PyErr::from_value(exc),
+        Err(_) => PyRuntimeError::new_err(message),
+    }
+}
+
+/// Converts an extraction error from core. A per-field message in core echoes
+/// the clipped page value that failed to coerce, so only the field name is
+/// kept for those. Other extraction messages name limits and never page text.
+pub(crate) fn extraction_to_py(py: Python<'_>, err: &Error) -> PyErr {
+    let (class, message) = match err {
+        Error::RequiredMissing(name) => (
+            "RequiredFieldMissing",
+            format!("required field missing: {name}"),
+        ),
+        Error::Extraction(raw) => ("ExtractionError", sanitize_extraction(raw)),
+        other => ("MaraudersError", other.to_string()),
+    };
+    match build(py, class, &message) {
+        Ok(exc) => PyErr::from_value(exc),
+        Err(_) => PyRuntimeError::new_err(message),
+    }
+}
+
+/// Keeps the field name from "field `name`: ..." and drops the detail after it.
+fn sanitize_extraction(raw: &str) -> String {
+    if let Some(rest) = raw.strip_prefix("field `")
+        && let Some(end) = rest.find('`')
+    {
+        return format!(
+            "extraction failed: field `{}` could not be read",
+            &rest[..end]
+        );
+    }
+    format!("extraction failed: {raw}")
+}
+
 fn build<'py>(py: Python<'py>, class: &str, message: &str) -> PyResult<Bound<'py, PyAny>> {
     let module = py.import("marauders_map.errors")?;
     module.getattr(class)?.call1((message,))

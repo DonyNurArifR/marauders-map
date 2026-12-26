@@ -4,11 +4,13 @@
 //! callers use the `marauders_map` package; this module only returns plain
 //! values, and `python/marauders_map/types.py` builds the dataclasses.
 //!
-//! Blocking work (`fetch`, `check_request`) runs with the GIL released. Core
+//! Blocking work (`fetch`, `check_request`, `extract`, `main_content`) runs
+//! with the GIL released. Core
 //! events reach Python `logging` through `pyo3-log` under `marauders_map.*`.
 
 mod convert;
 mod errors;
+mod extract;
 
 use log::LevelFilter;
 use marauders_core::normalize::normalize;
@@ -109,5 +111,6 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(check_request, m)?)?;
     m.add_function(wrap_pyfunction!(classify, m)?)?;
     m.add_function(wrap_pyfunction!(plan, m)?)?;
+    extract::register(m)?;
     Ok(())
 }

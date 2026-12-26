@@ -23,7 +23,7 @@ const MAX_NAME_BYTES: usize = 128;
 ///
 /// # Errors
 /// [`Error::Config`] for any malformed or invalid schema.
-pub(crate) fn from_json_str(text: &str) -> Result<Schema, Error> {
+pub fn from_json_str(text: &str) -> Result<Schema, Error> {
     check_size(text)?;
     let raw: RawSchema = serde_json::from_str(text).map_err(|e| schema_error(&e))?;
     build(raw).map_err(|msg| Error::Config(format!("schema: {msg}")))
@@ -33,7 +33,7 @@ pub(crate) fn from_json_str(text: &str) -> Result<Schema, Error> {
 ///
 /// # Errors
 /// [`Error::Config`] for any malformed or invalid schema.
-pub(crate) fn from_yaml_str(text: &str) -> Result<Schema, Error> {
+pub fn from_yaml_str(text: &str) -> Result<Schema, Error> {
     check_size(text)?;
     let raw: RawSchema = serde_yaml_ng::from_str(text).map_err(|e| schema_error(&e))?;
     build(raw).map_err(|msg| Error::Config(format!("schema: {msg}")))
@@ -45,7 +45,7 @@ pub(crate) fn from_yaml_str(text: &str) -> Result<Schema, Error> {
 /// # Errors
 /// [`Error::Config`] for an unknown extension, an unreadable or oversized
 /// file, or an invalid schema.
-pub(crate) fn load_file(path: &Path) -> Result<Schema, Error> {
+pub fn load_file(path: &Path) -> Result<Schema, Error> {
     let is_json = match path.extension().and_then(|e| e.to_str()) {
         Some("json") => true,
         Some("yaml" | "yml") => false,

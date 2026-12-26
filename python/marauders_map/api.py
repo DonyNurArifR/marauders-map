@@ -6,16 +6,22 @@ Stop outcomes are values: `fetch` returns a `FetchResult` whose plan is a
 
 from __future__ import annotations
 
+import os
+import pathlib
 import re
+import sys
 from typing import cast
 
 from marauders_map import _native
-from marauders_map.errors import BrowserError, ConfigError, MaraudersError
+from marauders_map.errors import BrowserError, ConfigError, ExtractionError, MaraudersError
+from marauders_map.schema import Schema
 from marauders_map.types import (
+    Extracted,
     FetchResult,
     Plan,
     SiteKind,
     StopReason,
+    extracted_from_native,
     fetch_result_from_native,
     plan_from_native,
     stop_reason_from_native,
@@ -44,6 +50,7 @@ _FIELDS = (
     "cache_ttl",
     "cache_max_bytes",
     "signatures",
+    "signature_dir",
     "retries",
     "retry_backoff",
     "max_dom_nodes",
@@ -56,7 +63,11 @@ _FIELDS = (
 
 # Fields where `None` means "use the core default". Every other field rejects
 # `None` with a ConfigError.
-_OPTIONAL = frozenset({"user_agent", "accept", "proxy", "browser_wait_selector"})
+_OPTIONAL = frozenset({"user_agent", "accept", "proxy", "browser_wait_selector", "signature_dir"})
+
+# Fields the native layer never sees. The signature store is chosen per
+# `extract` call (PLAN 4.14), so these only shape what `extract` does.
+_PYTHON_ONLY = frozenset({"signatures", "signature_dir"})
 
 
 class Config:
@@ -66,9 +77,13 @@ class Config:
     or `browser_wait_selector` means the core default; `None` for any other
     field is a `ConfigError`. Assigning an unknown attribute is a `ConfigError`.
 
+    `signatures=True` turns on the signature store for `extract` (PLAN 4.14):
+    learned selectors are kept in `signature_dir`, or in the platform data
+    directory when that is `None` (see `_default_signature_dir`). `fetch` and
+    `check_request` ignore it.
+
     Raises `ConfigError` for an unknown name, a value of the wrong type, a value
-    out of range, a non-finite duration, or `cache=True` / `signatures=True`
-    (their stores land in T4.7 and T3.5).
+    out of range, a non-finite duration, or `cache=True` (the cache lands in T4.7).
 
     `repr()` shows the proxy without its credentials.
     """
@@ -98,6 +113,7 @@ class Config:
         cache_ttl: float = 3600.0,
         cache_max_bytes: int = 256 * 1024 * 1024,
         signatures: bool = False,
+        signature_dir: str | os.PathLike[str] | None = None,
         retries: int = 2,
         retry_backoff: float = 0.5,
         max_dom_nodes: int = 500_000,
@@ -132,6 +148,7 @@ class Config:
         self.cache_ttl = cache_ttl
         self.cache_max_bytes = cache_max_bytes
         self.signatures = signatures
+        self.signature_dir = signature_dir
         self.retries = retries
         self.retry_backoff = retry_backoff
         self.max_dom_nodes = max_dom_nodes
@@ -149,6 +166,8 @@ class Config:
         # Optional fields that are None are left out, so the core default applies.
         options: dict[str, object] = {}
         for name in _FIELDS:
+            if name in _PYTHON_ONLY:
+                continue
             value = getattr(self, name)
             if value is None and name in _OPTIONAL:
                 continue
@@ -247,4 +266,116 @@ def check_request(url: str, config: Config | None = None) -> StopReason | None:
     return None if data is None else stop_reason_from_native(data)
 
 
-__all__ = ["Config", "check_request", "classify", "fetch", "plan"]
+def _default_signature_dir() -> pathlib.Path:
+    """The platform data directory for signatures (PLAN 15).
+
+    macOS: `~/Library/Application Support`; Windows: `%APPDATA%`; elsewhere:
+    `$XDG_DATA_HOME` when it is absolute, else `~/.local/share`. This only
+    computes the path; nothing is created.
+    """
+    if sys.platform == "darwin":
+        base = pathlib.Path.home() / "Library" / "Application Support"
+    elif sys.platform == "win32":
+        appdata = os.environ.get("APPDATA")
+        base = pathlib.Path(appdata) if appdata else pathlib.Path.home() / "AppData" / "Roaming"
+    else:
+        xdg = os.environ.get("XDG_DATA_HOME", "")
+        base = pathlib.Path(xdg) if os.path.isabs(xdg) else pathlib.Path.home() / ".local" / "share"
+    return base / "marauders-map" / "signatures"
+
+
+def _signature_dir(config: Config | None) -> str | None:
+    """The signature store directory for `extract`, or None when no store is used."""
+    if config is None:
+        return None
+    if not isinstance(config, Config):
+        raise ConfigError(f"config must be a Config, not {type(config).__name__}")
+    if not config.signatures:
+        return None
+    directory = config.signature_dir
+    if directory is None:
+        return str(_default_signature_dir())
+    if not isinstance(directory, (str, os.PathLike)):
+        raise ConfigError("signature_dir must be a string or a path")
+    text = os.fspath(directory)
+    if not text:
+        raise ConfigError("signature_dir must not be empty")
+    return text
+
+
+def _body_of(result: FetchResult, function: str) -> str:
+    """The body of a result. A result with no body (stop, skip) is an error."""
+    if result.body is None:
+        kind = result.plan.kind
+        raise ExtractionError(f"{function} needs a result with a body; plan is {kind!r}")
+    return result.body
+
+
+def extract(
+    result_or_html: FetchResult | str,
+    schema: Schema,
+    *,
+    url: str | None = None,
+    config: Config | None = None,
+) -> Extracted:
+    """Extract the fields of `schema` from a fetch result or from raw HTML.
+
+    A `FetchResult` supplies its body and its final URL (relative links resolve
+    against it). Raw HTML needs `url`, which must be a clean http or https URL.
+    A result with no body (a stop, a skip) raises `ExtractionError`; the
+    `NeedsBrowser` plan does not, since its HTTP body is complete as text.
+
+    `config` matters only for `signatures`: with it on, learned selectors are
+    read and written in the signature store (PLAN 4.14). With no config, nothing
+    is learned.
+
+    Raises `RequiredFieldMissing` when a required field is not found,
+    `ExtractionError` for a coercion failure, a page past the parse limits, or a
+    result with no body, `ConfigError` for raw HTML without `url`, and
+    `FetchError` for a URL that is not clean.
+    """
+    if not isinstance(schema, Schema):
+        raise ConfigError(f"schema must be a Schema, not {type(schema).__name__}")
+    if isinstance(result_or_html, FetchResult):
+        if url is not None:
+            raise ConfigError("url is taken from the result; do not pass url with a FetchResult")
+        html = _body_of(result_or_html, "extract")
+        page_url = result_or_html.final_url
+    elif isinstance(result_or_html, str):
+        if url is None:
+            raise ConfigError("extract needs url= when given raw HTML")
+        html, page_url = result_or_html, url
+    else:
+        given = type(result_or_html).__name__
+        raise ConfigError(f"extract needs a FetchResult or str, not {given}")
+    data = _native.extract(html, page_url, schema._native, _signature_dir(config))
+    return extracted_from_native(data)
+
+
+def main_content(result_or_html: FetchResult | str, *, url: str | None = None) -> str:
+    """Return the main content of a fetch result or raw HTML as plain text (PLAN 4.13).
+
+    Paragraphs are separated by one blank line. `url` is accepted for symmetry
+    with `extract`; the text does not depend on it. A result with no body raises
+    `ExtractionError`.
+    """
+    if isinstance(result_or_html, FetchResult):
+        html = _body_of(result_or_html, "main_content")
+    elif isinstance(result_or_html, str):
+        html = result_or_html
+    else:
+        raise ConfigError(
+            f"main_content needs a FetchResult or str, not {type(result_or_html).__name__}"
+        )
+    return _native.main_content(html)
+
+
+__all__ = [
+    "Config",
+    "check_request",
+    "classify",
+    "extract",
+    "fetch",
+    "main_content",
+    "plan",
+]

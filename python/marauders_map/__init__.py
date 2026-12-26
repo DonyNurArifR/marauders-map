@@ -6,7 +6,15 @@ import logging
 import os
 
 from marauders_map import _native
-from marauders_map.api import Config, check_request, classify, fetch, plan
+from marauders_map.api import (
+    Config,
+    check_request,
+    classify,
+    extract,
+    fetch,
+    main_content,
+    plan,
+)
 from marauders_map.errors import (
     BrowserError,
     ConfigError,
@@ -16,7 +24,10 @@ from marauders_map.errors import (
     RequiredFieldMissing,
     SchemaError,
 )
+from marauders_map.schema import Schema
 from marauders_map.types import (
+    Extracted,
+    ExtractSource,
     FetchResult,
     NeedsBrowserPlan,
     Plan,
@@ -57,6 +68,8 @@ __all__ = [
     "BrowserError",
     "Config",
     "ConfigError",
+    "ExtractSource",
+    "Extracted",
     "ExtractionError",
     "FetchError",
     "FetchResult",
@@ -64,6 +77,7 @@ __all__ = [
     "NeedsBrowserPlan",
     "Plan",
     "RequiredFieldMissing",
+    "Schema",
     "SchemaError",
     "SiteKind",
     "SkipPlan",
@@ -73,6 +87,8 @@ __all__ = [
     "__version__",
     "check_request",
     "classify",
+    "extract",
     "fetch",
+    "main_content",
     "plan",
 ]

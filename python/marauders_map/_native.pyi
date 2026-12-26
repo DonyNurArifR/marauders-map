@@ -43,3 +43,47 @@ def plan(
 ) -> dict[str, Any]:
     """Return the plan dict for a response body (rendered is false)."""
     ...
+
+
+class Schema:
+    """A validated extraction schema (PLAN 4.12.4). Built by the static methods only.
+
+    Raises SchemaError (from marauders_map.errors) for an invalid schema.
+    """
+
+    @staticmethod
+    def from_json(text: str) -> Schema:
+        """Parse and validate a JSON schema text (at most 256 KiB)."""
+        ...
+
+    @staticmethod
+    def from_file(path: str) -> Schema:
+        """Read and validate a .json, .yaml or .yml schema file (at most 256 KiB)."""
+        ...
+
+    @property
+    def name(self) -> str:
+        """The schema name, which keys the signature store."""
+        ...
+
+def extract(
+    html: str,
+    url: str,
+    schema: Schema,
+    signature_dir: str | None = None,
+) -> dict[str, Any]:
+    """Extract the fields of `schema` from `html`, with the GIL released.
+
+    The result dict has keys: url (str), fields_json (a JSON object text),
+    missing_optional (list of str), source (ExtractSource name) and
+    fallback_used (list of str). `signature_dir`, when given, enables the
+    signature store in that directory; otherwise nothing is learned.
+
+    Raises ConfigError for a bad html argument, FetchError for a bad URL,
+    RequiredFieldMissing and ExtractionError from the core.
+    """
+    ...
+
+def main_content(html: str) -> str:
+    """Return the main content of `html` as plain text, with the GIL released."""
+    ...
