@@ -12,9 +12,12 @@ use scraper::Html;
 
 use crate::dom::parse_bounded;
 use crate::error::Error;
+use crate::extract::budget::{Budget, DEFAULT_BUDGET};
 use crate::extract::embedded_json::Embedded;
 use crate::types::{ExtractSource, Extracted, FieldSpec, FieldType, Schema, Selector};
 
+#[allow(dead_code, reason = "wired into extract_fields by T3.6")]
+pub(crate) mod budget;
 #[allow(dead_code, reason = "wired into extract_fields by T3.6")]
 pub(crate) mod coerce;
 #[allow(dead_code, reason = "wired into extract_fields by T3.6")]
@@ -48,8 +51,22 @@ pub(crate) fn extract_with_warnings(
     url: &Url,
     schema: &Schema,
 ) -> Result<(Extracted, Vec<String>), Error> {
-    let doc = parse_bounded(html)
-        .map_err(|e| Error::Extraction(format!("page exceeds parse limits: {e:?}")))?;
+    let doc = parse_page(html)?;
+    // The budget starts after the parse, which has its own limits (dom.rs).
+    extract_doc(&doc, url, schema, &Budget::new(DEFAULT_BUDGET))
+}
+
+fn parse_page(html: &str) -> Result<Html, Error> {
+    parse_bounded(html).map_err(|e| Error::Extraction(format!("page exceeds parse limits: {e:?}")))
+}
+
+/// Extracts from a parsed page within `budget`, which all fields share.
+fn extract_doc(
+    doc: &Html,
+    url: &Url,
+    schema: &Schema,
+    budget: &Budget,
+) -> Result<(Extracted, Vec<String>), Error> {
     let mut out = Extracted {
         url: url.clone(),
         fields: Map::new(),
@@ -61,7 +78,8 @@ pub(crate) fn extract_with_warnings(
     let mut embedded: Option<Embedded> = None;
     let (mut from_json, mut from_selector) = (false, false);
     for spec in &schema.fields {
-        match resolve(&doc, url, spec, &mut embedded, &mut warnings)? {
+        budget.check()?;
+        match resolve(doc, url, spec, &mut embedded, &mut warnings, budget)? {
             Attempt::Found(value, origin) => {
                 match origin {
                     ExtractSource::EmbeddedJson => from_json = true,
@@ -139,9 +157,10 @@ fn resolve(
     spec: &FieldSpec,
     embedded: &mut Option<Embedded>,
     warnings: &mut Vec<String>,
+    budget: &Budget,
 ) -> Result<Attempt, Error> {
     match &spec.selector {
-        Selector::Css(css) => css_field(doc, url, spec, css, warnings),
+        Selector::Css(css) => css_field(doc, url, spec, css, warnings, budget),
         Selector::JsonPath(path) => {
             // Parsed once per page, and only when a JSON field needs it (4.12.1).
             let found = match embedded {
@@ -162,9 +181,10 @@ fn css_field(
     spec: &FieldSpec,
     css: &str,
     warnings: &mut Vec<String>,
+    budget: &Budget,
 ) -> Result<Attempt, Error> {
     let target = selectors::compile(css)?;
-    let (elements, truncated) = selectors::matches(doc, &target)?;
+    let (elements, truncated) = selectors::matches(doc, &target, budget)?;
     if elements.is_empty() {
         return Ok(Attempt::Missing);
     }
@@ -185,7 +205,7 @@ fn css_field(
         for el in elements {
             let raw = match &target.attr {
                 Some(attr) => el.value().attr(attr).map(str::to_owned),
-                None => Some(selectors::text_of(el, &mut work)?),
+                None => Some(selectors::text_of(el, &mut work, budget)?),
             };
             match raw.map(|r| coerce::scalar(inner, &r, url)) {
                 Some(Ok(value)) => items.push(value),
@@ -215,7 +235,7 @@ fn css_field(
             Some(value) => value.to_owned(),
             None => return Ok(Attempt::Invalid(format!("attribute `{attr}` missing"))),
         },
-        None => selectors::text_of(el, &mut work)?,
+        None => selectors::text_of(el, &mut work, budget)?,
     };
     Ok(match coerce::scalar(&spec.kind, &raw, url) {
         Ok(value) => Attempt::Found(value, origin),
@@ -323,6 +343,7 @@ mod tests {
 
     use super::extract_with_warnings;
     use crate::error::Error;
+    use crate::extract::budget::Budget;
     use crate::types::{FieldSpec, FieldType, Schema, Selector};
 
     fn url() -> Url {
@@ -351,6 +372,37 @@ mod tests {
         <h1> Blue   Widget </h1>
         <span class="tag">1</span><span class="tag">x</span><span class="tag">3</span>
         </body></html>"#;
+
+    fn run(page: &str, s: &Schema, budget: &Budget) -> Result<(), Error> {
+        let doc = super::parse_page(page)?;
+        super::extract_doc(&doc, &url(), s, budget).map(|_| ())
+    }
+
+    fn assert_over_budget(result: Result<(), Error>) {
+        match result {
+            Err(Error::Extraction(m)) => assert!(m.contains("time budget"), "{m}"),
+            other => panic!("expected the time budget error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn exhausted_budget_is_an_extraction_error() {
+        let s = schema(vec![field("title", "h1", FieldType::Str, true)]);
+        assert_over_budget(run(PAGE, &s, &Budget::checks(0)));
+    }
+
+    #[test]
+    fn all_fields_share_one_budget() {
+        let page = format!("<html><body>{}</body></html>", "<p>x</p>".repeat(100));
+        let one = schema(vec![field("a", "p", FieldType::Str, true)]);
+        let two = schema(vec![
+            field("a", "p", FieldType::Str, true),
+            field("b", "p", FieldType::Str, true),
+        ]);
+        // One field costs about a hundred checks; two cost about twice that.
+        assert!(run(&page, &one, &Budget::checks(150)).is_ok());
+        assert_over_budget(run(&page, &two, &Budget::checks(150)));
+    }
 
     #[test]
     fn required_missing_raises() {

@@ -23,12 +23,25 @@
 //!   `:where` or other pseudo-class, no pseudo-element, no `|` namespace.
 //!
 //! The `::attr(name)` suffix is recognised only at the very end.
+//!
+//! Time (D-87): matching tests one element at a time in document order and
+//! checks the extraction [`Budget`] between tests. The grammar caps the work of
+//! one test: identical simple selectors in a compound are kept once, at most
+//! [`MAX_COMPOUND_SIMPLES`] distinct ones per compound, [`MAX_SIMPLES`] per
+//! list and [`MAX_SCAN_SIMPLES`] of the operators that scan a whole value.
 
 use std::collections::{HashMap, HashSet};
 
-use scraper::{ElementRef, Html, Selector};
+use scraper::selector::{Parser as ScraperParser, Simple as ScraperImpl};
+use scraper::{ElementRef, Html};
+use selectors::context::{
+    MatchingContext, MatchingForInvalidation, MatchingMode, NeedsSelectorFlags, QuirksMode,
+    SelectorCaches,
+};
+use selectors::parser::{ParseRelative, SelectorList};
 
 use crate::error::Error;
+use crate::extract::budget::Budget;
 
 /// Longest CSS field string accepted, in bytes.
 pub(crate) const MAX_SELECTOR_BYTES: usize = 1024;
@@ -42,6 +55,12 @@ const MAX_NAME: usize = 128;
 const MAX_VALUE: usize = 256;
 /// Longest `nth-*` argument, in bytes.
 const MAX_NTH: usize = 16;
+/// Most distinct simple selectors in one compound.
+pub(crate) const MAX_COMPOUND_SIMPLES: usize = 8;
+/// Most simple selectors in a whole list.
+pub(crate) const MAX_SIMPLES: usize = 32;
+/// Most `~=` and `*=` tests in a whole list.
+pub(crate) const MAX_SCAN_SIMPLES: usize = 4;
 /// Matches kept for one field. Later matches are dropped with a warning.
 pub(crate) const MAX_MATCHES: usize = 10_000;
 /// Distinct class tokens longer than seven bytes that may share one
@@ -49,22 +68,21 @@ pub(crate) const MAX_MATCHES: usize = 10_000;
 pub(crate) const MAX_CHAIN: usize = 64;
 /// Distinct class tokens longer than seven bytes allowed on one page.
 pub(crate) const MAX_DISTINCT_LONG_CLASSES: usize = 100_000;
-/// Ancestor-walk budget: [`walk_cost`] times the compound count of the list.
-pub(crate) const MAX_WALK_COST: u64 = 1_000_000_000;
 /// Work units (one per node visited and one per text byte) for one field.
 pub(crate) const MAX_TEXT_WORK: u64 = 32 * 1024 * 1024;
+
+/// Nodes visited by [`text_of`] between two budget checks.
+const TEXT_CHECK_STEPS: usize = 1024;
 
 /// A compiled CSS field: the selector and the attribute to read, if any.
 #[derive(Debug)]
 pub(crate) struct CssTarget {
-    pub(crate) selector: Selector,
+    pub(crate) selector: SelectorList<ScraperImpl>,
     pub(crate) attr: Option<String>,
     /// True when the selector tests a class (anywhere, including `:not`), so
     /// the class budget applies. `#id` does not intern, so it does not count.
     pub(crate) may_test_class: bool,
-    /// Compound selectors in the whole list (the multiplier in the walk budget).
-    pub(crate) compounds: u64,
-    /// The text handed to scraper: the canonical form of what was parsed.
+    /// The text handed to the selector parser: the canonical form of what was parsed.
     pub(crate) canonical: String,
 }
 
@@ -325,7 +343,14 @@ impl Grammar<'_> {
         };
         let mut simples = Vec::new();
         while matches!(self.peek(), Some(b'#' | b'.' | b'[' | b':')) {
-            simples.push(self.simple()?);
+            let simple = self.simple()?;
+            // A repeat changes no result, only the cost of every test.
+            if !simples.contains(&simple) {
+                if simples.len() == MAX_COMPOUND_SIMPLES {
+                    return Err(bad("too many simple selectors in one compound"));
+                }
+                simples.push(simple);
+            }
         }
         if tag.is_none() && simples.is_empty() {
             return Err(bad("expected a selector"));
@@ -467,6 +492,32 @@ fn check_of_type(c: &Complex) -> Result<(), Error> {
     Ok(())
 }
 
+/// Caps the simple selectors of the whole list, which bounds one element test.
+fn check_work(list: &[Complex]) -> Result<(), Error> {
+    let (mut all, mut scans) = (0_usize, 0_usize);
+    for (_, compound) in list.iter().flat_map(|c| &c.parts) {
+        all += compound.simples.len();
+        scans += compound.simples.iter().filter(|s| scans_value(s)).count();
+    }
+    if all > MAX_SIMPLES {
+        return Err(bad("too many simple selectors in one field"));
+    }
+    if scans > MAX_SCAN_SIMPLES {
+        return Err(bad("too many `~=` and `*=` tests in one field"));
+    }
+    Ok(())
+}
+
+/// `~=` and `*=` read the whole attribute value, so their cost is not bounded
+/// by the length of the selector.
+fn scans_value(simple: &Simple) -> bool {
+    match simple {
+        Simple::Attr { op, .. } => matches!(op, Some("~=" | "*=")),
+        Simple::Not(inner) => scans_value(inner),
+        _ => false,
+    }
+}
+
 fn has_class(simple: &Simple) -> bool {
     match simple {
         Simple::Class(_) => true,
@@ -584,17 +635,21 @@ pub(crate) fn compile(css: &str) -> Result<CssTarget, Error> {
     }
     let (sel_text, attr) = split_attr(css)?;
     let list = parse_list(sel_text)?;
+    check_work(&list)?;
     let may_test_class = list
         .iter()
         .any(|c| c.parts.iter().any(|(_, p)| p.simples.iter().any(has_class)));
-    let compounds = list.iter().map(|c| c.parts.len() as u64).sum();
     let canonical = canonical(&list);
-    let selector = Selector::parse(&canonical).map_err(|_| bad("not accepted by the parser"))?;
+    let selector = SelectorList::parse(
+        &ScraperParser,
+        &mut cssparser::Parser::new(&canonical),
+        ParseRelative::No,
+    )
+    .map_err(|_| bad("not accepted by the parser"))?;
     Ok(CssTarget {
         selector,
         attr,
         may_test_class,
-        compounds,
         canonical,
     })
 }
@@ -613,31 +668,6 @@ pub(crate) fn compile(css: &str) -> Result<CssTarget, Error> {
 ///
 /// # Errors
 /// [`Error::Extraction`] when one bucket chain or the total exceeds the budget.
-/// Ancestor-walk cost of a page: the sum over every element of the attributes
-/// and class tokens on that element and on all of its ancestors. A selector
-/// with a descendant or child combinator, or an attribute or class test, checks
-/// those values once per ancestor it walks, so this bounds that work. One
-/// iterative pass, no recursion on depth. Saturates instead of overflowing.
-pub(crate) fn walk_cost(doc: &Html) -> u64 {
-    let mut total: u64 = 0;
-    let mut stack = vec![(doc.tree.root(), 0_u64)];
-    while let Some((node, above)) = stack.pop() {
-        let mut here = above;
-        if let Some(el) = node.value().as_element() {
-            let classes = el
-                .attr("class")
-                .map_or(0, |c| c.split_ascii_whitespace().count());
-            let own = el.attrs().count().saturating_add(classes) as u64;
-            here = here.saturating_add(own);
-            total = total.saturating_add(here);
-        }
-        for child in node.children() {
-            stack.push((child, here));
-        }
-    }
-    total
-}
-
 pub(crate) fn class_budget(doc: &Html) -> Result<(), Error> {
     let mut seen: HashSet<&str> = HashSet::new();
     let mut chains: HashMap<usize, usize> = HashMap::new();
@@ -681,27 +711,45 @@ pub(crate) fn bucket_of(token: &str) -> usize {
 /// Elements matching `target`, in document order. The flag is true when more
 /// than [`MAX_MATCHES`] matched and the rest were dropped.
 ///
+/// One [`SelectorCaches`] serves the whole walk, so `nth-*` indexes stay
+/// linear. scraper keeps its cached matcher private, so `selectors` is called
+/// directly, with the arguments scraper uses.
+///
 /// # Errors
-/// [`Error::Extraction`] when a class-testing selector exceeds the class budget.
+/// [`Error::Extraction`] when a class-testing selector exceeds the class
+/// budget, or the time budget is used up.
 pub(crate) fn matches<'a>(
     doc: &'a Html,
     target: &CssTarget,
+    budget: &Budget,
 ) -> Result<(Vec<ElementRef<'a>>, bool), Error> {
     if target.may_test_class {
         class_budget(doc)?;
     }
-    let cost = walk_cost(doc);
-    if cost.saturating_mul(target.compounds) > MAX_WALK_COST {
-        return Err(Error::Extraction(format!(
-            "selector work exceeds the budget: ancestor walk cost {cost} times {} compound(s) is over {MAX_WALK_COST}",
-            target.compounds
-        )));
+    // The caches key on selector addresses: they must not outlive `target`.
+    let mut caches = SelectorCaches::default();
+    let mut context = MatchingContext::new(
+        MatchingMode::Normal,
+        None,
+        &mut caches,
+        QuirksMode::NoQuirks,
+        NeedsSelectorFlags::No,
+        MatchingForInvalidation::No,
+    );
+    let mut found: Vec<ElementRef<'a>> = Vec::new();
+    for element in doc.tree.root().descendants().filter_map(ElementRef::wrap) {
+        for selector in target.selector.slice() {
+            budget.check()?;
+            if selectors::matching::matches_selector(selector, 0, None, &element, &mut context) {
+                if found.len() == MAX_MATCHES {
+                    return Ok((found, true));
+                }
+                found.push(element);
+                break;
+            }
+        }
     }
-    let mut found: Vec<ElementRef<'a>> =
-        doc.select(&target.selector).take(MAX_MATCHES + 1).collect();
-    let truncated = found.len() > MAX_MATCHES;
-    found.truncate(MAX_MATCHES);
-    Ok((found, truncated))
+    Ok((found, false))
 }
 
 /// Text of one element: text nodes in document order, whitespace collapsed
@@ -710,15 +758,24 @@ pub(crate) fn matches<'a>(
 /// stops with [`Error::Extraction`] past [`MAX_TEXT_WORK`].
 ///
 /// # Errors
-/// [`Error::Extraction`] when the work budget is passed.
-pub(crate) fn text_of(el: ElementRef<'_>, work: &mut u64) -> Result<String, Error> {
+/// [`Error::Extraction`] when the work or the time budget is passed.
+pub(crate) fn text_of(
+    el: ElementRef<'_>,
+    work: &mut u64,
+    budget: &Budget,
+) -> Result<String, Error> {
     if matches!(el.value().name(), "script" | "style") {
         return Ok(String::new());
     }
     let mut raw = String::new();
     let mut stack: Vec<_> = el.children().collect();
     stack.reverse();
+    let mut steps = 0_usize;
     while let Some(node) = stack.pop() {
+        if steps.is_multiple_of(TEXT_CHECK_STEPS) {
+            budget.check()?;
+        }
+        steps += 1;
         *work += 1;
         if let Some(text) = node.value().as_text() {
             *work += text.len() as u64;
@@ -745,13 +802,18 @@ mod tests {
     use super::{compile, matches, text_of};
     use crate::dom::parse_bounded;
     use crate::error::Error;
+    use crate::extract::budget::Budget;
+
+    fn long() -> Budget {
+        Budget::new(std::time::Duration::from_secs(3_600))
+    }
 
     fn first_text(html: &str, css: &str) -> String {
         let doc = parse_bounded(html).unwrap();
         let target = compile(css).unwrap();
-        let (found, _) = matches(&doc, &target).unwrap();
+        let (found, _) = matches(&doc, &target, &long()).unwrap();
         let mut work = 0;
-        text_of(found[0], &mut work).unwrap()
+        text_of(found[0], &mut work, &long()).unwrap()
     }
 
     #[test]
@@ -766,7 +828,7 @@ mod tests {
         let doc = parse_bounded(html).unwrap();
         let target = compile("img.hero::attr(src)").unwrap();
         assert_eq!(target.attr.as_deref(), Some("src"));
-        let (found, _) = matches(&doc, &target).unwrap();
+        let (found, _) = matches(&doc, &target, &long()).unwrap();
         assert_eq!(found[0].value().attr("src"), Some("/a.png"));
     }
 
@@ -930,7 +992,7 @@ mod tests {
             classes.join(" ")
         );
         let doc = parse_bounded(&html).unwrap();
-        let (found, _) = matches(&doc, &compile(".price").unwrap()).unwrap();
+        let (found, _) = matches(&doc, &compile(".price").unwrap(), &long()).unwrap();
         assert_eq!(found.len(), 1);
     }
 
@@ -957,10 +1019,10 @@ mod tests {
         );
         let doc = parse_bounded(&html).unwrap();
         assert!(matches!(
-            matches(&doc, &compile(".price").unwrap()),
+            matches(&doc, &compile(".price").unwrap(), &long()),
             Err(Error::Extraction(_))
         ));
-        assert!(matches(&doc, &compile("a[href$=\".pdf\"]").unwrap()).is_ok());
+        assert!(matches(&doc, &compile("a[href$=\".pdf\"]").unwrap(), &long()).is_ok());
     }
 
     #[test]
@@ -995,52 +1057,88 @@ mod tests {
         }
     }
 
-    #[test]
-    fn walk_cost_sums_attributes_and_classes_down_each_path() {
-        // div: 2 attributes (cumulative 2). p with class="c": 1 attribute and
-        // 1 class token (cumulative 4). Second p: nothing (cumulative 2).
-        // html and body add nothing. Total 0 + 0 + 2 + 4 + 2 = 8.
-        let doc = parse_bounded(
-            r#"<html><body><div id="a" x="1"><p class="c">t</p><p>u</p></div></body></html>"#,
-        )
-        .unwrap();
-        assert_eq!(super::walk_cost(&doc), 8);
+    fn page(body: &str) -> scraper::Html {
+        parse_bounded(&format!("<html><body>{body}</body></html>")).unwrap()
+    }
+
+    fn over_budget<T: std::fmt::Debug>(result: Result<T, Error>) {
+        match result {
+            Err(Error::Extraction(m)) => assert!(m.contains("time budget"), "{m}"),
+            other => panic!("expected the time budget error, got {other:?}"),
+        }
     }
 
     #[test]
-    fn match_budget_refuses_deep_attribute_walk() {
-        // 500 nested divs with 999 attributes each, 5,000 paragraphs at the bottom.
-        let attrs: String = repeat_fmt(999, |i| format!(" data-a{i}=\"v\""));
-        let mut h = String::from("<html><body>");
-        for _ in 0..500 {
-            h.push_str("<div");
-            h.push_str(&attrs);
-            h.push('>');
-        }
-        for _ in 0..5_000 {
-            h.push_str("<p>x</p>");
-        }
-        for _ in 0..500 {
-            h.push_str("</div>");
-        }
-        h.push_str("</body></html>");
-        let doc = parse_bounded(&h).unwrap();
-        let target = compile("[zz] p").unwrap();
-        assert!(matches!(matches(&doc, &target), Err(Error::Extraction(_))));
+    fn matching_stops_between_elements() {
+        // No element matches, so the check cannot depend on finding one.
+        let doc = page(&"<p>x</p>".repeat(100));
+        let target = compile("x + div p, .zz").unwrap();
+        over_budget(matches(&doc, &target, &Budget::checks(10)));
+        assert!(matches(&doc, &target, &long()).is_ok());
     }
 
     #[test]
-    fn match_budget_refuses_many_class_tokens_on_an_ancestor() {
-        // body holds 20,000 class tokens; 50,000 paragraphs sit under it.
-        let toks: String = repeat_fmt(20_000, |i| format!("c{i:05} "));
-        let mut h = format!("<html><body class=\"{toks}\">");
-        for _ in 0..50_000 {
-            h.push_str("<p>x</p>");
+    fn text_collection_is_under_the_budget() {
+        let doc = page(&format!("<div>{}</div>", "<b>x</b>".repeat(5_000)));
+        let (found, _) = matches(&doc, &compile("div").unwrap(), &long()).unwrap();
+        let mut work = 0;
+        over_budget(text_of(found[0], &mut work, &Budget::checks(2)));
+    }
+
+    #[test]
+    fn matches_are_in_document_order() {
+        // The second `p` is foster-parented before the table after the first
+        // one was created.
+        let doc = page("<table><tr><td><p>in</p></td></tr><p>out</p></table>");
+        let (found, _) = matches(&doc, &compile("p").unwrap(), &long()).unwrap();
+        let mut work = 0;
+        assert_eq!(text_of(found[0], &mut work, &long()).unwrap(), "out");
+    }
+
+    #[test]
+    fn nth_and_list_selectors_match_the_same_elements() {
+        let doc = page("<ul><li>a</li><!----><li class=x>b</li>t<li>c</li></ul>");
+        for (css, want) in [
+            ("li:nth-child(2)", "b"),
+            ("li:nth-of-type(2n+3)", "c"),
+            ("li:last-child", "c"),
+            (".x, .x, li:first-child", "a b"),
+            ("ul > li + li:not(.x)", "c"),
+        ] {
+            let (found, _) = matches(&doc, &compile(css).unwrap(), &long()).unwrap();
+            let got: Vec<String> = found
+                .into_iter()
+                .map(|e| text_of(e, &mut 0, &long()).unwrap())
+                .collect();
+            assert_eq!(got.join(" "), want, "{css}");
         }
-        h.push_str("</body></html>");
-        let doc = parse_bounded(&h).unwrap();
-        let target = compile(".zz p").unwrap();
-        assert!(matches!(matches(&doc, &target), Err(Error::Extraction(_))));
+    }
+
+    #[test]
+    fn repeated_simples_are_evaluated_once() {
+        let css = format!("{}{} p", ".zz".repeat(100), "[z]".repeat(100));
+        assert_eq!(compile(&css).unwrap().canonical, ".zz[z] p");
+    }
+
+    #[test]
+    fn work_of_one_match_is_bounded() {
+        let distinct = |n: usize| repeat_fmt(n, |i| format!("[a{i}]"));
+        assert!(compile(&distinct(super::MAX_COMPOUND_SIMPLES)).is_ok());
+        assert!(compile(&distinct(super::MAX_COMPOUND_SIMPLES + 1)).is_err());
+        // Across the whole list.
+        let list = |n: usize| {
+            (0..n)
+                .map(|i| format!("[a{i}]"))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        assert!(compile(&list(super::MAX_LIST)).is_ok());
+        let heavy = vec![distinct(3); super::MAX_LIST].join(" ,");
+        assert!(compile(&heavy).is_err());
+        // Operators that scan a whole attribute value.
+        let scans = |n: usize| repeat_fmt(n, |i| format!("[a*=\"v{i}\"]"));
+        assert!(compile(&scans(super::MAX_SCAN_SIMPLES)).is_ok());
+        assert!(compile(&scans(super::MAX_SCAN_SIMPLES + 1)).is_err());
     }
 
     #[test]
@@ -1069,8 +1167,12 @@ mod tests {
         }
         h.push_str("</body></html>");
         let doc = parse_bounded(&h).unwrap();
-        let target = compile(".u1 .u2 span").unwrap();
-        let (found, _) = matches(&doc, &target).unwrap();
+        // 24 compounds, the most the grammar allows.
+        let mut parts = vec![".u1 span"; 8];
+        parts.extend(["b.zz"; 8]);
+        let list = parts.join(", ");
+        let target = compile(&list).unwrap();
+        let (found, _) = matches(&doc, &target, &long()).unwrap();
         assert!(!found.is_empty());
     }
 
@@ -1081,9 +1183,9 @@ mod tests {
         h.push_str(&"<p>b</p>".repeat(5_000));
         h.push_str("</body></html>");
         let doc = parse_bounded(&h).unwrap();
-        let (found, _) = matches(&doc, &compile("p:nth-of-type(2)").unwrap()).unwrap();
+        let (found, _) = matches(&doc, &compile("p:nth-of-type(2)").unwrap(), &long()).unwrap();
         assert_eq!(found.len(), 1);
-        let (found, _) = matches(&doc, &compile("p:last-of-type").unwrap()).unwrap();
+        let (found, _) = matches(&doc, &compile("p:last-of-type").unwrap(), &long()).unwrap();
         assert_eq!(found.len(), 1);
     }
 }
