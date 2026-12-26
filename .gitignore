@@ -1,0 +1,13 @@
+.claude/
+.superpowers/
+graphify-out/
+target/
+.venv/
+__pycache__/
+*.so
+*.pyd
+dist/
+.coverage
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
