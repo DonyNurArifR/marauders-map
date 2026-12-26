@@ -31,7 +31,8 @@ pub(crate) struct HeaderRule {
     pub name: &'static str,
     pub value: &'static str,
     pub signal: &'static str,
-    /// Vendor document that defines the header and value.
+    /// Vendor document that defines the header and value. Read by tests.
+    #[allow(dead_code)]
     pub source: &'static str,
 }
 
