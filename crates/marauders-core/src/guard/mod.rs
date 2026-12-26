@@ -55,11 +55,13 @@ pub fn effective_delay(per_host_delay: Duration, crawl_delay: Option<Duration>) 
 /// It never panics: called inside a Tokio runtime it returns
 /// [`Error::Internal`] instead of blocking there.
 ///
+/// robots.txt that cannot be reached is not an error: after the retry it
+/// disallows the host, so the result is `Some(StopReason::RobotsDisallowed)`.
+///
 /// # Errors
-/// [`Error::Network`] when the host does not resolve or robots.txt cannot be
-/// reached, [`Error::Timeout`] when DNS takes longer than `connect_timeout`,
-/// [`Error::InvalidUrl`] for a non-http(s) URL, [`Error::Internal`] when called
-/// inside an async context.
+/// [`Error::Network`] when the host does not resolve, [`Error::Timeout`] when
+/// DNS takes longer than `connect_timeout`, [`Error::InvalidUrl`] for a
+/// non-http(s) URL, [`Error::Internal`] when called inside an async context.
 pub fn check_request(url: &Url, cfg: &Config) -> Result<Option<StopReason>, Error> {
     let guard = RunGuard::with_reqwest(cfg.clone())?;
     run_check(&guard, url)

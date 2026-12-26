@@ -41,11 +41,19 @@ struct Group {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Rule {
     allow: bool,
-    /// Normalized pattern. A trailing `*` is appended unless the pattern is
+    /// Normalized pattern. A trailing `Star` is appended unless the pattern is
     /// anchored with `$`, so matching is a full-length match.
-    pattern: Vec<u8>,
-    /// Normalized pattern length without the appended `*`, for "longest match".
+    pattern: Vec<Tok>,
+    /// Token count without the appended `Star`, for "longest match".
     specificity: usize,
+}
+
+/// One pattern token. A raw `*` is a wildcard; an escaped `%2A` is a literal
+/// byte (RFC 9309 2.2.3), so `/a%2A` blocks `/a*` and no other path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tok {
+    Star,
+    Lit(u8),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,14 +65,17 @@ enum Key {
     Other,
 }
 
-/// Product token of a User-agent value or configured user agent: the text
-/// before the first `/`, trimmed, lowercased. Empty if there is none.
+/// Product token of a User-agent value or configured user agent: the leading
+/// run of `[A-Za-z0-9_-]`, lowercased (RFC 9309 2.2.1). Empty if there is none.
 pub(crate) fn product_token(user_agent: &str) -> String {
-    user_agent
-        .split('/')
-        .next()
-        .unwrap_or("")
-        .trim()
+    let trimmed = user_agent.trim_start();
+    if trimmed.starts_with('*') {
+        return "*".to_owned();
+    }
+    trimmed
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect::<String>()
         .to_ascii_lowercase()
 }
 
@@ -131,8 +142,7 @@ impl RobotsTxt {
                     }
                 }
                 Key::CrawlDelay => {
-                    // A rule-type line: it ends the agent list, like Allow and Disallow.
-                    in_agents = false;
+                    // Non-agent, non-rule records do not end an agent list (N3).
                     if let Some(group) = groups.last_mut()
                         && group.crawl_delay.is_none()
                     {
@@ -163,15 +173,20 @@ impl RobotsTxt {
     /// `/robots.txt` is always allowed. Longest match wins; Allow wins ties.
     #[must_use]
     pub(crate) fn allows(&self, path_and_query: &[u8], token: &str) -> bool {
-        let path = percent_normalize(path_and_query);
+        let path = decode_path(path_and_query);
         if path == b"/robots.txt" {
+            return true;
+        }
+        let selected = select(&self.groups, token);
+        // N6: the path bound applies only when the selected group has rules.
+        if selected.iter().all(|g| g.rules.is_empty()) {
             return true;
         }
         if path.len() > MAX_MATCH_PATH_BYTES {
             return false;
         }
         let mut best: Option<(usize, bool)> = None;
-        for group in select(&self.groups, token) {
+        for group in selected {
             for rule in &group.rules {
                 if !glob_match(&rule.pattern, &path) {
                     continue;
@@ -204,31 +219,47 @@ fn truncate_on_char_boundary(s: &str, max: usize) -> &str {
     &s[..end]
 }
 
-/// Key and value of one line, or `None` for blank and unparseable lines. A
-/// `:` separates key and value; without one, the first whitespace does.
+/// Key of a directive name: whitespace removed, lowercased. Accepts
+/// `User agent`, `Useragent` and the common Disallow typos (N2).
+fn key_of(raw: &str) -> Key {
+    let name: String = raw
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    match name.as_str() {
+        "useragent" | "user-agent" => Key::UserAgent,
+        "allow" => Key::Allow,
+        "disallow" | "disalow" | "dissallow" | "dissalow" | "diasllow" | "disallaw" => {
+            Key::Disallow
+        }
+        "crawl-delay" => Key::CrawlDelay,
+        _ => Key::Other,
+    }
+}
+
+/// Key and value of one line, or `None` for blank lines. A `:` separates key
+/// and value whenever the text before it is a directive name, even with
+/// whitespace before the colon (N1). Otherwise the first whitespace separates
+/// them, and `User agent <value>` is read as a two-word key.
 fn directive(line: &str) -> Option<(Key, &str)> {
     let line = line.split('#').next().unwrap_or("").trim();
     if line.is_empty() {
         return None;
     }
-    let colon = line.find(':');
-    let space = line.find(char::is_whitespace);
-    let (raw_key, value) = match (colon, space) {
-        (Some(c), s) if s.is_none_or(|s| c < s) => (&line[..c], line[c + 1..].trim()),
-        _ => {
-            let (k, v) = line.split_once(char::is_whitespace)?;
-            (k, v.trim())
-        }
-    };
-    let key = match raw_key.trim().to_ascii_lowercase().as_str() {
-        "user-agent" => Key::UserAgent,
-        "allow" => Key::Allow,
-        // Common typos, read as disallow.
-        "disallow" | "disalow" | "dissallow" => Key::Disallow,
-        "crawl-delay" => Key::CrawlDelay,
-        _ => Key::Other,
-    };
-    Some((key, value))
+    if let Some(c) = line.find(':')
+        && key_of(&line[..c]) != Key::Other
+    {
+        return Some((key_of(&line[..c]), line[c + 1..].trim()));
+    }
+    let (first, rest) = line.split_once(char::is_whitespace)?;
+    if first.eq_ignore_ascii_case("user")
+        && let Some((second, value)) = rest.trim_start().split_once(char::is_whitespace)
+        && second.eq_ignore_ascii_case("agent")
+    {
+        return Some((Key::UserAgent, value.trim()));
+    }
+    Some((key_of(first), rest.trim()))
 }
 
 fn hex_value(b: u8) -> Option<u8> {
@@ -240,91 +271,91 @@ fn hex_value(b: u8) -> Option<u8> {
     }
 }
 
-fn hex_digit(n: u8) -> u8 {
-    b"0123456789ABCDEF"[usize::from(n & 0x0f)]
+/// Normal form of a pattern (N4). A raw `*` is `Star`; a raw trailing `$`
+/// anchors the end; every other byte, escaped or not, is `Lit`. Escapes decode
+/// to literal bytes. Consecutive `Star` collapse.
+fn normalize_pattern(value: &str) -> (Vec<Tok>, usize) {
+    let (body, anchored) = match value.strip_suffix('$') {
+        Some(body) => (body, true),
+        None => (value, false),
+    };
+    let bytes = body.as_bytes();
+    let mut out: Vec<Tok> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let tok = match bytes[i] {
+            b'*' => Tok::Star,
+            b'%' if i + 2 < bytes.len() => match (hex_value(bytes[i + 1]), hex_value(bytes[i + 2]))
+            {
+                (Some(h), Some(l)) => {
+                    i += 2;
+                    Tok::Lit(h * 16 + l)
+                }
+                _ => Tok::Lit(b'%'),
+            },
+            c => Tok::Lit(c),
+        };
+        i += 1;
+        if tok == Tok::Star && out.last() == Some(&Tok::Star) {
+            continue;
+        }
+        out.push(tok);
+    }
+    let specificity = out.len();
+    if !anchored && out.last() != Some(&Tok::Star) {
+        out.push(Tok::Star);
+    }
+    (out, specificity)
 }
 
-/// Percent-encoding normal form, applied to both patterns and paths: escapes of
-/// unreserved bytes are decoded, other escapes use upper-case hex, and bytes
-/// that must be escaped (space, controls, non-ASCII) are escaped.
-fn percent_normalize(bytes: &[u8]) -> Vec<u8> {
+/// Escapes decoded to their bytes, on the path side (`%2A` in a path is the
+/// byte `*`, matched as a literal). Invalid escapes are kept.
+fn decode_path(bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        let c = bytes[i];
-        if c == b'%'
+        if bytes[i] == b'%'
             && i + 2 < bytes.len()
             && let (Some(h), Some(l)) = (hex_value(bytes[i + 1]), hex_value(bytes[i + 2]))
         {
-            let v = h * 16 + l;
-            if v.is_ascii_alphanumeric() || matches!(v, b'-' | b'.' | b'_' | b'~') {
-                out.push(v);
-            } else {
-                out.extend_from_slice(&[b'%', hex_digit(h), hex_digit(l)]);
-            }
+            out.push(h * 16 + l);
             i += 3;
             continue;
         }
-        if c <= 0x20 || c >= 0x7f {
-            out.extend_from_slice(&[b'%', hex_digit(c >> 4), hex_digit(c)]);
-        } else {
-            out.push(c);
-        }
+        out.push(bytes[i]);
         i += 1;
     }
     out
 }
 
-/// Normal form of a pattern, and its specificity. A trailing `$` anchors the
-/// end; without it a `*` is appended. Consecutive `*` collapse to one.
-fn normalize_pattern(value: &str) -> (Vec<u8>, usize) {
-    let (body, anchored) = match value.strip_suffix('$') {
-        Some(body) => (body, true),
-        None => (value, false),
-    };
-    let mut out = Vec::new();
-    let mut prev_star = false;
-    for b in percent_normalize(body.as_bytes()) {
-        if b == b'*' {
-            if prev_star {
-                continue;
-            }
-            prev_star = true;
-        } else {
-            prev_star = false;
-        }
-        out.push(b);
-    }
-    let specificity = out.len();
-    if !anchored && !prev_star {
-        out.push(b'*');
-    }
-    (out, specificity)
-}
-
-/// Full-length glob match, `*` matching any run of bytes. Single backtrack
-/// point (classic two-pointer), so no exponential blow-up.
-fn glob_match(pat: &[u8], text: &[u8]) -> bool {
+/// Full-length glob match over tokens. Single backtrack point (classic
+/// two-pointer), so no recursion and no exponential case.
+fn glob_match(pat: &[Tok], text: &[u8]) -> bool {
     let (mut p, mut t) = (0usize, 0usize);
     let mut star: Option<usize> = None;
     let mut mark = 0usize;
     while t < text.len() {
-        if p < pat.len() && pat[p] == b'*' {
-            star = Some(p);
-            p += 1;
-            mark = t;
-        } else if p < pat.len() && pat[p] == text[t] {
-            p += 1;
-            t += 1;
-        } else if let Some(s) = star {
-            p = s + 1;
-            mark += 1;
-            t = mark;
-        } else {
-            return false;
+        match pat.get(p) {
+            Some(Tok::Star) => {
+                star = Some(p);
+                p += 1;
+                mark = t;
+            }
+            Some(Tok::Lit(b)) if *b == text[t] => {
+                p += 1;
+                t += 1;
+            }
+            _ => match star {
+                Some(s) => {
+                    p = s + 1;
+                    mark += 1;
+                    t = mark;
+                }
+                None => return false,
+            },
         }
     }
-    while p < pat.len() && pat[p] == b'*' {
+    while pat.get(p) == Some(&Tok::Star) {
         p += 1;
     }
     p == pat.len()
@@ -348,7 +379,7 @@ mod tests {
 
     use proptest::prelude::*;
 
-    use super::{Parsed, RobotsTxt, glob_match, product_token};
+    use super::{Parsed, RobotsTxt, glob_match, normalize_pattern, product_token};
 
     fn rules(body: &str) -> RobotsTxt {
         match RobotsTxt::parse(body) {
@@ -484,7 +515,8 @@ mod tests {
 
     #[test]
     fn crawl_delay_uses_group_selection() {
-        let body = "User-agent: marauders-map\nCrawl-delay: 7\n\nUser-agent: *\nCrawl-delay: 3\n";
+        // A Disallow ends the first group; Crawl-delay alone would not (N3).
+        let body = "User-agent: marauders-map\nCrawl-delay: 7\nDisallow: /m\n\nUser-agent: *\nCrawl-delay: 3\n";
         let r = rules(body);
         assert_eq!(r.crawl_delay(UA), Some(Duration::from_secs(7)));
         assert_eq!(r.crawl_delay("other"), Some(Duration::from_secs(3)));
@@ -524,10 +556,85 @@ mod tests {
     }
 
     #[test]
+    fn space_before_colon_is_still_a_separator() {
+        let r = rules("User-agent : *\nDisallow : /x\n");
+        assert!(!r.allows(b"/x", UA));
+        assert!(r.allows(b"/y", UA));
+    }
+
+    #[test]
+    fn user_agent_and_typo_variants_are_accepted() {
+        for body in [
+            "Useragent: *\nDisalow: /a\n",
+            "User agent: *\ndissalow: /b\n",
+            "User agent *\ndiasllow /c\n",
+            "User-agent: *\ndisallaw: /d\n",
+            "User-agent: *\ndissalow /e\n",
+        ] {
+            let r = rules(body);
+            assert!(
+                !r.allows(b"/a", UA)
+                    || !r.allows(b"/b", UA)
+                    || !r.allows(b"/c", UA)
+                    || !r.allows(b"/d", UA)
+                    || !r.allows(b"/e", UA),
+                "{body:?}"
+            );
+        }
+        assert!(!rules("User agent *\ndiasllow /c\n").allows(b"/c", UA));
+        assert!(!rules("User-agent: *\ndisallaw: /d\n").allows(b"/d", UA));
+        assert!(!rules("Useragent: *\nDisalow: /a\n").allows(b"/a", UA));
+        assert!(!rules("User agent: *\ndissalow: /b\n").allows(b"/b", UA));
+        assert!(!rules("User-agent: *\ndissalow /e\n").allows(b"/e", UA));
+    }
+
+    #[test]
+    fn crawl_delay_does_not_end_agent_list() {
+        let r =
+            rules("User-agent: marauders-map\nCrawl-delay: 7\nUser-agent: other\nDisallow: /x\n");
+        assert!(!r.allows(b"/x", UA));
+        assert!(!r.allows(b"/x", "other"));
+    }
+
+    #[test]
+    fn escaped_wildcards_are_literal() {
+        let r = rules("User-agent: *\nDisallow: /a%2A\nDisallow: /b%24\nDisallow: /c*d$\n");
+        assert!(!r.allows(b"/a*", UA));
+        assert!(r.allows(b"/abc", UA));
+        assert!(!r.allows(b"/b$", UA));
+        assert!(!r.allows(b"/cxxd", UA));
+        assert!(r.allows(b"/cxxd/e", UA));
+    }
+
+    #[test]
+    fn product_token_stops_at_first_invalid_char() {
+        assert_eq!(product_token("marauders-map (+https://x)"), "marauders-map");
+        assert_eq!(product_token("bot2/1.0"), "bot2");
+        assert_eq!(product_token("bot 2"), "bot");
+        let r = rules("User-agent: bot2 (contact)\nDisallow: /x\n");
+        assert!(!r.allows(b"/x", "bot2"));
+    }
+
+    #[test]
+    fn long_path_is_disallowed_only_when_selected_group_has_rules() {
+        let long = format!("/{}", "a".repeat(3000));
+        let other_only = rules("User-agent: other\nDisallow: /x\n");
+        assert!(other_only.allows(long.as_bytes(), UA));
+        let with_rules = rules("User-agent: marauders-map\nDisallow: /x\n");
+        assert!(!with_rules.allows(long.as_bytes(), UA));
+    }
+
+    #[test]
     fn glob_match_basics() {
-        assert!(glob_match(b"/a*", b"/abc*"));
-        assert!(glob_match(b"*", b""));
-        assert!(!glob_match(b"/a", b"/ab"));
+        let pat = |v: &str| normalize_pattern(v).0;
+        assert!(glob_match(&pat("/a*"), b"/abc"));
+        assert!(glob_match(&pat("*"), b""));
+        assert!(
+            glob_match(&pat("/a"), b"/ab"),
+            "unanchored pattern is a prefix match"
+        );
+        assert!(glob_match(&pat("/a$"), b"/a"));
+        assert!(!glob_match(&pat("/a$"), b"/ab"));
     }
 
     proptest! {
