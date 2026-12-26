@@ -209,9 +209,11 @@ pub struct CacheEntry {
 }
 
 /// Failure of a cache or signature store.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CacheError {
+    #[error("cache I/O error: {0}")]
     Io(String),
+    #[error("corrupt cache entry: {0}")]
     Corrupt(String),
 }
 
