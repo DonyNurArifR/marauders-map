@@ -40,6 +40,7 @@ ERRORS = {"ExtractionError": ExtractionError}
 EMBEDDED_FIXTURES = (
     ("nextjs_pages", "product_nextjs.yaml"),
     ("nuxt", "product_nuxt.yaml"),
+    ("sveltekit", "product_sveltekit.yaml"),
 )
 
 
@@ -94,6 +95,7 @@ def test_framework_fixture_extracts_expected(server: ServerHandle, name: str) ->
     ids=[
         "framework_fixture_nextjs_pages_embedded_json_extracts_expected",
         "framework_fixture_nuxt_embedded_json_extracts_expected",
+        "framework_fixture_sveltekit_embedded_json_extracts_expected",
     ],
 )
 def test_framework_fixture_embedded_json_extracts_expected(

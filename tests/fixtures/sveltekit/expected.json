@@ -15,5 +15,20 @@
     },
     "missing_optional": [],
     "source": "Selector"
+  },
+  "extract_embedded": {
+    "fields": {
+      "title": "Synthetic Widget",
+      "price": 1299.5,
+      "sku": "SYN-001",
+      "rating": 4.5,
+      "image": "{base}/img/synthetic-widget.png",
+      "tags": [
+        "alpha",
+        "beta"
+      ]
+    },
+    "missing_optional": [],
+    "source": "EmbeddedJson"
   }
 }

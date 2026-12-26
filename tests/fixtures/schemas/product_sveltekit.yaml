@@ -1,0 +1,10 @@
+# Embedded-JSON schema for the sveltekit fixture (PLAN 4.12.3, T3.7 fix round 1).
+# Every field is a JSON path into the SvelteKit fetched-data body (the parsed `body` string).
+name: product
+fields:
+  title: { json_path: "$.product.title", type: str, required: true }
+  price: { json_path: "$.product.price", type: float, default: null }
+  sku: { json_path: "$.product.sku", type: str }
+  rating: { json_path: "$.product.rating", type: float, default: null }
+  image: { json_path: "$.product.image", type: url, default: null }
+  tags: { json_path: "$.product.tags[*]", type: "list[str]" }
