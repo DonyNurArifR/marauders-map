@@ -407,4 +407,40 @@ mod tests {
         .unwrap();
         assert_eq!(store.load("product", "shop.example").unwrap(), None);
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_to_valid_signature_file_is_not_loaded() {
+        // The link points at a valid signature file that belongs to the
+        // same schema and host, so only the symlink check can refuse it.
+        let tmp = TempDir::new("validlink");
+        let source = FileSignatureStore::new(tmp.0.join("source"));
+        source.save("product", "shop.example", &sigs()).unwrap();
+        let target_path = source.file_for("product", "shop.example");
+        let store = FileSignatureStore::new(tmp.0.join("store"));
+        std::fs::create_dir_all(store.dir()).unwrap();
+        let link = store.file_for("product", "shop.example");
+        std::os::unix::fs::symlink(&target_path, &link).unwrap();
+        assert_eq!(store.load("product", "shop.example").unwrap(), None);
+    }
+
+    #[test]
+    fn file_for_other_schema_or_host_is_ignored() {
+        let tmp = TempDir::new("mismatch");
+        let store = FileSignatureStore::new(&tmp.0);
+        store.save("other", "shop.example", &sigs()).unwrap();
+        std::fs::rename(
+            store.file_for("other", "shop.example"),
+            store.file_for("product", "shop.example"),
+        )
+        .unwrap();
+        assert_eq!(store.load("product", "shop.example").unwrap(), None);
+        store.save("product", "elsewhere.example", &sigs()).unwrap();
+        std::fs::rename(
+            store.file_for("product", "elsewhere.example"),
+            store.file_for("product", "shop.example"),
+        )
+        .unwrap();
+        assert_eq!(store.load("product", "shop.example").unwrap(), None);
+    }
 }

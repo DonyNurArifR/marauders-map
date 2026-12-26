@@ -347,4 +347,74 @@ mod tests {
         let out = run(&format!("<html><body>{body}</body></html>"));
         assert!(out.starts_with("word"), "{}", &out[..out.len().min(40)]);
     }
+
+    /// Words for a text of about `n` non-whitespace characters.
+    fn filler(tag: &str, n: usize) -> String {
+        // Each word has `tag.len() + 1` non-whitespace characters.
+        let words = n / (tag.len() + 1) + 1;
+        format!("{tag}w ").repeat(words)
+    }
+
+    #[test]
+    fn link_density_lowers_score() {
+        // A has more text but nearly all of it is link text: its score is
+        // small, so the plain div B wins.
+        let html = format!(
+            "<html><body><div><a href=\"/x\">{}</a>tiny</div>\
+             <div>{}</div></body></html>",
+            filler("linked", 380),
+            filler("plain", 320)
+        );
+        let out = run(&html);
+        assert!(out.contains("plainw"), "{out}");
+        assert!(!out.contains("linkedw"), "{out}");
+    }
+
+    #[test]
+    fn section_is_scored() {
+        let html = format!(
+            "<html><body><h1>Heading here</h1><section>{}</section><p>tail</p></body></html>",
+            filler("sect", 350)
+        );
+        let out = run(&html);
+        assert!(out.contains("sectw") && !out.contains("Heading"), "{out}");
+    }
+
+    #[test]
+    fn td_is_scored() {
+        let html = format!(
+            "<html><body><h1>Heading here</h1><table><tr><td>{}</td></tr></table></body></html>",
+            filler("cell", 350)
+        );
+        let out = run(&html);
+        assert!(out.contains("cellw") && !out.contains("Heading"), "{out}");
+    }
+
+    #[test]
+    fn hidden_content_is_removed() {
+        let html = format!(
+            "<html><body><div hidden>{}</div><div aria-hidden=\"true\">{}</div>\
+             <div>{}</div></body></html>",
+            filler("secret", 400),
+            filler("ghost", 390),
+            filler("shown", 320)
+        );
+        let out = run(&html);
+        assert!(out.contains("shownw"), "{out}");
+        assert!(!out.contains("secretw") && !out.contains("ghostw"), "{out}");
+    }
+
+    #[test]
+    fn nav_test_not_satisfied_by_body_path() {
+        // The loose note sits outside every candidate. Only the body path
+        // would print it, so its absence shows the content div was chosen.
+        let html = format!(
+            "<html><body><nav>navlink0 navlink1</nav><p>loose note</p>\
+             <div class=\"content\"><p>{}</p></div></body></html>",
+            filler("body", 320)
+        );
+        let out = run(&html);
+        assert!(out.contains("bodyw"), "{out}");
+        assert!(!out.contains("loose note"), "{out}");
+    }
 }

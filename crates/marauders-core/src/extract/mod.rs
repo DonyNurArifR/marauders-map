@@ -15,7 +15,7 @@ use crate::dom::parse_bounded;
 use crate::error::Error;
 use crate::extract::budget::{Budget, DEFAULT_BUDGET};
 use crate::extract::embedded_json::Embedded;
-use crate::extract::fallback::{Learning, Scan, recover};
+use crate::extract::fallback::{Learning, Scan, Source, recover};
 use crate::types::{
     ExtractSource, Extracted, FieldSpec, FieldType, Schema, Selector, SignatureStore,
 };
@@ -284,7 +284,7 @@ fn css_field(
             // Every item was dropped: no value, so a required field is missing.
             return Ok(Attempt::Missing);
         }
-        learning.learn(&spec.name, first, budget, &mut work)?;
+        learning.learn(&spec.name, first, Source::Primary, budget)?;
         return Ok(Attempt::Found(Value::Array(items), origin));
     }
     let el = elements[0];
@@ -297,7 +297,7 @@ fn css_field(
     };
     Ok(match coerce::scalar(&spec.kind, &raw, url) {
         Ok(value) => {
-            learning.learn(&spec.name, el, budget, &mut work)?;
+            learning.learn(&spec.name, el, Source::Primary, budget)?;
             Attempt::Found(value, origin)
         }
         Err(msg) => Attempt::Invalid(msg),
