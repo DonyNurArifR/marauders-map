@@ -2,7 +2,7 @@
   "kind": "ClientRendered",
   "plan": "NeedsBrowser",
   "extract": {
-    "error": "RequiredFieldMissing",
-    "field": "title"
+    "error": "ExtractionError",
+    "contains": "needs_browser"
   }
 }
