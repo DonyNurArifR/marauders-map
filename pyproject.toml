@@ -26,11 +26,12 @@ cli = ["typer"]
 # Development tools. Pinned so CI and local runs use the same versions.
 dev = [
     # filelock: pip-audit's HTTP cache imports it. 3.x has known CVEs and 4.x
-    # needs Python 3.11, so the audit runs on 3.11+ (CI uses 3.13).
+    # needs Python 3.11, so pip-audit and its cache are installed on 3.11+ only
+    # (CI audits on 3.13).
     "filelock==4.7.0; python_version >= '3.11'",
     "maturin==1.17.1",
     "mypy==2.5.0",
-    "pip-audit==2.10.1",
+    "pip-audit==2.10.1; python_version >= '3.11'",
     "pytest==9.2.0",
     "pytest-cov==7.1.0",
     "ruff==0.17.8",

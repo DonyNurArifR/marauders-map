@@ -5,8 +5,8 @@ all-features = true
 
 [advisories]
 version = 2
-# Vulnerabilities are errors by default in cargo-deny 0.22; yanked crates are
-# denied by default too. No advisory is ignored.
+# Yanked crates are errors. No advisory is ignored.
+yanked = "deny"
 ignore = []
 
 [licenses]
