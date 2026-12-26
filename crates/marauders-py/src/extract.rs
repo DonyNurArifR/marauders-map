@@ -29,7 +29,7 @@ impl NativeSchema {
     #[staticmethod]
     fn from_json(py: Python<'_>, text: &Bound<'_, PyAny>) -> PyResult<Self> {
         let text = text_arg(text).map_err(|e| errors::schema_to_py(py, &e))?;
-        marauders_core::schema_from_json(&text)
+        py.detach(|| marauders_core::schema_from_json(&text))
             .map(|inner| Self { inner })
             .map_err(|e| errors::schema_to_py(py, &e))
     }
@@ -42,7 +42,8 @@ impl NativeSchema {
     #[staticmethod]
     fn from_file(py: Python<'_>, path: &Bound<'_, PyAny>) -> PyResult<Self> {
         let path = text_arg(path).map_err(|e| errors::schema_to_py(py, &e))?;
-        marauders_core::schema_load_file(Path::new(&path))
+        // The file check and read run without the GIL: a FIFO must not block other threads.
+        py.detach(|| marauders_core::schema_load_file(Path::new(&path)))
             .map(|inner| Self { inner })
             .map_err(|e| errors::schema_to_py(py, &e))
     }
@@ -73,7 +74,7 @@ fn extract<'py>(
 ) -> PyResult<Bound<'py, PyDict>> {
     let html = text_arg(html).map_err(|e| errors::to_py(py, &e))?;
     let url = crate::convert::url_arg(url)
-        .and_then(|raw| normalize(&raw))
+        .and_then(|raw| page_url(&raw))
         .map_err(|e| errors::to_py(py, &e))?;
     let store = signature_dir.map(FileSignatureStore::new);
     let schema = schema.get();
@@ -125,6 +126,25 @@ fn source_name(source: ExtractSource) -> &'static str {
         ExtractSource::Selector => "Selector",
         ExtractSource::MainContent => "MainContent",
     }
+}
+
+/// The URL a page is extracted under: normalized (PLAN 4.8.3), http or https,
+/// and without userinfo, so no credential reaches `Extracted.url`. The query
+/// is kept as given. Errors never echo the URL.
+///
+/// # Errors
+/// [`Error::InvalidUrl`] for an unparsable URL, another scheme, or userinfo.
+fn page_url(raw: &str) -> Result<url::Url, Error> {
+    let url = normalize(raw)?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(Error::InvalidUrl("URL must be http or https".to_owned()));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(Error::InvalidUrl(
+            "URL must not contain a username or password".to_owned(),
+        ));
+    }
+    Ok(url)
 }
 
 /// A Python `str` argument as Rust text. Anything else, or a string with lone

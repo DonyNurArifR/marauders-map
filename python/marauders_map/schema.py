@@ -49,7 +49,8 @@ class Schema:
         if isinstance(source, Mapping):
             try:
                 text = json.dumps(source, allow_nan=False)
-            except (TypeError, ValueError) as exc:
+            except (TypeError, ValueError, RecursionError) as exc:
+                # RecursionError: a dict nested too deeply to serialize (not a valid schema either).
                 raise SchemaError("schema dict is not JSON-serializable") from exc
             return cls(_NATIVE_SCHEMA.from_json(text))
         if isinstance(source, (str, os.PathLike)):

@@ -25,7 +25,8 @@ const MAX_NAME_BYTES: usize = 128;
 /// [`Error::Config`] for any malformed or invalid schema.
 pub fn from_json_str(text: &str) -> Result<Schema, Error> {
     check_size(text)?;
-    let raw: RawSchema = serde_json::from_str(text).map_err(|e| schema_error(&e))?;
+    let raw: RawSchema = serde_json::from_str(text)
+        .map_err(|e| parse_error("JSON", Some((e.line(), e.column())), &e.to_string()))?;
     build(raw).map_err(|msg| Error::Config(format!("schema: {msg}")))
 }
 
@@ -35,7 +36,10 @@ pub fn from_json_str(text: &str) -> Result<Schema, Error> {
 /// [`Error::Config`] for any malformed or invalid schema.
 pub fn from_yaml_str(text: &str) -> Result<Schema, Error> {
     check_size(text)?;
-    let raw: RawSchema = serde_yaml_ng::from_str(text).map_err(|e| schema_error(&e))?;
+    let raw: RawSchema = serde_yaml_ng::from_str(text).map_err(|e| {
+        let at = e.location().map(|at| (at.line(), at.column()));
+        parse_error("YAML", at, &e.to_string())
+    })?;
     build(raw).map_err(|msg| Error::Config(format!("schema: {msg}")))
 }
 
@@ -55,6 +59,20 @@ pub fn load_file(path: &Path) -> Result<Schema, Error> {
             ));
         }
     };
+    // Check the kind and size before opening: a FIFO or device would block the
+    // open (or the read), and a directory is not a schema.
+    let meta = std::fs::metadata(path)
+        .map_err(|e| Error::Config(format!("schema: cannot open file: {e}")))?;
+    if !meta.is_file() {
+        return Err(Error::Config(
+            "schema: path is not a regular file".to_owned(),
+        ));
+    }
+    if meta.len() > MAX_SCHEMA_BYTES as u64 {
+        return Err(Error::Config(format!(
+            "schema: larger than {MAX_SCHEMA_BYTES} bytes"
+        )));
+    }
     let file = std::fs::File::open(path)
         .map_err(|e| Error::Config(format!("schema: cannot open file: {e}")))?;
     // One byte past the limit, so an oversized file is seen without being read whole.
@@ -71,6 +89,35 @@ pub fn load_file(path: &Path) -> Result<Schema, Error> {
     }
 }
 
+/// A parse error for a schema text: the position and the parser's wording.
+/// The parser quotes the offending text (keys, values) in backticks or double
+/// quotes, and that text may come from a file that is not a schema, so quoted
+/// spans are removed. A file's content never reaches an error message.
+fn parse_error(format: &str, at: Option<(usize, usize)>, parser_message: &str) -> Error {
+    // serde appends " at line L column C"; the position is reported separately.
+    let wording = parser_message
+        .rsplit_once(" at line ")
+        .map_or(parser_message, |(head, _)| head);
+    let mut kept = String::new();
+    let mut quote: Option<char> = None;
+    for c in wording.chars() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None if c == '`' || c == '"' => quote = Some(c),
+            None => kept.push(c),
+        }
+    }
+    let wording: String = kept.split_whitespace().collect::<Vec<_>>().join(" ");
+    let wording: String = wording.chars().take(120).collect();
+    match at {
+        Some((line, column)) => Error::Config(format!(
+            "schema: not valid {format} at line {line} column {column}: {wording}"
+        )),
+        None => Error::Config(format!("schema: not valid {format}: {wording}")),
+    }
+}
+
 fn check_size(text: &str) -> Result<(), Error> {
     if text.len() > MAX_SCHEMA_BYTES {
         return Err(Error::Config(format!(
@@ -78,10 +125,6 @@ fn check_size(text: &str) -> Result<(), Error> {
         )));
     }
     Ok(())
-}
-
-fn schema_error(e: &dyn fmt::Display) -> Error {
-    Error::Config(format!("schema: {e}"))
 }
 
 /// Reads an optional value and keeps an explicit `null` as `Some(Null)`.
@@ -359,9 +402,10 @@ fields:
     #[test]
     fn schema_rejects_unknown_key() {
         let text = r#"{"name":"p","fields":{"a":{"css":"a","type":"str","colour":"red"}}}"#;
-        assert!(config_msg(from_json_str(text)).contains("colour"));
+        // Parse-level messages give the position only, not the key (no file text in errors).
+        assert!(config_msg(from_json_str(text)).contains("line 1"));
         let top = r#"{"name":"p","fields":{},"extra":1}"#;
-        assert!(config_msg(from_json_str(top)).contains("extra"));
+        assert!(config_msg(from_json_str(top)).contains("line 1"));
     }
 
     #[test]

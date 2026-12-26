@@ -160,6 +160,10 @@ class Config:
     def __setattr__(self, name: str, value: object) -> None:
         if name not in _FIELDS:
             raise ConfigError(f"unknown option {name!r}")
+        if name == "signatures" and not isinstance(value, bool):
+            raise ConfigError("signatures must be a bool")
+        if name == "signature_dir":
+            _check_signature_dir(value)
         object.__setattr__(self, name, value)
 
     def _options(self) -> dict[str, object]:
@@ -284,6 +288,16 @@ def _default_signature_dir() -> pathlib.Path:
     return base / "marauders-map" / "signatures"
 
 
+def _check_signature_dir(value: object) -> None:
+    """`signature_dir` is None, or a non-empty string or path (`~` is expanded at use)."""
+    if value is None:
+        return
+    if not isinstance(value, (str, os.PathLike)):
+        raise ConfigError("signature_dir must be a string, a path or None")
+    if not os.fspath(value):
+        raise ConfigError("signature_dir must not be empty")
+
+
 def _signature_dir(config: Config | None) -> str | None:
     """The signature store directory for `extract`, or None when no store is used."""
     if config is None:
@@ -295,19 +309,18 @@ def _signature_dir(config: Config | None) -> str | None:
     directory = config.signature_dir
     if directory is None:
         return str(_default_signature_dir())
-    if not isinstance(directory, (str, os.PathLike)):
-        raise ConfigError("signature_dir must be a string or a path")
-    text = os.fspath(directory)
-    if not text:
-        raise ConfigError("signature_dir must not be empty")
-    return text
+    return os.path.expanduser(os.fspath(directory))
 
 
 def _body_of(result: FetchResult, function: str) -> str:
-    """The body of a result. A result with no body (stop, skip) is an error."""
-    if result.body is None:
-        kind = result.plan.kind
-        raise ExtractionError(f"{function} needs a result with a body; plan is {kind!r}")
+    """The body of a result that is complete as text.
+
+    Only the `use_http` plan qualifies. A `needs_browser` body is partial, and a
+    stop or skip has no body; each raises `ExtractionError` (PLAN 4.16, G101).
+    """
+    kind = result.plan.kind
+    if result.body is None or kind != "use_http":
+        raise ExtractionError(f"{function} needs a complete result; plan is {kind!r}")
     return result.body
 
 

@@ -7,7 +7,10 @@ PLAN 4.12, 4.13 and 4.16.
 from __future__ import annotations
 
 import json
+import logging
+import os
 import pathlib
+import threading
 
 import pytest
 from _server_harness import ServerHandle
@@ -22,7 +25,7 @@ from marauders_map import (
     main_content,
 )
 from marauders_map import extract as extract_fn
-from marauders_map.errors import MaraudersError, RequiredFieldMissing
+from marauders_map.errors import FetchError, MaraudersError, RequiredFieldMissing
 
 PAGE_URL = "https://shop.example.test/p/1"
 
@@ -230,10 +233,161 @@ def test_no_signature_store_without_config(tmp_path: pathlib.Path) -> None:
     assert list(tmp_path.iterdir()) == []
 
 
-def test_default_signature_dir_is_under_app_data(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("platform", ["darwin", "linux"])
+def test_default_signature_dir_is_under_platform_base(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, platform: str
+) -> None:
     from marauders_map import api
 
-    monkeypatch.setenv("HOME", "/nonexistent-home-for-test")
-    monkeypatch.setenv("XDG_DATA_HOME", "/nonexistent-xdg-for-test")
-    path = api._default_signature_dir()
-    assert path.parts[-2:] == ("marauders-map", "signatures")
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+    monkeypatch.setattr(api.sys, "platform", platform)
+    if platform == "darwin":
+        base = home / "Library" / "Application Support"
+    else:
+        base = home / ".local" / "share"
+    assert api._default_signature_dir() == base / "marauders-map" / "signatures"
+
+
+def test_default_signature_dir_uses_absolute_xdg_data_home(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+) -> None:
+    from marauders_map import api
+
+    monkeypatch.setattr(api.sys, "platform", "linux")
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg"))
+    assert api._default_signature_dir() == tmp_path / "xdg" / "marauders-map" / "signatures"
+
+
+# --- Fix round 1 -----------------------------------------------------------
+
+
+def test_needs_browser_result_raises_extraction_error(server: ServerHandle) -> None:
+    # spa_shell is client-rendered: its HTTP body is not a complete page (PLAN 4.16, G101).
+    result = fetch(f"{server.base}/f/spa_shell/", Config(ssrf="allow", robots="ignore"))
+    assert result.plan.kind == "needs_browser"
+    with pytest.raises(ExtractionError) as info:
+        extract_fn(result, Schema.load(PRODUCT_SCHEMA))
+    assert "needs_browser" in str(info.value)
+    with pytest.raises(ExtractionError) as info_main:
+        main_content(result)
+    assert "needs_browser" in str(info_main.value)
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs mkfifo (Unix)")
+def test_schema_fifo_is_refused_without_blocking(tmp_path: pathlib.Path) -> None:
+    fifo = tmp_path / "schema.yaml"
+    os.mkfifo(fifo)
+    outcome: list[BaseException | str] = []
+
+    def load() -> None:
+        try:
+            Schema.load(fifo)
+        except BaseException as exc:
+            outcome.append(exc)
+        else:
+            outcome.append("loaded")
+
+    worker = threading.Thread(target=load, daemon=True)
+    worker.start()
+    worker.join(timeout=5)
+    assert not worker.is_alive(), "loading a FIFO blocked"
+    assert len(outcome) == 1
+    assert isinstance(outcome[0], SchemaError)
+
+
+def test_schema_directory_is_refused(tmp_path: pathlib.Path) -> None:
+    schema_dir = tmp_path / "schema.json"
+    schema_dir.mkdir()
+    with pytest.raises(SchemaError):
+        Schema.load(schema_dir)
+
+
+def test_extract_warnings_have_no_page_text(caplog: pytest.LogCaptureFixture) -> None:
+    schema = Schema.load(
+        {
+            "name": "product",
+            "fields": {
+                "title": {"css": "h1", "type": "str", "required": True},
+                "price": {"css": ".price", "type": "int", "default": None},
+                "tags": {"css": ".tag", "type": "list[int]"},
+            },
+        }
+    )
+    html = (
+        "<h1>Title</h1><span class='price'>PAGE-SECRET-1</span>"
+        "<span class='tag'>PAGE-SECRET-2</span><span class='tag'>7</span>"
+    )
+    caplog.set_level(logging.DEBUG)
+    data = extract_fn(html, schema, url=PAGE_URL)
+    assert data.fields == {"title": "Title", "price": None, "tags": [7]}
+    texts = [record.getMessage() for record in caplog.records]
+    assert any("price" in text for text in texts), texts
+    assert not any("PAGE-SECRET" in text for text in texts), texts
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [
+        ({"signatures": "yes"}, "signatures"),
+        ({"signatures": 1}, "signatures"),
+        ({"signature_dir": 5}, "signature_dir"),
+        ({"signature_dir": ""}, "signature_dir"),
+    ],
+)
+def test_signature_options_are_type_checked(kwargs: dict[str, object], message: str) -> None:
+    with pytest.raises(ConfigError, match=message):
+        Config(**kwargs)  # type: ignore[arg-type]
+
+
+def test_signature_dir_expands_user(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    schema = Schema.load(
+        {"name": "product", "fields": {"price": {"css": ".price", "type": "float"}}}
+    )
+    cfg = Config(signatures=True, signature_dir="~/sigs")
+    first = '<span class="price" data-testid="price-main">12.5</span>'
+    extract_fn(first, schema, url=PAGE_URL, config=cfg)
+    assert len(list((tmp_path / "sigs").glob("*.json"))) == 1
+
+
+def test_deeply_nested_schema_dict_is_schema_error() -> None:
+    nested: dict[str, object] = {}
+    for _ in range(5000):
+        nested = {"x": nested}
+    with pytest.raises(SchemaError):
+        Schema.load(nested)
+
+
+def test_schema_file_error_does_not_echo_content(tmp_path: pathlib.Path) -> None:
+    marker = "MARKER-SCHEMA-TEXT-XYZ"
+    path = tmp_path / "not_a_schema.yaml"
+    path.write_text(f"name: p\nfields: [{marker}\n", encoding="utf-8")
+    with pytest.raises(SchemaError) as info:
+        Schema.load(path)
+    assert marker not in str(info.value)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "ftp://shop.example.test/p/1",
+        "file:///etc/passwd",
+        "https://user:SECRET-PASS@shop.example.test/p/1",
+        "https://SECRET-USER@shop.example.test/p/1",
+    ],
+)
+def test_raw_html_url_must_be_plain_http(url: str) -> None:
+    with pytest.raises(FetchError) as info:
+        extract_fn(PRODUCT_HTML, Schema.load(PRODUCT_SCHEMA), url=url)
+    assert "SECRET" not in str(info.value)
+
+
+def test_raw_html_url_keeps_query_and_drops_nothing_else() -> None:
+    data = extract_fn(
+        PRODUCT_HTML, Schema.load(PRODUCT_SCHEMA), url="https://shop.example.test/p/1?ref=a#frag"
+    )
+    assert data.url == "https://shop.example.test/p/1?ref=a"
