@@ -15,13 +15,15 @@ use url::Url;
 use super::{Pause, TokioPause, fetch, fetch_with};
 use crate::config::{Config, ConfigBuilder, RobotsMode, SsrfMode};
 use crate::error::Error;
-use crate::guard::RunGuard;
 use crate::guard::pinning::{BoxFuture, Transport};
+use crate::guard::{PROXY_PINNING_WARNING, RunGuard};
 use crate::resolver::Resolver;
 use crate::runtime::block_on;
-use crate::test_support::{FakeTransport, MapResolver};
-use crate::types::{FetchPlan, SiteKind, SkipReason, StopReason};
+use crate::test_support::{FakeBody, FakeTransport, MapResolver};
+use crate::types::{FetchPlan, FetchResult, SiteKind, SkipReason, StopReason};
 use server::TestServer;
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc2822;
 
 /// Config for loopback tests: SSRF allowed, robots ignored, no per-host
 /// spacing, short retry backoff.
@@ -485,4 +487,554 @@ fn same_host_fetches_spaced_by_per_host_delay() {
     let _ = fetch(&url(&s, "/f/static/"), &cfg).unwrap();
     let _ = fetch(&url(&s, "/f/static/"), &cfg).unwrap();
     assert!(started.elapsed() >= Duration::from_millis(300));
+}
+
+// ---- Review round 1 (C1, I1 to I6, minors) ----
+
+const HTML: &[u8] = b"<html><head><title>t</title></head><body><p>hello</p></body></html>";
+
+/// Config for fake-transport tests: robots ignored, no spacing, a 120 s budget
+/// so long `Retry-After` waits are allowed.
+fn fake_cfg() -> ConfigBuilder {
+    Config::builder()
+        .robots(RobotsMode::Ignore)
+        .per_host_delay(Duration::ZERO)
+        .retry_backoff(Duration::from_millis(10))
+        .connect_timeout(Duration::from_secs(1))
+        .total_timeout(Duration::from_secs(120))
+}
+
+fn resolver_for(host: &str, addr: &str) -> Arc<dyn Resolver> {
+    Arc::new(MapResolver::default().with(host, &[addr]))
+}
+
+/// One fetch with a fresh guard over the given fake transport.
+fn run_fake(
+    cfg: Config,
+    transport: &Arc<FakeTransport>,
+    resolver: Arc<dyn Resolver>,
+    pause: &dyn Pause,
+    url: &str,
+) -> Result<FetchResult, Error> {
+    let guard = RunGuard::new(cfg, resolver, Arc::clone(transport) as Arc<dyn Transport>);
+    block_on(fetch_with(&guard, pause, &Url::parse(url).unwrap())).unwrap()
+}
+
+#[test]
+fn stop_429_text_plain_is_rate_limited() {
+    let t = Arc::new(FakeTransport::default());
+    t.reply(
+        "https://cprev.test/a",
+        429,
+        &[("Content-Type", "text/plain")],
+        b"slow down",
+    );
+    let r = run_fake(
+        fake_cfg().build().unwrap(),
+        &t,
+        resolver_for("cprev.test", "93.184.216.50"),
+        &TokioPause,
+        "https://cprev.test/a",
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            r.plan,
+            FetchPlan::StopAndReport {
+                reason: StopReason::RateLimited { .. }
+            }
+        ),
+        "plan {:?}",
+        r.plan
+    );
+    assert!(r.body.is_none());
+}
+
+type Case<'a> = (&'a str, u16, &'a [(&'a str, &'a str)]);
+
+#[test]
+fn stop_empty_body_429_403_503_retry_after() {
+    let t = Arc::new(FakeTransport::default());
+    let cases: [Case; 3] = [
+        ("https://cprev.test/429", 429, &[]),
+        ("https://cprev.test/403", 403, &[]),
+        ("https://cprev.test/503", 503, &[("Retry-After", "120")]),
+    ];
+    for (url, status, headers) in cases {
+        t.reply(url, status, headers, b"");
+        let cfg = fake_cfg().retries(0).build().unwrap();
+        let r = run_fake(
+            cfg,
+            &t,
+            resolver_for("cprev.test", "93.184.216.50"),
+            &TokioPause,
+            url,
+        )
+        .unwrap();
+        assert_eq!(r.status, status);
+        assert!(r.body.is_none(), "{url} has a body");
+        assert!(
+            matches!(r.plan, FetchPlan::StopAndReport { .. }),
+            "{url}: plan {:?}",
+            r.plan
+        );
+    }
+}
+
+#[test]
+fn stop_over_cap_403_is_forbidden_not_too_large() {
+    let t = Arc::new(FakeTransport::default());
+    t.reply_with(
+        "https://cprev.test/big",
+        403,
+        &[("Content-Type", "text/html")],
+        FakeBody::Bytes(vec![b'x'; 128 * 1024]),
+    );
+    let cfg = fake_cfg().max_body_bytes(64 * 1024).build().unwrap();
+    let r = run_fake(
+        cfg,
+        &t,
+        resolver_for("cprev.test", "93.184.216.50"),
+        &TokioPause,
+        "https://cprev.test/big",
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            r.plan,
+            FetchPlan::StopAndReport {
+                reason: StopReason::Forbidden
+            }
+        ),
+        "plan {:?}",
+        r.plan
+    );
+}
+
+#[test]
+fn stop_cf_mitigated_text_plain_is_challenge() {
+    let t = Arc::new(FakeTransport::default());
+    t.reply(
+        "https://cprev.test/cf",
+        403,
+        &[
+            ("Content-Type", "text/plain"),
+            ("cf-mitigated", "challenge"),
+        ],
+        b"challenge",
+    );
+    let r = run_fake(
+        fake_cfg().build().unwrap(),
+        &t,
+        resolver_for("cprev.test", "93.184.216.50"),
+        &TokioPause,
+        "https://cprev.test/cf",
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            r.plan,
+            FetchPlan::StopAndReport {
+                reason: StopReason::Challenge { .. }
+            }
+        ),
+        "plan {:?}",
+        r.plan
+    );
+    assert_eq!(r.kind, SiteKind::Challenge);
+}
+
+#[test]
+fn stop_body_reset_not_retried_or_propagated() {
+    let t = Arc::new(FakeTransport::default());
+    let url = "https://cprev.test/reset";
+    t.reply_with(url, 429, &[("Content-Type", "text/html")], FakeBody::Error);
+    let r = run_fake(
+        fake_cfg().retries(2).build().unwrap(),
+        &t,
+        resolver_for("cprev.test", "93.184.216.50"),
+        &TokioPause,
+        url,
+    )
+    .unwrap();
+    assert!(matches!(
+        r.plan,
+        FetchPlan::StopAndReport {
+            reason: StopReason::RateLimited { .. }
+        }
+    ));
+    assert_eq!(t.sent().len(), 1, "a 429 must not be re-requested");
+    assert!(t.body_reads().is_empty(), "a stop body is not read");
+}
+
+#[test]
+fn retry_after_http_date_parsed() {
+    let t = Arc::new(FakeTransport::default());
+    let url = "https://cprev.test/date";
+    let when = (OffsetDateTime::now_utc() + time::Duration::seconds(30))
+        .format(&Rfc2822)
+        .unwrap()
+        .replace("+0000", "GMT");
+    t.reply(url, 503, &[("Retry-After", when.as_str())], b"");
+    t.reply(url, 200, &[("Content-Type", "text/html")], HTML);
+    let pause = RecordingPause::default();
+    let r = run_fake(
+        fake_cfg().build().unwrap(),
+        &t,
+        resolver_for("cprev.test", "93.184.216.50"),
+        &pause,
+        url,
+    )
+    .unwrap();
+    assert_eq!(r.status, 200);
+    let calls = pause.calls();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert!(
+        calls[0] >= Duration::from_secs(20) && calls[0] <= Duration::from_secs(30),
+        "http-date wait {:?}",
+        calls[0]
+    );
+}
+
+#[test]
+fn retry_after_unparseable_is_capped_at_60s() {
+    let t = Arc::new(FakeTransport::default());
+    let url = "https://cprev.test/soon";
+    t.reply(url, 503, &[("Retry-After", "soon")], b"");
+    t.reply(url, 200, &[("Content-Type", "text/html")], HTML);
+    let pause = RecordingPause::default();
+    let r = run_fake(
+        fake_cfg().build().unwrap(),
+        &t,
+        resolver_for("cprev.test", "93.184.216.50"),
+        &pause,
+        url,
+    )
+    .unwrap();
+    assert_eq!(r.status, 200);
+    assert_eq!(pause.calls(), vec![Duration::from_secs(60)]);
+}
+
+#[test]
+fn retry_zero_still_respects_per_host_delay() {
+    let s = TestServer::start();
+    let cfg = live()
+        .per_host_delay(Duration::from_millis(300))
+        .build()
+        .unwrap();
+    let started = Instant::now();
+    let r = fetch(&url(&s, "/flaky503/?retry_after=0"), &cfg).unwrap();
+    assert_eq!(r.status, 200);
+    assert!(
+        started.elapsed() >= Duration::from_millis(300),
+        "retry ignored per_host_delay: {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn retry_respects_crawl_delay_after_retry_after() {
+    let t = Arc::new(FakeTransport::default());
+    t.reply(
+        "https://crawl-retry.test/robots.txt",
+        200,
+        &[],
+        b"User-agent: *\nCrawl-delay: 1\n",
+    );
+    let url = "https://crawl-retry.test/page";
+    t.reply(url, 503, &[("Retry-After", "0")], b"");
+    t.reply(url, 200, &[("Content-Type", "text/html")], HTML);
+    let cfg = Config::builder()
+        .per_host_delay(Duration::ZERO)
+        .total_timeout(Duration::from_secs(30))
+        .build()
+        .unwrap();
+    let started = Instant::now();
+    let r = run_fake(
+        cfg,
+        &t,
+        resolver_for("crawl-retry.test", "93.184.216.51"),
+        &TokioPause,
+        url,
+    )
+    .unwrap();
+    assert_eq!(r.status, 200);
+    assert!(
+        started.elapsed() >= Duration::from_secs(1),
+        "retry ignored Crawl-delay: {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn body_hang_is_bounded_by_deadline() {
+    let t = Arc::new(FakeTransport::default());
+    let url = "https://cprev.test/hang";
+    t.reply_with(url, 200, &[("Content-Type", "text/html")], FakeBody::Hang);
+    let cfg = fake_cfg()
+        .total_timeout(Duration::from_secs(1))
+        .build()
+        .unwrap();
+    let started = Instant::now();
+    let err = run_fake(
+        cfg,
+        &t,
+        resolver_for("cprev.test", "93.184.216.50"),
+        &TokioPause,
+        url,
+    )
+    .unwrap_err();
+    assert!(matches!(err, Error::Timeout(_)), "got {err:?}");
+    assert!(started.elapsed() < Duration::from_secs(3));
+}
+
+#[test]
+fn spacing_past_deadline_is_timeout_and_never_sent_with_zero_timeout() {
+    let t = Arc::new(FakeTransport::default());
+    let r = resolver_for("spacing-deadline.test", "93.184.216.52");
+    let cfg = fake_cfg()
+        .per_host_delay(Duration::from_secs(5))
+        .total_timeout(Duration::from_millis(1500))
+        .build()
+        .unwrap();
+    let guard = RunGuard::new(cfg, r, Arc::clone(&t) as Arc<dyn Transport>);
+    let first = "https://spacing-deadline.test/one";
+    let second = "https://spacing-deadline.test/two";
+    t.reply(first, 200, &[("Content-Type", "text/html")], HTML);
+    t.reply(second, 200, &[("Content-Type", "text/html")], HTML);
+    assert!(
+        block_on(fetch_with(&guard, &TokioPause, &Url::parse(first).unwrap()))
+            .unwrap()
+            .is_ok()
+    );
+    let err = block_on(fetch_with(
+        &guard,
+        &TokioPause,
+        &Url::parse(second).unwrap(),
+    ))
+    .unwrap()
+    .unwrap_err();
+    assert!(matches!(err, Error::Timeout(_)), "got {err:?}");
+    assert_eq!(t.sent().len(), 1, "the second request must not be sent");
+}
+
+#[test]
+fn same_host_redirect_not_failed_by_spacing_when_budget_remains() {
+    let s = TestServer::start();
+    let cfg = live()
+        .per_host_delay(Duration::from_millis(200))
+        .total_timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let r = fetch(&url(&s, "/redirect/3"), &cfg).unwrap();
+    assert_eq!(r.status, 200);
+}
+
+#[test]
+fn robots_fetch_cut_by_deadline_is_not_cached_as_disallow() {
+    let t = Arc::new(FakeTransport::default());
+    let robots = "https://robots-cut.test/robots.txt";
+    let page = "https://robots-cut.test/page";
+    t.reply_with(robots, 200, &[], FakeBody::Hang);
+    let cfg = Config::builder()
+        .connect_timeout(Duration::from_secs(1))
+        .total_timeout(Duration::from_secs(1))
+        .per_host_delay(Duration::ZERO)
+        .build()
+        .unwrap();
+    let guard = RunGuard::new(
+        cfg,
+        resolver_for("robots-cut.test", "93.184.216.53"),
+        Arc::clone(&t) as Arc<dyn Transport>,
+    );
+    let first = block_on(fetch_with(&guard, &TokioPause, &Url::parse(page).unwrap())).unwrap();
+    assert!(matches!(first, Err(Error::Timeout(_))), "first: {first:?}");
+    t.reply(robots, 200, &[], b"User-agent: *\n");
+    t.reply(page, 200, &[("Content-Type", "text/html")], HTML);
+    let second = block_on(fetch_with(&guard, &TokioPause, &Url::parse(page).unwrap()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(second.status, 200);
+    let robots_sends = t.sent().iter().filter(|s| s.url == robots).count();
+    assert_eq!(robots_sends, 2, "the cut robots fetch must not be cached");
+}
+
+#[test]
+fn dns_failure_is_retried_per_4_22() {
+    struct FlakyResolver {
+        calls: Mutex<usize>,
+    }
+    impl Resolver for FlakyResolver {
+        fn resolve(&self, _host: &str) -> Result<Vec<std::net::IpAddr>, Error> {
+            let mut calls = self.calls.lock().unwrap();
+            *calls += 1;
+            if *calls == 1 {
+                Err(Error::Network("transient dns failure".to_owned()))
+            } else {
+                Ok(vec!["93.184.216.54".parse().unwrap()])
+            }
+        }
+    }
+    let t = Arc::new(FakeTransport::default());
+    let url = "https://dns-flaky.test/page";
+    t.reply(url, 200, &[("Content-Type", "text/html")], HTML);
+    let resolver = Arc::new(FlakyResolver {
+        calls: Mutex::new(0),
+    });
+    let guard = RunGuard::new(
+        fake_cfg().build().unwrap(),
+        Arc::clone(&resolver) as Arc<dyn Resolver>,
+        Arc::clone(&t) as Arc<dyn Transport>,
+    );
+    let r = block_on(fetch_with(&guard, &TokioPause, &Url::parse(url).unwrap()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(r.status, 200);
+    assert_eq!(*resolver.calls.lock().unwrap(), 2);
+}
+
+#[test]
+fn redirect_body_is_never_read() {
+    let t = Arc::new(FakeTransport::default());
+    let start = "https://redir-body.test/start";
+    t.reply_with(
+        start,
+        302,
+        &[("Location", "https://redir-body.test/final")],
+        FakeBody::Error,
+    );
+    t.reply(
+        "https://redir-body.test/final",
+        200,
+        &[("Content-Type", "text/html")],
+        HTML,
+    );
+    let r = run_fake(
+        fake_cfg().build().unwrap(),
+        &t,
+        resolver_for("redir-body.test", "93.184.216.55"),
+        &TokioPause,
+        start,
+    )
+    .unwrap();
+    assert_eq!(r.status, 200);
+    assert!(
+        !t.body_reads().iter().any(|u| u == start),
+        "redirect body read"
+    );
+}
+
+#[test]
+fn skipped_body_is_never_read() {
+    let t = Arc::new(FakeTransport::default());
+    let url = "https://skip-body.test/doc.pdf";
+    t.reply_with(
+        url,
+        200,
+        &[("Content-Type", "application/pdf")],
+        FakeBody::Hang,
+    );
+    let r = run_fake(
+        fake_cfg()
+            .total_timeout(Duration::from_secs(2))
+            .build()
+            .unwrap(),
+        &t,
+        resolver_for("skip-body.test", "93.184.216.56"),
+        &TokioPause,
+        url,
+    )
+    .unwrap();
+    assert!(matches!(
+        r.plan,
+        FetchPlan::Skip {
+            reason: SkipReason::UnsupportedContent { .. }
+        }
+    ));
+    assert!(t.body_reads().is_empty());
+}
+
+#[test]
+fn credentials_in_url_and_location_are_not_sent() {
+    let t = Arc::new(FakeTransport::default());
+    t.reply(
+        "https://cred.test/start",
+        302,
+        &[("Location", "https://tester:secret@cred.test/final")],
+        b"",
+    );
+    t.reply(
+        "https://cred.test/final",
+        200,
+        &[("Content-Type", "text/html")],
+        HTML,
+    );
+    let r = run_fake(
+        fake_cfg().build().unwrap(),
+        &t,
+        resolver_for("cred.test", "93.184.216.57"),
+        &TokioPause,
+        "https://user:pw@cred.test/start",
+    )
+    .unwrap();
+    assert_eq!(r.url.username(), "");
+    assert_eq!(r.final_url.as_str(), "https://cred.test/final");
+    let sent: Vec<String> = t.sent().into_iter().map(|s| s.url).collect();
+    assert_eq!(sent, ["https://cred.test/start", "https://cred.test/final"]);
+}
+
+#[test]
+fn non_ascii_location_is_percent_encoded() {
+    let t = Arc::new(FakeTransport::default());
+    t.reply(
+        "https://nonascii.test/start",
+        302,
+        &[("Location", "/caf\u{e9}")],
+        b"",
+    );
+    t.reply(
+        "https://nonascii.test/caf%C3%A9",
+        200,
+        &[("Content-Type", "text/html")],
+        HTML,
+    );
+    let r = run_fake(
+        fake_cfg().build().unwrap(),
+        &t,
+        resolver_for("nonascii.test", "93.184.216.58"),
+        &TokioPause,
+        "https://nonascii.test/start",
+    )
+    .unwrap();
+    assert_eq!(r.status, 200);
+    assert_eq!(r.final_url.path(), "/caf%C3%A9");
+}
+
+#[test]
+fn proxy_warning_on_ssrf_refusal() {
+    let t = Arc::new(FakeTransport::default());
+    let cfg = Config::builder()
+        .robots(RobotsMode::Ignore)
+        .proxy(Some(Url::parse("http://proxy.test:3128").unwrap()))
+        .build()
+        .unwrap();
+    let r = run_fake(
+        cfg,
+        &t,
+        resolver_for("proxy-refused.test", "10.0.0.9"),
+        &TokioPause,
+        "https://proxy-refused.test/",
+    )
+    .unwrap();
+    assert!(matches!(
+        r.plan,
+        FetchPlan::StopAndReport {
+            reason: StopReason::SsrfBlocked { .. }
+        }
+    ));
+    assert!(
+        r.warnings.iter().any(|w| w == PROXY_PINNING_WARNING),
+        "{:?}",
+        r.warnings
+    );
 }

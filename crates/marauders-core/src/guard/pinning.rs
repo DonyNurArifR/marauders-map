@@ -48,18 +48,77 @@ impl RawResponse {
     /// First header value with this name, compared case-insensitively.
     #[must_use]
     pub fn header(&self, name: &str) -> Option<&str> {
-        self.headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.as_str())
+        header_of(&self.headers, name)
     }
+}
+
+/// Status and headers of a response, with its body still unread (I5). The
+/// caller decides from these whether the body is needed at all.
+pub struct Head {
+    pub status: u16,
+    /// Header name (lowercase) and value, in arrival order.
+    pub headers: Vec<(String, String)>,
+    pub body: Box<dyn BodySource>,
+}
+
+impl Head {
+    /// First header value with this name, compared case-insensitively.
+    #[must_use]
+    pub fn header(&self, name: &str) -> Option<&str> {
+        header_of(&self.headers, name)
+    }
+}
+
+/// A response body read one chunk at a time.
+pub trait BodySource: Send {
+    /// The next chunk, or `None` at the end of the body.
+    fn next_chunk(&mut self) -> BoxFuture<'_, Result<Option<Vec<u8>>, Error>>;
+}
+
+fn header_of<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+}
+
+/// Reads the body of `head` up to `max_bytes` (decoded bytes). Stops reading
+/// at the cap and sets `truncated`; never reads past it.
+///
+/// # Errors
+/// The first error from the body stream.
+pub(crate) async fn read_capped(head: Head, max_bytes: u64) -> Result<RawResponse, Error> {
+    let Head {
+        status,
+        headers,
+        mut body,
+    } = head;
+    let cap = usize::try_from(max_bytes).unwrap_or(usize::MAX);
+    let mut out = Vec::new();
+    let mut truncated = false;
+    while let Some(chunk) = body.next_chunk().await? {
+        let room = cap.saturating_sub(out.len());
+        if chunk.len() > room {
+            out.extend_from_slice(&chunk[..room]);
+            truncated = true;
+            break;
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(RawResponse {
+        status,
+        headers,
+        body: out,
+        truncated,
+    })
 }
 
 /// Sends requests. Production uses [`ReqwestTransport`]; tests inject canned
 /// responses (4.9.5).
 pub trait Transport: Send + Sync {
-    /// Sends one GET without following redirects.
-    fn get(&self, req: GetRequest) -> BoxFuture<'_, Result<RawResponse, Error>>;
+    /// Sends one GET without following redirects. Returns when the status and
+    /// headers have arrived; the body is read separately.
+    fn get(&self, req: GetRequest) -> BoxFuture<'_, Result<Head, Error>>;
 
     /// Records the validated addresses for `host`. The guard calls this right
     /// before the request to that host is sent.
@@ -236,11 +295,45 @@ fn map_err(e: &reqwest::Error, timeout: Duration) -> Error {
     }
 }
 
+/// Header bytes as text. Bytes outside printable ASCII are percent-encoded
+/// (I-round1 minor: a non-ASCII `Location` is encoded, never dropped).
+fn header_text(value: &reqwest::header::HeaderValue) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(value.len());
+    for &b in value.as_bytes() {
+        if b.is_ascii() && !b.is_ascii_control() {
+            out.push(char::from(b));
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+/// The body of a reqwest response, read on demand.
+struct ReqwestBody {
+    resp: reqwest::Response,
+    timeout: Duration,
+}
+
+impl BodySource for ReqwestBody {
+    fn next_chunk(&mut self) -> BoxFuture<'_, Result<Option<Vec<u8>>, Error>> {
+        Box::pin(async move {
+            let chunk = self
+                .resp
+                .chunk()
+                .await
+                .map_err(|e| map_err(&e, self.timeout))?;
+            Ok(chunk.map(|c| c.to_vec()))
+        })
+    }
+}
+
 impl Transport for ReqwestTransport {
-    fn get(&self, req: GetRequest) -> BoxFuture<'_, Result<RawResponse, Error>> {
+    fn get(&self, req: GetRequest) -> BoxFuture<'_, Result<Head, Error>> {
         Box::pin(async move {
             let timeout = req.timeout;
-            let mut resp = self
+            let resp = self
                 .client
                 .get(req.url.as_str())
                 .header(reqwest::header::ACCEPT, req.accept.as_str())
@@ -252,31 +345,12 @@ impl Transport for ReqwestTransport {
             let headers = resp
                 .headers()
                 .iter()
-                .filter_map(|(k, v)| {
-                    v.to_str()
-                        .ok()
-                        .map(|v| (k.as_str().to_ascii_lowercase(), v.to_owned()))
-                })
+                .map(|(k, v)| (k.as_str().to_ascii_lowercase(), header_text(v)))
                 .collect();
-            let mut body = Vec::new();
-            let mut truncated = false;
-            while let Some(chunk) = resp.chunk().await.map_err(|e| map_err(&e, timeout))? {
-                let used = u64::try_from(body.len()).unwrap_or(u64::MAX);
-                let room = req.max_body_bytes.saturating_sub(used);
-                let chunk_len = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
-                if chunk_len > room {
-                    let take = usize::try_from(room).unwrap_or(0);
-                    body.extend_from_slice(&chunk[..take]);
-                    truncated = true;
-                    break;
-                }
-                body.extend_from_slice(&chunk);
-            }
-            Ok(RawResponse {
+            Ok(Head {
                 status,
                 headers,
-                body,
-                truncated,
+                body: Box::new(ReqwestBody { resp, timeout }),
             })
         })
     }
@@ -297,9 +371,16 @@ mod tests {
 
     use url::Url;
 
-    use super::{GetRequest, ReqwestTransport, Transport};
+    use super::{GetRequest, RawResponse, ReqwestTransport, Transport, read_capped};
     use crate::config::Config;
+    use crate::error::Error;
     use crate::runtime::block_on;
+
+    async fn get_raw(t: &ReqwestTransport, req: GetRequest) -> Result<RawResponse, Error> {
+        let max = req.max_body_bytes;
+        let head = t.get(req).await?;
+        read_capped(head, max).await
+    }
 
     /// Serves one canned response per accepted connection, on 127.0.0.1.
     fn serve(responses: Vec<Vec<u8>>) -> u16 {
@@ -342,13 +423,19 @@ mod tests {
     }
 
     #[test]
+    fn non_ascii_header_bytes_are_percent_encoded() {
+        let value = reqwest::header::HeaderValue::from_bytes(b"/caf\xC3\xA9").unwrap();
+        assert_eq!(super::header_text(&value), "/caf%C3%A9");
+    }
+
+    #[test]
     fn reqwest_transport_does_not_follow_redirects() {
         let port = serve(vec![
             b"HTTP/1.1 302 Found\r\nLocation: http://elsewhere.test/robots.txt\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
         ]);
         let transport = pinned_transport("pinned.test", "127.0.0.1");
         let url = format!("http://pinned.test:{port}/robots.txt");
-        let resp = block_on(transport.get(get_req(&url, 1024)))
+        let resp = block_on(get_raw(&transport, get_req(&url, 1024)))
             .unwrap()
             .unwrap();
         assert_eq!(resp.status, 302);
@@ -370,7 +457,7 @@ mod tests {
         let port = serve(vec![resp]);
         let transport = pinned_transport("capped.test", "127.0.0.1");
         let url = format!("http://capped.test:{port}/");
-        let got = block_on(transport.get(get_req(&url, 500 * 1024)))
+        let got = block_on(get_raw(&transport, get_req(&url, 500 * 1024)))
             .unwrap()
             .unwrap();
         assert_eq!(got.status, 200);
@@ -381,7 +468,11 @@ mod tests {
     #[test]
     fn reqwest_unpinned_host_is_refused_in_block_mode() {
         let transport = ReqwestTransport::new(&Config::default()).unwrap();
-        let result = block_on(transport.get(get_req("http://unpinned.test:9/", 1024))).unwrap();
+        let result = block_on(get_raw(
+            &transport,
+            get_req("http://unpinned.test:9/", 1024),
+        ))
+        .unwrap();
         assert!(matches!(result, Err(crate::error::Error::Network(_))));
     }
 
@@ -392,7 +483,7 @@ mod tests {
         ]);
         let transport = pinned_transport("pinned.test", "127.0.0.1");
         let url = format!("http://pinned.test:{port}/");
-        let got = block_on(transport.get(get_req(&url, 1024)))
+        let got = block_on(get_raw(&transport, get_req(&url, 1024)))
             .unwrap()
             .unwrap();
         assert_eq!(got.body, b"ok");
@@ -409,9 +500,16 @@ mod proxy_tests {
 
     use url::Url;
 
-    use super::{GetRequest, ReqwestTransport, Transport, tls_config};
+    use super::{GetRequest, RawResponse, ReqwestTransport, Transport, read_capped, tls_config};
     use crate::config::Config;
+    use crate::error::Error;
     use crate::runtime::block_on;
+
+    async fn get_raw(t: &ReqwestTransport, req: GetRequest) -> Result<RawResponse, Error> {
+        let max = req.max_body_bytes;
+        let head = t.get(req).await?;
+        read_capped(head, max).await
+    }
 
     fn get_req(url: &str) -> GetRequest {
         GetRequest {
@@ -534,7 +632,7 @@ mod proxy_tests {
         let transport = ReqwestTransport::new(&cfg).unwrap();
         // The target name is never pinned and never resolved by us: the
         // request goes to the proxy, which is the only host we may resolve.
-        let got = block_on(transport.get(get_req("http://target.test/x")))
+        let got = block_on(get_raw(&transport, get_req("http://target.test/x")))
             .unwrap()
             .unwrap();
         assert_eq!(got.body, b"via-proxy");
@@ -553,9 +651,12 @@ mod proxy_tests {
         let transport = ReqwestTransport::new(&cfg).unwrap();
         // With a SOCKS5 proxy the client resolves the target itself, so the pin applies.
         transport.pin("pinned.test", &[Ipv4Addr::LOCALHOST.into()]);
-        let got = block_on(transport.get(get_req(&format!("http://pinned.test:{http_port}/"))))
-            .unwrap()
-            .unwrap();
+        let got = block_on(get_raw(
+            &transport,
+            get_req(&format!("http://pinned.test:{http_port}/")),
+        ))
+        .unwrap()
+        .unwrap();
         assert_eq!(got.body, b"socks-ok");
         let (atyp, addr, port) = seen.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(atyp, 1, "target must be sent as the pinned IPv4 address");
@@ -570,7 +671,7 @@ mod proxy_tests {
             .build()
             .unwrap();
         let transport = ReqwestTransport::new(&cfg).unwrap();
-        let result = block_on(transport.get(get_req("http://unpinned.test:9/"))).unwrap();
+        let result = block_on(get_raw(&transport, get_req("http://unpinned.test:9/"))).unwrap();
         assert!(matches!(result, Err(crate::error::Error::Network(_))));
     }
 }

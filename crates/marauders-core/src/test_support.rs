@@ -2,10 +2,10 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::error::Error;
-use crate::guard::pinning::{BoxFuture, GetRequest, RawResponse, Transport};
+use crate::guard::pinning::{BodySource, BoxFuture, GetRequest, Head, Transport};
 use crate::resolver::Resolver;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -41,13 +41,32 @@ impl Resolver for MapResolver {
     }
 }
 
+/// What a fake response body does when read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FakeBody {
+    /// One chunk with these bytes, then the end.
+    Bytes(Vec<u8>),
+    /// The first read fails with a network error (a reset mid-body).
+    Error,
+    /// The first read never completes.
+    Hang,
+}
+
+struct Reply {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: FakeBody,
+}
+
 /// Transport that replays queued replies per URL and records every send.
-/// Sends to a URL with no queued reply fail with `Network`.
+/// Sends to a URL with no queued reply fail with `Network`. Records which
+/// URLs had a body read, so tests can check that skipped bodies are untouched.
 #[derive(Default)]
 pub struct FakeTransport {
-    replies: Mutex<HashMap<String, VecDeque<Result<RawResponse, ()>>>>,
+    replies: Mutex<HashMap<String, VecDeque<Result<Reply, ()>>>>,
     sent: Mutex<Vec<Sent>>,
     pins: Mutex<Vec<(String, Vec<IpAddr>)>>,
+    reads: Arc<Mutex<Vec<String>>>,
 }
 
 /// One request as the transport saw it, with the pin for its host at send time.
@@ -57,22 +76,46 @@ pub struct Sent {
     pub pinned: Option<Vec<IpAddr>>,
 }
 
+struct FakeStream {
+    url: String,
+    body: Option<FakeBody>,
+    reads: Arc<Mutex<Vec<String>>>,
+}
+
+impl BodySource for FakeStream {
+    fn next_chunk(&mut self) -> BoxFuture<'_, Result<Option<Vec<u8>>, Error>> {
+        Box::pin(async move {
+            lock(&self.reads).push(self.url.clone());
+            match self.body.take() {
+                None => Ok(None),
+                Some(FakeBody::Bytes(bytes)) => Ok((!bytes.is_empty()).then_some(bytes)),
+                Some(FakeBody::Error) => Err(Error::Network("fake body reset".to_owned())),
+                Some(FakeBody::Hang) => std::future::pending().await,
+            }
+        })
+    }
+}
+
 impl FakeTransport {
-    /// Queues a reply for the next send to `url`.
+    /// Queues a reply with a plain body for the next send to `url`.
     pub fn reply(&self, url: &str, status: u16, headers: &[(&str, &str)], body: &[u8]) {
-        let resp = RawResponse {
+        self.reply_with(url, status, headers, FakeBody::Bytes(body.to_vec()));
+    }
+
+    /// Queues a reply whose body behaves as `body` when read.
+    pub fn reply_with(&self, url: &str, status: u16, headers: &[(&str, &str)], body: FakeBody) {
+        let reply = Reply {
             status,
             headers: headers
                 .iter()
                 .map(|(k, v)| ((*k).to_ascii_lowercase(), (*v).to_owned()))
                 .collect(),
-            body: body.to_vec(),
-            truncated: false,
+            body,
         };
         lock(&self.replies)
             .entry(url.to_owned())
             .or_default()
-            .push_back(Ok(resp));
+            .push_back(Ok(reply));
     }
 
     /// Queues a network failure for the next send to `url`.
@@ -91,10 +134,15 @@ impl FakeTransport {
     pub fn pins(&self) -> Vec<(String, Vec<IpAddr>)> {
         lock(&self.pins).clone()
     }
+
+    /// URLs whose body was read at least once.
+    pub fn body_reads(&self) -> Vec<String> {
+        lock(&self.reads).clone()
+    }
 }
 
 impl Transport for FakeTransport {
-    fn get(&self, req: GetRequest) -> BoxFuture<'_, Result<RawResponse, Error>> {
+    fn get(&self, req: GetRequest) -> BoxFuture<'_, Result<Head, Error>> {
         Box::pin(async move {
             let url = req.url.to_string();
             let pinned = req.url.host_str().and_then(|h| {
@@ -112,7 +160,15 @@ impl Transport for FakeTransport {
                 .get_mut(&url)
                 .and_then(VecDeque::pop_front);
             match next {
-                Some(Ok(resp)) => Ok(resp),
+                Some(Ok(reply)) => Ok(Head {
+                    status: reply.status,
+                    headers: reply.headers,
+                    body: Box::new(FakeStream {
+                        url,
+                        body: Some(reply.body),
+                        reads: Arc::clone(&self.reads),
+                    }),
+                }),
                 Some(Err(())) => Err(Error::Network("fake network failure".to_owned())),
                 None => Err(Error::Network(format!("no fake reply for {url}"))),
             }

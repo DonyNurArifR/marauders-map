@@ -23,7 +23,9 @@ use crate::resolver::{Resolver, SystemResolver};
 use crate::runtime;
 use crate::types::StopReason;
 
-pub use pinning::{BoxFuture, GetRequest, RawResponse, ReqwestTransport, Transport};
+pub use pinning::{
+    BodySource, BoxFuture, GetRequest, Head, RawResponse, ReqwestTransport, Transport,
+};
 
 /// Warning on every result when an HTTP or HTTPS proxy is set and the guard is
 /// on: the proxy connects, so the address cannot be pinned (4.9.4).
@@ -157,6 +159,10 @@ impl RunGuard {
             )));
         }
         let mut warnings = self.cfg.policy_warnings();
+        // 4.9.4: every result carries this, including SSRF refusals.
+        if self.cfg.ssrf == SsrfMode::Block && !pinning::proxy_pins(&self.cfg) {
+            warnings.push(PROXY_PINNING_WARNING.to_owned());
+        }
         let addrs = match self.admit(url).await? {
             Admission::Refused(addr) => {
                 return Ok(Decision {
@@ -169,9 +175,6 @@ impl RunGuard {
             }
             Admission::Passed(addrs) => addrs,
         };
-        if self.cfg.ssrf == SsrfMode::Block && !pinning::proxy_pins(&self.cfg) {
-            warnings.push(PROXY_PINNING_WARNING.to_owned());
-        }
         let mut crawl_delay = None;
         if self.cfg.robots == RobotsMode::Respect {
             let rules = self.robots_for(url).await;

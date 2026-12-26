@@ -5,24 +5,35 @@
 //! jar and robots cache, and drops them when the call ends (4.4.3).
 //! [`fetch_with`] is the internal form that takes a guard, so crawl can share
 //! one client, jar and robots cache across many URLs.
+//!
+//! Order per hop (review round 1): send, then decide from the status and
+//! headers alone whether the response is a stop (403, 429, 5xx, or a challenge
+//! header). A stop is never read further: no content-type, size or emptiness
+//! check applies, and its body is not read. A redirect body is never read.
+//! Other responses are checked for media type, then the body is read to the
+//! cap, then analysis runs on the blocking pool.
 
 mod decode;
 #[cfg(test)]
 mod tests;
 
 use std::collections::hash_map::RandomState;
+use std::fmt::Write as _;
 use std::hash::{BuildHasher, Hasher};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use time::OffsetDateTime;
+use time::format_description::well_known::Rfc2822;
+use tokio::time::Instant;
+use tracing::Instrument;
 use url::Url;
 
 use crate::classify::classify;
 use crate::config::Config;
 use crate::error::Error;
-use crate::guard::pinning::{BoxFuture, GetRequest, RawResponse};
-use crate::guard::{RunGuard, effective_delay};
-use crate::limits;
+use crate::guard::pinning::{BoxFuture, GetRequest, Head, read_capped};
+use crate::guard::{Decision, RunGuard, effective_delay};
+use crate::limits::{self, HostSlot};
 use crate::measure::measure;
 use crate::normalize::normalize;
 use crate::plan::plan;
@@ -33,7 +44,8 @@ use crate::types::{FetchPlan, FetchResult, ResponseParts, SiteKind, SkipReason, 
 const SUPPORTED_MEDIA: [&str; 3] = ["text/html", "application/xhtml+xml", "application/json"];
 /// Warning when a response has no `Content-Type` (4.5 step 6, G49).
 const MISSING_CONTENT_TYPE: &str = "missing content-type assumed text/html";
-/// Largest wait taken from `Retry-After` (4.22).
+/// Largest wait taken from `Retry-After` (4.22). Also used for a `Retry-After`
+/// that cannot be parsed.
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
 
 /// Waits between attempts and before per-host spacing. Production uses
@@ -48,6 +60,48 @@ pub(crate) struct TokioPause;
 impl Pause for TokioPause {
     fn pause(&self, d: Duration) -> BoxFuture<'_, ()> {
         Box::pin(tokio::time::sleep(d))
+    }
+}
+
+/// A redirect hop kept for stop reporting: its URL, status and headers.
+type Hop = (Url, u16, Vec<(String, String)>);
+
+/// The one deadline of a fetch call: `total_timeout` from its start. It bounds
+/// the slot wait, spacing, DNS, robots, every hop, retries and body reads
+/// (I3).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Deadline {
+    at: Instant,
+    total: Duration,
+}
+
+impl Deadline {
+    pub(crate) fn new(total: Duration) -> Self {
+        Self {
+            at: Instant::now() + total,
+            total,
+        }
+    }
+
+    pub(crate) fn at(self) -> Instant {
+        self.at
+    }
+
+    pub(crate) fn remaining(self) -> Duration {
+        self.at.saturating_duration_since(Instant::now())
+    }
+
+    /// The error for a passed deadline.
+    pub(crate) fn expired(self) -> Error {
+        Error::Timeout(self.total)
+    }
+
+    /// `true` if a wait of `delay` still leaves `connect` for the next attempt
+    /// (4.22, G98).
+    fn allows_sleep(self, delay: Duration, connect: Duration) -> bool {
+        self.remaining()
+            .checked_sub(delay)
+            .is_some_and(|left| left >= connect)
     }
 }
 
@@ -81,7 +135,8 @@ pub(crate) fn log_run_warnings(cfg: &Config) {
     }
 }
 
-/// Internal form: the pipeline for one URL with a shared guard (4.5).
+/// Internal form: the pipeline for one URL with a shared guard (4.5). One
+/// deadline covers the whole call; one span covers the request.
 ///
 /// # Errors
 /// As [`fetch`], except config validation, which the caller does.
@@ -90,126 +145,275 @@ pub(crate) async fn fetch_with(
     pause: &dyn Pause,
     url: &Url,
 ) -> Result<FetchResult, Error> {
+    let deadline = Deadline::new(guard.cfg.total_timeout);
     let started = Instant::now();
-    let request_url = normalize(url.as_str())?;
+    let span = tracing::debug_span!(
+        "request",
+        url = %redact(url),
+        status = tracing::field::Empty,
+        kind = tracing::field::Empty,
+        plan = tracing::field::Empty,
+        elapsed_ms = tracing::field::Empty,
+    );
+    let run = fetch_inner(guard, pause, url, deadline).instrument(span.clone());
+    let result = match tokio::time::timeout_at(deadline.at(), run).await {
+        Ok(found) => found,
+        Err(_) => Err(deadline.expired()),
+    };
+    if let Ok(found) = &result {
+        span.record("status", found.status);
+        span.record("kind", tracing::field::debug(&found.kind));
+        span.record("plan", tracing::field::debug(&found.plan));
+    }
+    span.record(
+        "elapsed_ms",
+        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+    );
+    result
+}
+
+async fn fetch_inner(
+    guard: &RunGuard,
+    pause: &dyn Pause,
+    url: &Url,
+    deadline: Deadline,
+) -> Result<FetchResult, Error> {
+    let cfg = &guard.cfg;
+    let mut request_url = normalize(url.as_str())?;
+    strip_credentials(&mut request_url);
     require_http(&request_url)?;
-    let max_redirects = guard.cfg.max_redirects;
     let mut warnings: Vec<String> = Vec::new();
     let mut current = request_url.clone();
     let mut redirects: u8 = 0;
-    // The last redirect response and the URL that produced it, kept so a
-    // stop on a later hop reports what was received.
-    let mut previous: Option<(Url, RawResponse)> = None;
+    // The last redirect hop: its URL, status and headers, for stops on a later hop.
+    let mut previous: Option<Hop> = None;
     loop {
-        let slot = limits::acquire(&current, guard.cfg.per_host_concurrency).await?;
-        let decision = guard.check(&current).await?;
+        let slot = limits::acquire(&current, cfg.per_host_concurrency).await?;
+        let decision = check_with_retries(guard, pause, &current, deadline).await?;
         merge(&mut warnings, decision.warnings);
         if let Some(reason) = decision.stop {
-            let (final_url, status, headers) = match previous {
-                Some((from, resp)) => (from, resp.status, resp.headers),
-                None => (current.clone(), 0, Vec::new()),
-            };
+            let (final_url, status, headers) = previous
+                .take()
+                .unwrap_or_else(|| (current.clone(), 0, Vec::new()));
             return Ok(stop_result(
-                request_url,
-                final_url,
+                &request_url,
+                &final_url,
                 status,
                 headers,
                 reason,
                 warnings,
             ));
         }
-        slot.space(effective_delay(
-            guard.cfg.per_host_delay,
-            decision.crawl_delay,
-        ))
-        .await;
-        let resp = send_with_retries(guard, pause, &current, started).await?;
-        if let Some(location) = redirect_location(&resp) {
-            if redirects >= max_redirects {
+        let delay = effective_delay(cfg.per_host_delay, decision.crawl_delay);
+        slot.space(delay, deadline).await?;
+        let head = send_with_retries(guard, pause, &slot, &current, deadline, delay).await?;
+        if is_stop(&current, &head) {
+            return stop_response(&request_url, &current, head, warnings, cfg.max_dom_nodes).await;
+        }
+        if let Some(location) = redirect_location(&head) {
+            // A redirect body is never read (I5).
+            let Head {
+                status,
+                headers,
+                body,
+            } = head;
+            drop(body);
+            if redirects >= cfg.max_redirects {
                 return Ok(stop_result(
-                    request_url,
-                    current,
-                    resp.status,
-                    resp.headers,
+                    &request_url,
+                    &current,
+                    status,
+                    headers,
                     StopReason::RedirectLimit,
                     warnings,
                 ));
             }
             let joined = current
-                .join(location)
+                .join(&location)
                 .map_err(|e| Error::InvalidUrl(e.to_string()))?;
-            let next = normalize(joined.as_str())?;
+            let mut next = normalize(joined.as_str())?;
+            // Credentials in a Location are never sent (review round 1).
+            strip_credentials(&mut next);
             require_http(&next)?;
             redirects += 1;
-            previous = Some((current.clone(), resp));
+            previous = Some((current.clone(), status, headers));
             current = next;
             continue;
         }
-        let result = finish(guard, &request_url, &current, resp, warnings);
-        tracing::debug!(
-            url = %redact(&current),
-            elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-            "fetched"
-        );
-        return result;
+        return page_response(&request_url, &current, head, warnings, cfg).await;
     }
 }
 
-/// Steps 6 to 10 minus the cache: content type, body, decode, measure,
-/// classify and plan (4.5).
-fn finish(
-    guard: &RunGuard,
-    request_url: &Url,
-    final_url: &Url,
-    resp: RawResponse,
-    mut warnings: Vec<String>,
-) -> Result<FetchResult, Error> {
-    let cfg = &guard.cfg;
-    let content_type = resp.header("content-type").map(str::to_owned);
-    let media = if let Some(value) = content_type.as_deref() {
-        decode::media_type(value)
-    } else {
-        merge(&mut warnings, [MISSING_CONTENT_TYPE.to_owned()]);
-        "text/html".to_owned()
+/// Stop test from the status and headers alone (review round 1, C1): 403, 429,
+/// any 5xx, or a challenge header. Decided before any body is read.
+fn is_stop(url: &Url, head: &Head) -> bool {
+    if matches!(head.status, 403 | 429 | 500..=599) {
+        return true;
+    }
+    let parts = ResponseParts {
+        url,
+        status: head.status,
+        headers: &head.headers,
+        body_text: "",
+        content_type: None,
     };
+    let signals = measure(&parts);
+    crate::challenge::detect(&parts, &signals).is_some()
+}
+
+/// A stop response: its body is not read, and it is classified with empty text.
+async fn stop_response(
+    request_url: &Url,
+    current: &Url,
+    head: Head,
+    mut warnings: Vec<String>,
+    max_dom_nodes: u32,
+) -> Result<FetchResult, Error> {
+    let Head {
+        status,
+        headers,
+        body,
+    } = head;
+    drop(body);
+    let content_type = header_of(&headers, "content-type").map(str::to_owned);
+    let media = media_for(content_type.as_deref(), &mut warnings);
+    let page = Page {
+        url: current.clone(),
+        status,
+        headers: headers.clone(),
+        content_type,
+        media,
+        body: Vec::new(),
+        max_dom_nodes,
+    };
+    let outcome = analyze_blocking(page).await?;
+    Ok(finish(
+        request_url,
+        current,
+        status,
+        headers,
+        outcome,
+        warnings,
+    ))
+}
+
+/// A response that is read as a page: media type, then body to the cap, then
+/// analysis (4.5 steps 6 to 9).
+async fn page_response(
+    request_url: &Url,
+    current: &Url,
+    head: Head,
+    mut warnings: Vec<String>,
+    cfg: &Config,
+) -> Result<FetchResult, Error> {
+    let status = head.status;
+    let headers = head.headers.clone();
+    let content_type = head.header("content-type").map(str::to_owned);
+    let media = media_for(content_type.as_deref(), &mut warnings);
     if !SUPPORTED_MEDIA.contains(&media.as_str()) {
-        return Ok(no_body_result(
-            request_url,
-            final_url,
-            &resp,
-            SiteKind::UnsupportedContent,
-            FetchPlan::Skip {
+        let outcome = Outcome {
+            kind: SiteKind::UnsupportedContent,
+            plan: FetchPlan::Skip {
                 reason: SkipReason::UnsupportedContent { media_type: media },
             },
+            body: None,
+            warnings: Vec::new(),
+        };
+        return Ok(finish(
+            request_url,
+            current,
+            status,
+            headers,
+            outcome,
             warnings,
         ));
     }
+    let resp = read_capped(head, cfg.max_body_bytes).await?;
     if resp.truncated {
         return Err(Error::BodyTooLarge(cfg.max_body_bytes));
     }
     if resp.body.is_empty() {
-        return Ok(no_body_result(
-            request_url,
-            final_url,
-            &resp,
-            SiteKind::Unknown,
-            FetchPlan::Skip {
+        let outcome = Outcome {
+            kind: SiteKind::Unknown,
+            plan: FetchPlan::Skip {
                 reason: SkipReason::EmptyBody,
             },
+            body: None,
+            warnings: Vec::new(),
+        };
+        return Ok(finish(
+            request_url,
+            current,
+            status,
+            headers,
+            outcome,
             warnings,
         ));
     }
-    let decoded = decode::decode(&resp.body, content_type.as_deref());
+    let page = Page {
+        url: current.clone(),
+        status,
+        headers: headers.clone(),
+        content_type,
+        media,
+        body: resp.body,
+        max_dom_nodes: cfg.max_dom_nodes,
+    };
+    let outcome = analyze_blocking(page).await?;
+    Ok(finish(
+        request_url,
+        current,
+        status,
+        headers,
+        outcome,
+        warnings,
+    ))
+}
+
+/// Media type for the response, adding the missing-type warning (4.5 step 6).
+fn media_for(content_type: Option<&str>, warnings: &mut Vec<String>) -> String {
+    if let Some(value) = content_type {
+        decode::media_type(value)
+    } else {
+        merge(warnings, [MISSING_CONTENT_TYPE.to_owned()]);
+        "text/html".to_owned()
+    }
+}
+
+/// What the page analysis needs, owned so it can move to the blocking pool.
+struct Page {
+    url: Url,
+    status: u16,
+    headers: Vec<(String, String)>,
+    content_type: Option<String>,
+    media: String,
+    body: Vec<u8>,
+    max_dom_nodes: u32,
+}
+
+/// Result of analysis: kind, plan and the body when it is kept.
+struct Outcome {
+    kind: SiteKind,
+    plan: FetchPlan,
+    body: Option<String>,
+    warnings: Vec<String>,
+}
+
+/// Steps 8 and 9 (4.5): decode, measure, classify, plan. Runs on the blocking
+/// pool (I6).
+fn analyze(page: &Page) -> Result<Outcome, Error> {
+    let mut warnings = Vec::new();
+    let decoded = decode::decode(&page.body, page.content_type.as_deref());
     merge(&mut warnings, decoded.warnings);
     let parts = ResponseParts {
-        url: final_url,
-        status: resp.status,
-        headers: &resp.headers,
+        url: &page.url,
+        status: page.status,
+        headers: &page.headers,
         body_text: &decoded.text,
-        content_type: Some(&media),
+        content_type: Some(&page.media),
     };
     let signals = measure(&parts);
-    let limit = usize::try_from(cfg.max_dom_nodes).unwrap_or(usize::MAX);
+    let limit = usize::try_from(page.max_dom_nodes).unwrap_or(usize::MAX);
     if signals.dom_nodes > limit {
         return Err(Error::Extraction(format!(
             "document has {} elements, limit is {limit}",
@@ -222,38 +426,37 @@ fn finish(
         FetchPlan::Skip { .. } | FetchPlan::StopAndReport { .. } => None,
         FetchPlan::UseHttp | FetchPlan::NeedsBrowser { .. } => Some(decoded.text),
     };
-    Ok(FetchResult {
-        url: request_url.clone(),
-        final_url: final_url.clone(),
-        status: resp.status,
-        headers: resp.headers,
-        body,
+    Ok(Outcome {
         kind,
         plan: page_plan,
-        fetched_at: OffsetDateTime::now_utc(),
-        from_cache: false,
+        body,
         warnings,
     })
 }
 
-/// Result for a response that is not read as a page: status and headers are
-/// kept, the body is `None`.
-fn no_body_result(
+async fn analyze_blocking(page: Page) -> Result<Outcome, Error> {
+    tokio::task::spawn_blocking(move || analyze(&page))
+        .await
+        .map_err(|e| Error::Internal(format!("analysis task failed: {e}")))?
+}
+
+fn finish(
     request_url: &Url,
     final_url: &Url,
-    resp: &RawResponse,
-    kind: SiteKind,
-    plan: FetchPlan,
-    warnings: Vec<String>,
+    status: u16,
+    headers: Vec<(String, String)>,
+    outcome: Outcome,
+    mut warnings: Vec<String>,
 ) -> FetchResult {
+    merge(&mut warnings, outcome.warnings);
     FetchResult {
         url: request_url.clone(),
         final_url: final_url.clone(),
-        status: resp.status,
-        headers: resp.headers.clone(),
-        body: None,
-        kind,
-        plan,
+        status,
+        headers,
+        body: outcome.body,
+        kind: outcome.kind,
+        plan: outcome.plan,
         fetched_at: OffsetDateTime::now_utc(),
         from_cache: false,
         warnings,
@@ -263,16 +466,16 @@ fn no_body_result(
 /// Result for a stop before classification. The kind is `Unknown`: no rule
 /// ran for these stops.
 fn stop_result(
-    request_url: Url,
-    final_url: Url,
+    request_url: &Url,
+    final_url: &Url,
     status: u16,
     headers: Vec<(String, String)>,
     reason: StopReason,
     warnings: Vec<String>,
 ) -> FetchResult {
     FetchResult {
-        url: request_url,
-        final_url,
+        url: request_url.clone(),
+        final_url: final_url.clone(),
         status,
         headers,
         body: None,
@@ -284,19 +487,55 @@ fn stop_result(
     }
 }
 
-/// Sends one hop, retrying per 4.22. Retries stay within `total_timeout`,
-/// counted from `started`, and sleep through `pause`.
-async fn send_with_retries(
+/// Runs the SSRF and robots check, retrying a transient DNS failure per 4.22.
+/// A refusal is a stop, not an error, so it is never retried.
+async fn check_with_retries(
     guard: &RunGuard,
     pause: &dyn Pause,
     url: &Url,
-    started: Instant,
-) -> Result<RawResponse, Error> {
+    deadline: Deadline,
+) -> Result<Decision, Error> {
     let cfg = &guard.cfg;
-    let attempts_allowed = 1 + u32::from(cfg.retries);
+    let allowed = 1 + u32::from(cfg.retries);
     let mut attempt: u32 = 1;
     loop {
-        let remaining = cfg.total_timeout.saturating_sub(started.elapsed());
+        match guard.check(url).await {
+            Err(e @ Error::Network(_)) if attempt < allowed => {
+                let delay = backoff(cfg.retry_backoff, attempt);
+                if !deadline.allows_sleep(delay, cfg.connect_timeout) {
+                    return Err(e);
+                }
+                tracing::debug!(attempt, "dns lookup failed; retrying");
+                pause.pause(delay).await;
+                attempt += 1;
+            }
+            other => return other,
+        }
+    }
+}
+
+/// Sends one hop, retrying per 4.22. Each attempt is sent only with a
+/// non-zero remaining budget. Every retry waits its backoff or `Retry-After`,
+/// then the host spacing again, so `per_host_delay` and `Crawl-delay` still apply.
+/// A retry that would not leave `connect_timeout` returns the last response or
+/// error, as 4.22 says. Retries are decided from the status before any body is
+/// read.
+async fn send_with_retries(
+    guard: &RunGuard,
+    pause: &dyn Pause,
+    slot: &HostSlot,
+    url: &Url,
+    deadline: Deadline,
+    spacing: Duration,
+) -> Result<Head, Error> {
+    let cfg = &guard.cfg;
+    let allowed = 1 + u32::from(cfg.retries);
+    let mut attempt: u32 = 1;
+    loop {
+        let remaining = deadline.remaining();
+        if remaining.is_zero() {
+            return Err(deadline.expired());
+        }
         let outcome = guard
             .transport
             .get(GetRequest {
@@ -307,42 +546,48 @@ async fn send_with_retries(
             })
             .await;
         let delay = match &outcome {
-            Ok(resp) if is_retryable_status(resp.status) => {
-                retry_after(resp).unwrap_or_else(|| backoff(cfg.retry_backoff, attempt))
-            }
+            Ok(head) if is_retryable_status(head.status) => retry_delay(head, cfg, attempt),
             Err(Error::Network(_)) => backoff(cfg.retry_backoff, attempt),
             _ => return outcome,
         };
-        if attempt >= attempts_allowed || !budget_allows(cfg, started, delay) {
+        if attempt >= allowed || !deadline.allows_sleep(delay, cfg.connect_timeout) {
             return outcome;
         }
         tracing::debug!(attempt, delay_ms = delay.as_millis(), "retrying");
         pause.pause(delay).await;
+        slot.space(spacing, deadline).await?;
         attempt += 1;
     }
-}
-
-/// A retry starts only if, after its wait, at least one `connect_timeout`
-/// remains in `total_timeout` (4.22, G98).
-fn budget_allows(cfg: &Config, started: Instant, delay: Duration) -> bool {
-    let used = started.elapsed() + delay;
-    cfg.total_timeout
-        .checked_sub(used)
-        .is_some_and(|left| left >= cfg.connect_timeout)
 }
 
 fn is_retryable_status(status: u16) -> bool {
     matches!(status, 500 | 502 | 503 | 504)
 }
 
-/// `Retry-After` in seconds on a 503, capped at 60 s (4.22). Dates are not
-/// parsed; a 503 with a date falls back to backoff.
-fn retry_after(resp: &RawResponse) -> Option<Duration> {
-    if resp.status != 503 {
-        return None;
+/// The wait before a retry of `head`: `Retry-After` on a 503 when present,
+/// otherwise backoff.
+fn retry_delay(head: &Head, cfg: &Config, attempt: u32) -> Duration {
+    if let Some(value) = head.header("retry-after").filter(|_| head.status == 503) {
+        return retry_after_delay(value);
     }
-    let secs: u64 = resp.header("retry-after")?.trim().parse().ok()?;
-    Some(Duration::from_secs(secs).min(MAX_RETRY_AFTER))
+    backoff(cfg.retry_backoff, attempt)
+}
+
+/// `Retry-After` as delay-seconds or as an HTTP-date (IMF-fixdate), capped at
+/// 60 s. A date in the past is 0. A value that parses as neither is treated as
+/// 60 s, never as a short retry (review round 1).
+fn retry_after_delay(value: &str) -> Duration {
+    let value = value.trim();
+    if let Ok(secs) = value.parse::<u64>() {
+        return Duration::from_secs(secs).min(MAX_RETRY_AFTER);
+    }
+    if let Ok(when) = OffsetDateTime::parse(value, &Rfc2822) {
+        let delta = when - OffsetDateTime::now_utc();
+        return Duration::try_from(delta)
+            .unwrap_or(Duration::ZERO)
+            .min(MAX_RETRY_AFTER);
+    }
+    MAX_RETRY_AFTER
 }
 
 /// `retry_backoff × 2^(attempt−1)` with ±20% jitter (4.22).
@@ -362,12 +607,24 @@ fn unit_random() -> f64 {
 }
 
 /// The location of a redirect that the pipeline follows (4.5 step 5).
-fn redirect_location(resp: &RawResponse) -> Option<&str> {
-    if matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
-        resp.header("location")
+fn redirect_location(head: &Head) -> Option<String> {
+    if matches!(head.status, 301 | 302 | 303 | 307 | 308) {
+        head.header("location").map(str::to_owned)
     } else {
         None
     }
+}
+
+fn header_of<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+}
+
+fn strip_credentials(url: &mut Url) {
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
 }
 
 fn require_http(url: &Url) -> Result<(), Error> {
@@ -389,14 +646,13 @@ fn merge(into: &mut Vec<String>, more: impl IntoIterator<Item = String>) {
     }
 }
 
-/// URL for logs: scheme, host, port and path. Credentials and query are
-/// left out.
+/// URL for logs: scheme, host, port and path. Credentials and query are left
+/// out.
 fn redact(url: &Url) -> String {
-    let port = url.port().map(|p| format!(":{p}")).unwrap_or_default();
-    format!(
-        "{}://{}{port}{}",
-        url.scheme(),
-        url.host_str().unwrap_or(""),
-        url.path()
-    )
+    let mut out = format!("{}://{}", url.scheme(), url.host_str().unwrap_or(""));
+    if let Some(port) = url.port() {
+        let _ = write!(out, ":{port}");
+    }
+    out.push_str(url.path());
+    out
 }

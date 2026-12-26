@@ -14,6 +14,7 @@ use tokio::time::Instant;
 use url::Url;
 
 use crate::error::Error;
+use crate::fetch::Deadline;
 
 #[derive(Default)]
 struct HostState {
@@ -85,18 +86,26 @@ pub(crate) async fn acquire(url: &Url, concurrency: u16) -> Result<HostSlot, Err
 impl HostSlot {
     /// Waits until this host's spacing allows the next request start. Starts
     /// are reserved in order, `delay` apart, so concurrent callers queue.
-    pub(crate) async fn space(&self, delay: Duration) {
+    ///
+    /// # Errors
+    /// [`Error::Timeout`] without waiting or reserving when the start would
+    /// fall after `deadline` (I3).
+    pub(crate) async fn space(&self, delay: Duration, deadline: Deadline) -> Result<(), Error> {
         if delay.is_zero() {
-            return;
+            return Ok(());
         }
-        let ready = {
+        let at = {
             let mut state = lock(&self.entry.state);
             let now = Instant::now();
             let at = state.next_start.map_or(now, |next| next.max(now));
+            if at > deadline.at() {
+                return Err(deadline.expired());
+            }
             state.next_start = Some(at + delay);
             at
         };
-        tokio::time::sleep_until(ready).await;
+        tokio::time::sleep_until(at).await;
+        Ok(())
     }
 }
 
@@ -117,6 +126,7 @@ mod tests {
     use url::Url;
 
     use super::acquire;
+    use crate::fetch::Deadline;
     use crate::runtime::block_on;
 
     #[test]
@@ -139,8 +149,13 @@ mod tests {
         let elapsed = block_on(async {
             let slot = acquire(&url, 2).await.unwrap();
             let started = tokio::time::Instant::now();
-            slot.space(Duration::from_millis(150)).await;
-            slot.space(Duration::from_millis(150)).await;
+            let deadline = Deadline::new(Duration::from_secs(10));
+            slot.space(Duration::from_millis(150), deadline)
+                .await
+                .unwrap();
+            slot.space(Duration::from_millis(150), deadline)
+                .await
+                .unwrap();
             started.elapsed()
         })
         .unwrap();
