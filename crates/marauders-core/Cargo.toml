@@ -9,6 +9,7 @@ license.workspace = true
 [dependencies]
 cssparser.workspace = true
 encoding_rs.workspace = true
+flate2.workspace = true
 publicsuffix.workspace = true
 reqwest.workspace = true
 rustls.workspace = true
@@ -16,6 +17,7 @@ scraper.workspace = true
 selectors.workspace = true
 html5ever.workspace = true
 phf_shared.workspace = true
+quick-xml.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml_ng.workspace = true

@@ -3,3 +3,4 @@
 
 pub mod links;
 pub mod scope;
+pub mod sitemap;

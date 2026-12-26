@@ -1,0 +1,280 @@
+//! Sitemap tests (PLAN 4.8.2). They run on the fake transport: no network,
+//! no loopback server, no timing assumptions.
+
+use std::io::Write;
+use std::sync::Arc;
+use std::time::Duration;
+
+use flate2::Compression;
+use flate2::write::GzEncoder;
+use url::Url;
+
+use super::{
+    MAX_SITEMAP_DECODED_BYTES, MAX_SITEMAP_REQUESTS, MAX_SITEMAP_URLS, SitemapReport, read_with,
+};
+use crate::config::{Config, RobotsMode, Scope};
+use crate::fetch::TokioPause;
+use crate::guard::RunGuard;
+use crate::guard::pinning::Transport;
+use crate::resolver::Resolver;
+use crate::runtime::block_on;
+use crate::test_support::{FakeTransport, MapResolver};
+
+const SITE: &str = "https://site.test";
+
+fn guard(transport: &Arc<FakeTransport>) -> RunGuard {
+    let cfg = Config::builder()
+        .robots(RobotsMode::Ignore)
+        .per_host_delay(Duration::ZERO)
+        .build()
+        .unwrap();
+    let resolver: Arc<dyn Resolver> = Arc::new(
+        MapResolver::default()
+            .with("site.test", &["93.184.216.34"])
+            .with("other.test", &["93.184.216.35"])
+            .with("internal.test", &["10.0.0.5"]),
+    );
+    RunGuard::new(cfg, resolver, Arc::clone(transport) as Arc<dyn Transport>)
+}
+
+fn read(transport: &Arc<FakeTransport>, seeds: &[&str], scope: Scope) -> SitemapReport {
+    let guard = guard(transport);
+    let origin = Url::parse(SITE).unwrap();
+    let seeds: Vec<Url> = seeds.iter().map(|s| Url::parse(s).unwrap()).collect();
+    block_on(read_with(&guard, &TokioPause, &origin, &seeds, scope)).unwrap()
+}
+
+fn urlset(locs: &[String]) -> Vec<u8> {
+    let mut out = String::from(
+        r#"<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">"#,
+    );
+    for loc in locs {
+        out.push_str("<url><loc>");
+        out.push_str(loc);
+        out.push_str("</loc></url>");
+    }
+    out.push_str("</urlset>");
+    out.into_bytes()
+}
+
+fn index(children: &[String]) -> Vec<u8> {
+    let mut out = String::from(r#"<?xml version="1.0"?><sitemapindex>"#);
+    for child in children {
+        out.push_str("<sitemap><loc>");
+        out.push_str(child);
+        out.push_str("</loc></sitemap>");
+    }
+    out.push_str("</sitemapindex>");
+    out.into_bytes()
+}
+
+fn gzip(bytes: &[u8]) -> Vec<u8> {
+    let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+    enc.write_all(bytes).unwrap();
+    enc.finish().unwrap()
+}
+
+fn xml_reply(transport: &FakeTransport, url: &str, body: &[u8]) {
+    transport.reply(url, 200, &[("Content-Type", "application/xml")], body);
+}
+
+fn page_urls(report: &SitemapReport) -> Vec<String> {
+    report.urls.iter().map(|u| u.as_str().to_owned()).collect()
+}
+
+#[test]
+fn sitemap_index_followed_depth_2() {
+    let t = Arc::new(FakeTransport::default());
+    xml_reply(
+        &t,
+        "https://site.test/sitemap.xml",
+        &index(&[format!("{SITE}/part1.xml")]),
+    );
+    xml_reply(
+        &t,
+        "https://site.test/part1.xml",
+        &urlset(&[format!("{SITE}/a"), format!("{SITE}/b")]),
+    );
+    let report = read(&t, &["https://site.test/sitemap.xml"], Scope::SameHost);
+    assert_eq!(
+        page_urls(&report),
+        vec!["https://site.test/a", "https://site.test/b"]
+    );
+    assert_eq!(report.requests, 2);
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+}
+
+#[test]
+fn sitemap_depth_3_refused() {
+    // seed index (level 1) -> index (level 2) -> urlset (level 3): level 3 is not read.
+    let t = Arc::new(FakeTransport::default());
+    xml_reply(
+        &t,
+        "https://site.test/sitemap.xml",
+        &index(&[format!("{SITE}/mid.xml")]),
+    );
+    xml_reply(
+        &t,
+        "https://site.test/mid.xml",
+        &index(&[format!("{SITE}/deep.xml")]),
+    );
+    xml_reply(
+        &t,
+        "https://site.test/deep.xml",
+        &urlset(&[format!("{SITE}/hidden")]),
+    );
+    let report = read(&t, &["https://site.test/sitemap.xml"], Scope::SameHost);
+    assert!(report.urls.is_empty());
+    let sent: Vec<String> = t.sent().into_iter().map(|s| s.url).collect();
+    assert!(!sent.contains(&format!("{SITE}/deep.xml")), "{sent:?}");
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.contains("nested too deep"))
+    );
+}
+
+#[test]
+fn sitemap_over_50000_urls_truncated_with_warning() {
+    let t = Arc::new(FakeTransport::default());
+    let locs: Vec<String> = (0..=MAX_SITEMAP_URLS)
+        .map(|i| format!("{SITE}/p{i}"))
+        .collect();
+    xml_reply(&t, "https://site.test/big.xml", &urlset(&locs));
+    let report = read(&t, &["https://site.test/big.xml"], Scope::SameHost);
+    assert_eq!(report.urls.len(), MAX_SITEMAP_URLS);
+    assert_eq!(report.urls[0].as_str(), "https://site.test/p0");
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.contains("truncated at 50000"))
+    );
+    assert!(report.dropped_by_limit >= 1);
+}
+
+#[test]
+fn sitemap_gz_read() {
+    let t = Arc::new(FakeTransport::default());
+    let body = gzip(&urlset(&[format!("{SITE}/zipped")]));
+    t.reply(
+        "https://site.test/sitemap.xml.gz",
+        200,
+        &[("Content-Type", "application/gzip")],
+        &body,
+    );
+    let report = read(&t, &["https://site.test/sitemap.xml.gz"], Scope::SameHost);
+    assert_eq!(page_urls(&report), vec!["https://site.test/zipped"]);
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+}
+
+#[test]
+fn sitemap_gzip_bomb_refused() {
+    // 51 MiB of zeros gzips to a few tens of KiB; decoded output must stop at the cap.
+    let t = Arc::new(FakeTransport::default());
+    let zeros = vec![0u8; usize::try_from(MAX_SITEMAP_DECODED_BYTES).unwrap() + 1024 * 1024];
+    let body = gzip(&zeros);
+    assert!(body.len() < 1024 * 1024, "bomb fixture stays small");
+    t.reply(
+        "https://site.test/bomb.xml.gz",
+        200,
+        &[("Content-Type", "application/gzip")],
+        &body,
+    );
+    let report = read(&t, &["https://site.test/bomb.xml.gz"], Scope::SameHost);
+    assert!(report.urls.is_empty());
+    assert!(
+        report.warnings.iter().any(|w| w.contains("50 MiB")),
+        "{:?}",
+        report.warnings
+    );
+}
+
+#[test]
+fn sitemap_request_budget_50() {
+    let t = Arc::new(FakeTransport::default());
+    let children: Vec<String> = (0..60).map(|i| format!("{SITE}/c{i}.xml")).collect();
+    xml_reply(&t, "https://site.test/sitemap.xml", &index(&children));
+    for i in 0..60 {
+        xml_reply(
+            &t,
+            &format!("https://site.test/c{i}.xml"),
+            &urlset(&[format!("{SITE}/x{i}")]),
+        );
+    }
+    let report = read(&t, &["https://site.test/sitemap.xml"], Scope::SameHost);
+    assert_eq!(
+        t.sent().len(),
+        usize::try_from(MAX_SITEMAP_REQUESTS).unwrap()
+    );
+    assert_eq!(report.requests, MAX_SITEMAP_REQUESTS);
+    assert_eq!(
+        report.urls.len(),
+        usize::try_from(MAX_SITEMAP_REQUESTS).unwrap() - 1
+    );
+    assert!(report.warnings.iter().any(|w| w.contains("request budget")));
+}
+
+#[test]
+fn sitemap_child_out_of_scope_not_requested() {
+    let t = Arc::new(FakeTransport::default());
+    xml_reply(
+        &t,
+        "https://site.test/sitemap.xml",
+        &index(&["https://other.test/elsewhere.xml".to_owned()]),
+    );
+    let report = read(&t, &["https://site.test/sitemap.xml"], Scope::SameHost);
+    assert_eq!(report.requests, 1);
+    assert_eq!(report.dropped_by_scope, 1);
+    assert_eq!(t.sent().len(), 1);
+}
+
+#[test]
+fn sitemap_child_ssrf_refused_by_pipeline() {
+    let t = Arc::new(FakeTransport::default());
+    xml_reply(
+        &t,
+        "https://site.test/sitemap.xml",
+        &index(&["https://internal.test/private.xml".to_owned()]),
+    );
+    let report = read(&t, &["https://site.test/sitemap.xml"], Scope::Any);
+    assert_eq!(t.sent().len(), 1, "the private child must not be sent");
+    assert!(report.urls.is_empty());
+}
+
+#[test]
+fn sitemap_doctype_refused() {
+    let t = Arc::new(FakeTransport::default());
+    let body = format!(
+        r#"<?xml version="1.0"?><!DOCTYPE urlset [<!ENTITY e "{SITE}/x">]><urlset><url><loc>&e;</loc></url></urlset>"#
+    );
+    xml_reply(&t, "https://site.test/dtd.xml", body.as_bytes());
+    let report = read(&t, &["https://site.test/dtd.xml"], Scope::SameHost);
+    assert!(report.urls.is_empty());
+    assert!(report.warnings.iter().any(|w| w.contains("DOCTYPE")));
+}
+
+#[test]
+fn sitemap_entities_decoded_and_overlong_urls_dropped() {
+    let t = Arc::new(FakeTransport::default());
+    let long = format!("{SITE}/{}", "a".repeat(3000));
+    let body = urlset(&[format!("{SITE}/q?b=2&amp;a=1"), long, format!("{SITE}/ok")]);
+    xml_reply(&t, "https://site.test/entities.xml", &body);
+    let report = read(&t, &["https://site.test/entities.xml"], Scope::SameHost);
+    assert_eq!(
+        page_urls(&report),
+        vec!["https://site.test/q?a=1&b=2", "https://site.test/ok"]
+    );
+    assert_eq!(report.dropped_by_limit, 1);
+}
+
+#[test]
+fn sitemap_undefined_entity_is_malformed() {
+    let t = Arc::new(FakeTransport::default());
+    let body = format!("<urlset><url><loc>{SITE}/&nbsp;x</loc></url></urlset>");
+    xml_reply(&t, "https://site.test/bad.xml", body.as_bytes());
+    let report = read(&t, &["https://site.test/bad.xml"], Scope::SameHost);
+    assert!(report.urls.is_empty());
+    assert!(report.warnings.iter().any(|w| w.contains("malformed")));
+}

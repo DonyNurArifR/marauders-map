@@ -66,6 +66,25 @@ impl Pause for TokioPause {
 /// A redirect hop kept for stop reporting: its URL, status and headers.
 type Hop = (Url, u16, Vec<(String, String)>);
 
+/// What a pipeline call is for. `Page` classifies the body by media type
+/// (4.5 step 6). `Raw` reads any non-stop, non-redirect body as bytes for
+/// sitemaps (4.8.2); guard, redirects, retries, caps and deadline are the same.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mode {
+    Page,
+    Raw,
+}
+
+/// A pipeline result plus the unclassified body bytes for `Mode::Raw`.
+pub(crate) struct Fetched {
+    pub(crate) result: FetchResult,
+    pub(crate) raw: Option<Vec<u8>>,
+}
+
+fn plain(result: FetchResult) -> Fetched {
+    Fetched { result, raw: None }
+}
+
 /// The one deadline of a fetch call: `total_timeout` from its start. It bounds
 /// the slot wait, spacing, DNS, robots, every hop, retries and body reads
 /// (I3).
@@ -145,6 +164,30 @@ pub(crate) async fn fetch_with(
     pause: &dyn Pause,
     url: &Url,
 ) -> Result<FetchResult, Error> {
+    fetch_mode(guard, pause, url, Mode::Page)
+        .await
+        .map(|fetched| fetched.result)
+}
+
+/// The raw form used for sitemaps (4.8.2). Same pipeline as [`fetch_with`];
+/// the body comes back as bytes in [`Fetched::raw`].
+///
+/// # Errors
+/// As [`fetch_with`].
+pub(crate) async fn fetch_raw_with(
+    guard: &RunGuard,
+    pause: &dyn Pause,
+    url: &Url,
+) -> Result<Fetched, Error> {
+    fetch_mode(guard, pause, url, Mode::Raw).await
+}
+
+async fn fetch_mode(
+    guard: &RunGuard,
+    pause: &dyn Pause,
+    url: &Url,
+    mode: Mode,
+) -> Result<Fetched, Error> {
     let deadline = Deadline::new(guard.cfg.total_timeout);
     let started = Instant::now();
     let span = tracing::debug_span!(
@@ -155,15 +198,15 @@ pub(crate) async fn fetch_with(
         plan = tracing::field::Empty,
         elapsed_ms = tracing::field::Empty,
     );
-    let run = fetch_inner(guard, pause, url, deadline).instrument(span.clone());
+    let run = fetch_inner(guard, pause, url, deadline, mode).instrument(span.clone());
     let result = match tokio::time::timeout_at(deadline.at(), run).await {
         Ok(found) => found,
         Err(_) => Err(deadline.expired()),
     };
     if let Ok(found) = &result {
-        span.record("status", found.status);
-        span.record("kind", tracing::field::debug(&found.kind));
-        span.record("plan", tracing::field::debug(&found.plan));
+        span.record("status", found.result.status);
+        span.record("kind", tracing::field::debug(&found.result.kind));
+        span.record("plan", tracing::field::debug(&found.result.plan));
     }
     span.record(
         "elapsed_ms",
@@ -177,7 +220,8 @@ async fn fetch_inner(
     pause: &dyn Pause,
     url: &Url,
     deadline: Deadline,
-) -> Result<FetchResult, Error> {
+    mode: Mode,
+) -> Result<Fetched, Error> {
     let cfg = &guard.cfg;
     let mut request_url = normalize(url.as_str())?;
     strip_credentials(&mut request_url);
@@ -195,25 +239,34 @@ async fn fetch_inner(
             let (final_url, status, headers) = previous
                 .take()
                 .unwrap_or_else(|| (current.clone(), 0, Vec::new()));
-            return Ok(stop_result(
+            return Ok(plain(stop_result(
                 &request_url,
                 &final_url,
                 status,
                 headers,
                 reason,
                 warnings,
-            ));
+            )));
         }
         let delay = effective_delay(cfg.per_host_delay, decision.crawl_delay);
         slot.space(delay, deadline).await?;
-        let head = match send_with_retries(guard, pause, &slot, &current, deadline, delay).await? {
+        let head = match send_with_retries(guard, pause, &slot, &current, deadline, delay, mode)
+            .await?
+        {
             Arrived::Body(resp) => {
-                return page_body(&request_url, &current, resp, warnings, cfg).await;
+                if mode == Mode::Raw {
+                    return raw_body(&request_url, &current, resp, warnings, cfg.max_body_bytes);
+                }
+                return page_body(&request_url, &current, resp, warnings, cfg)
+                    .await
+                    .map(plain);
             }
             Arrived::Head(head) => head,
         };
         if is_stop(&current, &head) {
-            return stop_response(&request_url, &current, head, warnings, cfg.max_dom_nodes).await;
+            return stop_response(&request_url, &current, head, warnings, cfg.max_dom_nodes)
+                .await
+                .map(plain);
         }
         if let Some(location) = redirect_location(&head) {
             // A redirect body is never read (I5).
@@ -224,14 +277,14 @@ async fn fetch_inner(
             } = head;
             drop(body);
             if redirects >= cfg.max_redirects {
-                return Ok(stop_result(
+                return Ok(plain(stop_result(
                     &request_url,
                     &current,
                     status,
                     headers,
                     StopReason::RedirectLimit,
                     warnings,
-                ));
+                )));
             }
             let joined = current
                 .join(&location)
@@ -245,8 +298,43 @@ async fn fetch_inner(
             current = next;
             continue;
         }
-        return Ok(skipped_response(&request_url, &current, head, warnings));
+        return Ok(plain(skipped_response(
+            &request_url,
+            &current,
+            head,
+            warnings,
+        )));
     }
+}
+
+/// A raw body (sitemaps): the bytes are kept unclassified. The kind is
+/// `Unknown` and the plan is `UseHttp`, with no `body` text.
+fn raw_body(
+    request_url: &Url,
+    current: &Url,
+    resp: RawResponse,
+    warnings: Vec<String>,
+    max_body_bytes: u64,
+) -> Result<Fetched, Error> {
+    if resp.truncated {
+        return Err(Error::BodyTooLarge(max_body_bytes));
+    }
+    let RawResponse {
+        status,
+        headers,
+        body,
+        truncated: _,
+    } = resp;
+    let outcome = Outcome {
+        kind: SiteKind::Unknown,
+        plan: FetchPlan::UseHttp,
+        body: None,
+        warnings: Vec::new(),
+    };
+    Ok(Fetched {
+        result: finish(request_url, current, status, headers, outcome, warnings),
+        raw: Some(body),
+    })
 }
 
 /// Stop test from the status and headers alone (review round 1, C1): 403, 429,
@@ -560,6 +648,7 @@ async fn send_with_retries(
     url: &Url,
     deadline: Deadline,
     spacing: Duration,
+    mode: Mode,
 ) -> Result<Arrived, Error> {
     let cfg = &guard.cfg;
     let allowed = 1 + u32::from(cfg.retries);
@@ -580,7 +669,7 @@ async fn send_with_retries(
             .await
         {
             Err(e) => Err(e),
-            Ok(head) => arrive(url, head, cfg).await,
+            Ok(head) => arrive(url, head, cfg, mode).await,
         };
         let delay = match &result {
             Ok(Attempt::Retry(head)) => retry_delay(head, cfg, attempt),
@@ -601,11 +690,12 @@ async fn send_with_retries(
 
 /// Decides what a received head becomes: a retry, or a response whose body is
 /// read only when it is a page (4.5 steps 5 and 6, I5).
-async fn arrive(url: &Url, head: Head, cfg: &Config) -> Result<Attempt, Error> {
+async fn arrive(url: &Url, head: Head, cfg: &Config, mode: Mode) -> Result<Attempt, Error> {
     if is_retryable_status(head.status) && !challenge_headers(url, &head) {
         return Ok(Attempt::Retry(head));
     }
-    if is_stop(url, &head) || redirect_location(&head).is_some() || !media_supported(&head) {
+    let unsupported = mode == Mode::Page && !media_supported(&head);
+    if is_stop(url, &head) || redirect_location(&head).is_some() || unsupported {
         return Ok(Attempt::Done(Arrived::Head(head)));
     }
     let resp = read_capped(head, cfg.max_body_bytes).await?;
