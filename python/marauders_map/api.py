@@ -6,11 +6,11 @@ Stop outcomes are values: `fetch` returns a `FetchResult` whose plan is a
 
 from __future__ import annotations
 
+import re
 from typing import cast
-from urllib.parse import urlsplit
 
 from marauders_map import _native
-from marauders_map.errors import BrowserError, ConfigError
+from marauders_map.errors import BrowserError, ConfigError, MaraudersError
 from marauders_map.types import (
     FetchResult,
     Plan,
@@ -166,13 +166,19 @@ class Config:
 
 
 def _redact_proxy(proxy: str) -> str:
-    """The proxy as scheme://host[:port], without any userinfo."""
-    try:
-        parts = urlsplit(proxy)
-    except ValueError:
+    """The proxy as scheme://host[:port], without any userinfo.
+
+    An unencoded `#`, `?` or `/` in the password would end a URL parser's
+    authority early, so when `@` appears anywhere, only what follows the last
+    `@` is kept.
+    """
+    scheme, sep, rest = proxy.partition("://")
+    if not sep:
         return "<unparseable proxy>"
-    host = parts.netloc.rpartition("@")[2]
-    return f"{parts.scheme}://{host}"
+    if "@" in rest:
+        rest = rest.rpartition("@")[2]
+    hostport = re.split(r"[/?#]", rest, maxsplit=1)[0]
+    return f"{scheme}://{hostport}"
 
 
 def _config_options(config: Config | None) -> dict[str, object]:
@@ -198,15 +204,22 @@ def fetch(url: str, config: Config | None = None, *, browser: bool = False) -> F
     return fetch_result_from_native(_native.fetch(url, _config_options(config)))
 
 
+def _check_result(result: object) -> FetchResult:
+    if not isinstance(result, FetchResult):
+        raise MaraudersError(f"expected a FetchResult, not {type(result).__name__}")
+    return result
+
+
 def classify(result: FetchResult) -> SiteKind:
     """Return the kind of a result. A result with no body returns its stored kind.
 
     Raises `ConfigError` for a status out of range or malformed headers, and
     `FetchError` for a final URL that is not a clean string.
     """
+    result = _check_result(result)
     if result.body is None:
         return result.kind
-    kind = _native.classify(result.final_url, result.status, list(result.headers), result.body)
+    kind = _native.classify(result.final_url, result.status, result.headers, result.body)
     return cast(SiteKind, kind)
 
 
@@ -215,10 +228,11 @@ def plan(result: FetchResult) -> Plan:
 
     Raises the same exceptions as `classify`.
     """
+    result = _check_result(result)
     if result.body is None:
         return result.plan
     return plan_from_native(
-        _native.plan(result.final_url, result.status, list(result.headers), result.body)
+        _native.plan(result.final_url, result.status, result.headers, result.body)
     )
 
 

@@ -287,11 +287,12 @@ impl ReqwestTransport {
     }
 }
 
-fn map_err(e: &reqwest::Error, timeout: Duration) -> Error {
+fn map_err(e: reqwest::Error, timeout: Duration) -> Error {
     if e.is_timeout() {
         Error::Timeout(timeout)
     } else {
-        Error::Network(e.to_string())
+        // The URL carries the query and any userinfo; keep it out of messages.
+        Error::Network(e.without_url().to_string())
     }
 }
 
@@ -323,7 +324,7 @@ impl BodySource for ReqwestBody {
                 .resp
                 .chunk()
                 .await
-                .map_err(|e| map_err(&e, self.timeout))?;
+                .map_err(|e| map_err(e, self.timeout))?;
             Ok(chunk.map(|c| c.to_vec()))
         })
     }
@@ -340,7 +341,7 @@ impl Transport for ReqwestTransport {
                 .timeout(timeout)
                 .send()
                 .await
-                .map_err(|e| map_err(&e, timeout))?;
+                .map_err(|e| map_err(e, timeout))?;
             let status = resp.status().as_u16();
             let headers = resp
                 .headers()

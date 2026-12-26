@@ -213,3 +213,60 @@ def test_needs_browser_result_keeps_body(server: ServerHandle) -> None:
     result = fetch(f"{server.base}/f/spa_shell/", LOCAL)
     assert result.plan.kind == "needs_browser"
     assert result.body is not None
+
+
+def test_repr_hides_password_after_hash() -> None:
+    shown = repr(Config(proxy="http://user:SECRET#x@h"))
+    assert "SECRET" not in shown
+    assert "http://h" in shown
+
+
+def test_repr_hides_password_after_question_mark() -> None:
+    shown = repr(Config(proxy="http://user:SEC?RET@h:8080"))
+    assert "SEC" not in shown
+    assert "h:8080" in shown
+
+
+def test_network_error_message_drops_query() -> None:
+    # Port 1 on loopback is closed; the query carries a marker that must not leak.
+    with pytest.raises(FetchError) as info:
+        fetch(
+            "http://127.0.0.1:1/?k=ERRSECRET",
+            Config(ssrf="allow", robots="ignore"),
+        )
+    assert "ERRSECRET" not in str(info.value)
+
+
+def _hand_built(headers: object) -> FetchResult:
+    return FetchResult(
+        url="https://example.com/",
+        final_url="https://example.com/",
+        status=200,
+        headers=headers,  # type: ignore[arg-type]
+        body="<html></html>",
+        kind="Static",
+        plan=UseHttpPlan(kind="use_http"),
+        fetched_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        from_cache=False,
+        warnings=(),
+    )
+
+
+def test_classify_none_raises_maraudererror() -> None:
+    with pytest.raises(MaraudersError):
+        classify(None)  # type: ignore[arg-type]
+
+
+def test_plan_none_raises_maraudererror() -> None:
+    with pytest.raises(MaraudersError):
+        plan(None)  # type: ignore[arg-type]
+
+
+def test_classify_headers_none_raises_maraudererror() -> None:
+    with pytest.raises(MaraudersError):
+        classify(_hand_built(None))
+
+
+def test_plan_headers_none_raises_maraudererror() -> None:
+    with pytest.raises(MaraudersError):
+        plan(_hand_built(None))
