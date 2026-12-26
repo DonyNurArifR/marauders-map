@@ -7,7 +7,13 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
+[lib]
+# cdylib for the Python extension; rlib so `cargo test` can link the crate.
+crate-type = ["cdylib", "rlib"]
+
 [dependencies]
+marauders-core.workspace = true
+pyo3.workspace = true
 
 [lints]
 workspace = true
