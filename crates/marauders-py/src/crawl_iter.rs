@@ -36,6 +36,38 @@ pub(crate) struct NativeCrawl {
     inner: Mutex<Option<CrawlStream>>,
     /// `true` while a `poll` is in progress; a second poll is refused.
     polling: AtomicBool,
+    /// Process that created the crawl. In a forked child the crawl belongs to
+    /// the parent's runtime and lock, so every method checks this first.
+    owner: u32,
+}
+
+impl NativeCrawl {
+    /// `Err` in a process forked after this crawl started. Checked before any
+    /// lock is taken: the parent may have held it at the moment of the fork.
+    fn check_owner(&self, py: Python<'_>) -> PyResult<()> {
+        if std::process::id() == self.owner {
+            Ok(())
+        } else {
+            Err(errors::to_py(
+                py,
+                &Error::Internal(
+                    "crawl iterator used in a forked child; start a new crawl".to_owned(),
+                ),
+            ))
+        }
+    }
+}
+
+impl Drop for NativeCrawl {
+    fn drop(&mut self) {
+        // In a forked child the stream is leaked, never dropped: its channels
+        // and task handle belong to the parent's runtime (see `CrawlStream::leak`).
+        if std::process::id() != self.owner
+            && let Some(stream) = self.inner.get_mut().ok().and_then(Option::take)
+        {
+            stream.leak();
+        }
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -74,6 +106,7 @@ impl NativeCrawl {
         Ok(Self {
             inner: Mutex::new(Some(stream)),
             polling: AtomicBool::new(false),
+            owner: std::process::id(),
         })
     }
 
@@ -88,6 +121,7 @@ impl NativeCrawl {
         py: Python<'py>,
         wait: f64,
     ) -> PyResult<(&'static str, Option<Bound<'py, PyDict>>)> {
+        self.check_owner(py)?;
         if !wait.is_finite() || !(0.0..=MAX_POLL_SECS).contains(&wait) {
             return Err(errors::to_py(
                 py,
@@ -134,6 +168,7 @@ impl NativeCrawl {
     /// `ConfigError` for too many inputs or when too many are already waiting,
     /// `MaraudersError` when the crawl has ended.
     fn enqueue(&self, py: Python<'_>, urls: &Bound<'_, PyAny>, depth: u16) -> PyResult<usize> {
+        self.check_owner(py)?;
         let urls: Vec<String> = urls.extract()?;
         // The lock is taken with the GIL released: a poll in another thread may
         // hold it for up to its wait, and that thread needs no GIL to finish.
@@ -149,6 +184,7 @@ impl NativeCrawl {
 
     /// The summary as a dict, once the crawl has ended. `None` before then.
     fn summary<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
+        self.check_owner(py)?;
         let found = py.detach(|| {
             lock(&self.inner)
                 .as_ref()
@@ -164,6 +200,10 @@ impl NativeCrawl {
     /// Cancels the crawl: no new request starts and in-flight tasks are aborted.
     /// A crawl that already ended keeps its summary. Safe in a forked child.
     fn close(&self, py: Python<'_>) {
+        if std::process::id() != self.owner {
+            // Nothing to cancel in a forked child, and the lock may be held.
+            return;
+        }
         py.detach(|| {
             if let Some(stream) = lock(&self.inner).as_mut() {
                 stream.cancel();
