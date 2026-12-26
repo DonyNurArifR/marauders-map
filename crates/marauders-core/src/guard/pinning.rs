@@ -1,0 +1,575 @@
+//! Transport seam (PLAN 4.9.5) and address pinning (4.9.3).
+//!
+//! [`ReqwestTransport`] is the production sender. Its client resolves hosts
+//! only through [`PinnedResolver`], so a connection goes to the address the
+//! guard validated for that host (no DNS rebinding between check and connect).
+//! Trust roots are the bundled `webpki-roots` (PLAN 3, 4.4.4).
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+use url::Url;
+
+use crate::config::{Config, SsrfMode};
+use crate::error::Error;
+
+/// A boxed future that borrows from `'a`. Keeps [`Transport`] object-safe.
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// One GET request. Redirects are never followed by the transport.
+#[derive(Debug, Clone)]
+pub struct GetRequest {
+    pub url: Url,
+    /// Value of the `Accept` header.
+    pub accept: String,
+    /// Whole-request timeout, covering headers and body.
+    pub timeout: Duration,
+    /// Body bytes read at most; more is dropped and `truncated` is set.
+    pub max_body_bytes: u64,
+}
+
+/// Status, headers and the capped body of one response.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RawResponse {
+    pub status: u16,
+    /// Header name (lowercase) and value, in arrival order.
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+    pub truncated: bool,
+}
+
+impl RawResponse {
+    /// First header value with this name, compared case-insensitively.
+    #[must_use]
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+/// Sends requests. Production uses [`ReqwestTransport`]; tests inject canned
+/// responses (4.9.5).
+pub trait Transport: Send + Sync {
+    /// Sends one GET without following redirects.
+    fn get(&self, req: GetRequest) -> BoxFuture<'_, Result<RawResponse, Error>>;
+
+    /// Records the validated addresses for `host`. The guard calls this right
+    /// before the request to that host is sent.
+    fn pin(&self, host: &str, addrs: &[IpAddr]);
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Host key for pins: lowercase, no trailing dot, so `host.` and `host` agree.
+pub(crate) fn host_key(host: &str) -> String {
+    host.trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// `true` when pins are needed: the target is resolved locally. With an HTTP
+/// or HTTPS proxy the proxy resolves it, so pinning cannot apply (4.9.4). A
+/// SOCKS5 proxy receives an address we resolved, so pinning still applies (I2).
+#[must_use]
+pub(crate) fn proxy_pins(cfg: &Config) -> bool {
+    !cfg.proxy
+        .as_ref()
+        .is_some_and(|p| matches!(p.scheme(), "http" | "https"))
+}
+
+/// Validated addresses keyed by host name. Holds only validated lists.
+#[derive(Debug, Default)]
+pub(crate) struct PinTable {
+    entries: Mutex<HashMap<String, Vec<IpAddr>>>,
+}
+
+impl PinTable {
+    pub(crate) fn set(&self, host: &str, addrs: &[IpAddr]) {
+        lock(&self.entries).insert(host_key(host), addrs.to_vec());
+    }
+
+    pub(crate) fn get(&self, host: &str) -> Option<Vec<IpAddr>> {
+        lock(&self.entries).get(&host_key(host)).cloned()
+    }
+}
+
+/// DNS resolver for the reqwest client (4.9.3).
+///
+/// A pinned host gets its validated list. An unpinned host is refused, except:
+/// with `ssrf = allow`, which uses system resolution, and the configured proxy
+/// host, which may be system-resolved so that a proxy given by name works
+/// (I1). Every system lookup is bounded by `lookup_timeout`.
+pub(crate) struct PinnedResolver {
+    table: Arc<PinTable>,
+    allow_unpinned: bool,
+    system_host: Option<String>,
+    lookup_timeout: Duration,
+}
+
+impl Resolve for PinnedResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_owned();
+        let table = Arc::clone(&self.table);
+        let allow_unpinned = self.allow_unpinned;
+        let is_proxy = self
+            .system_host
+            .as_deref()
+            .is_some_and(|p| p == host_key(&host));
+        let lookup_timeout = self.lookup_timeout;
+        Box::pin(async move {
+            if let Some(addrs) = table.get(&host) {
+                let iter: Addrs = Box::new(
+                    addrs
+                        .into_iter()
+                        .map(|ip| SocketAddr::new(ip, 0))
+                        .collect::<Vec<_>>()
+                        .into_iter(),
+                );
+                return Ok(iter);
+            }
+            if !allow_unpinned && !is_proxy {
+                let msg = format!("address for {host} was not validated");
+                return Err(
+                    Box::new(io::Error::new(io::ErrorKind::PermissionDenied, msg))
+                        as Box<dyn std::error::Error + Send + Sync>,
+                );
+            }
+            let lookup = tokio::net::lookup_host((host.as_str(), 0));
+            let found: Vec<SocketAddr> = match tokio::time::timeout(lookup_timeout, lookup).await {
+                Ok(Ok(addrs)) => addrs.collect(),
+                Ok(Err(e)) => return Err(Box::new(e)),
+                Err(_) => {
+                    let msg = format!("dns lookup for {host} timed out");
+                    return Err(Box::new(io::Error::new(io::ErrorKind::TimedOut, msg)));
+                }
+            };
+            let iter: Addrs = Box::new(found.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
+/// Trust roots: the bundled `webpki-roots` only (PLAN 3, 4.4.4).
+pub(crate) fn root_store() -> rustls::RootCertStore {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    roots
+}
+
+/// rustls client config: `aws-lc-rs` provider (the one reqwest's `rustls`
+/// feature uses), safe default protocol versions, webpki roots, ALPN h2 and
+/// http/1.1.
+///
+/// # Errors
+/// [`Error::Internal`] if the provider rejects the default protocol versions.
+pub(crate) fn tls_config() -> Result<rustls::ClientConfig, Error> {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| Error::Internal(format!("tls protocol versions: {e}")))?
+        .with_root_certificates(root_store())
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Ok(config)
+}
+
+/// Production transport: one reqwest client per run (4.9.3, Section 3).
+pub struct ReqwestTransport {
+    client: reqwest::Client,
+    table: Arc<PinTable>,
+    pinning: bool,
+}
+
+impl ReqwestTransport {
+    /// Builds the client for `cfg`. Environment proxies are never read; the
+    /// only proxy is `cfg.proxy`.
+    ///
+    /// # Errors
+    /// [`Error::Config`] if the proxy cannot be used, [`Error::Internal`] if
+    /// the TLS config or client cannot be built.
+    pub fn new(cfg: &Config) -> Result<Self, Error> {
+        let table = Arc::new(PinTable::default());
+        let resolver = PinnedResolver {
+            table: Arc::clone(&table),
+            allow_unpinned: cfg.ssrf == SsrfMode::Allow,
+            system_host: cfg.proxy.as_ref().and_then(|p| p.host_str()).map(host_key),
+            lookup_timeout: cfg.connect_timeout,
+        };
+        let mut builder = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .dns_resolver(resolver)
+            .tls_backend_preconfigured(tls_config()?)
+            .connect_timeout(cfg.connect_timeout)
+            .read_timeout(cfg.read_idle_timeout)
+            .user_agent(cfg.user_agent.clone());
+        if let Some(proxy) = &cfg.proxy {
+            let p = reqwest::Proxy::all(proxy.as_str())
+                .map_err(|e| Error::Config(format!("proxy rejected: {e}")))?;
+            builder = builder.proxy(p);
+        }
+        let client = builder
+            .build()
+            .map_err(|e| Error::Internal(format!("http client: {e}")))?;
+        Ok(Self {
+            client,
+            table,
+            pinning: proxy_pins(cfg),
+        })
+    }
+}
+
+fn map_err(e: &reqwest::Error, timeout: Duration) -> Error {
+    if e.is_timeout() {
+        Error::Timeout(timeout)
+    } else {
+        Error::Network(e.to_string())
+    }
+}
+
+impl Transport for ReqwestTransport {
+    fn get(&self, req: GetRequest) -> BoxFuture<'_, Result<RawResponse, Error>> {
+        Box::pin(async move {
+            let timeout = req.timeout;
+            let mut resp = self
+                .client
+                .get(req.url.as_str())
+                .header(reqwest::header::ACCEPT, req.accept.as_str())
+                .timeout(timeout)
+                .send()
+                .await
+                .map_err(|e| map_err(&e, timeout))?;
+            let status = resp.status().as_u16();
+            let headers = resp
+                .headers()
+                .iter()
+                .filter_map(|(k, v)| {
+                    v.to_str()
+                        .ok()
+                        .map(|v| (k.as_str().to_ascii_lowercase(), v.to_owned()))
+                })
+                .collect();
+            let mut body = Vec::new();
+            let mut truncated = false;
+            while let Some(chunk) = resp.chunk().await.map_err(|e| map_err(&e, timeout))? {
+                let used = u64::try_from(body.len()).unwrap_or(u64::MAX);
+                let room = req.max_body_bytes.saturating_sub(used);
+                let chunk_len = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
+                if chunk_len > room {
+                    let take = usize::try_from(room).unwrap_or(0);
+                    body.extend_from_slice(&chunk[..take]);
+                    truncated = true;
+                    break;
+                }
+                body.extend_from_slice(&chunk);
+            }
+            Ok(RawResponse {
+                status,
+                headers,
+                body,
+                truncated,
+            })
+        })
+    }
+
+    fn pin(&self, host: &str, addrs: &[IpAddr]) {
+        if self.pinning {
+            self.table.set(host, addrs);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+    use std::time::Duration;
+
+    use url::Url;
+
+    use super::{GetRequest, ReqwestTransport, Transport};
+    use crate::config::Config;
+    use crate::runtime::block_on;
+
+    /// Serves one canned response per accepted connection, on 127.0.0.1.
+    fn serve(responses: Vec<Vec<u8>>) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            for resp in responses {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut buf = [0u8; 4096];
+                let mut seen = Vec::new();
+                while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => seen.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let _ = stream.write_all(&resp);
+                let _ = stream.flush();
+            }
+        });
+        port
+    }
+
+    /// Block-mode transport with `host` pinned to `addr`, as the guard would.
+    fn pinned_transport(host: &str, addr: &str) -> ReqwestTransport {
+        let transport = ReqwestTransport::new(&Config::default()).unwrap();
+        transport.pin(host, &[addr.parse().unwrap()]);
+        transport
+    }
+
+    fn get_req(url: &str, max: u64) -> GetRequest {
+        GetRequest {
+            url: Url::parse(url).unwrap(),
+            accept: "text/plain".to_owned(),
+            timeout: Duration::from_secs(5),
+            max_body_bytes: max,
+        }
+    }
+
+    #[test]
+    fn reqwest_transport_does_not_follow_redirects() {
+        let port = serve(vec![
+            b"HTTP/1.1 302 Found\r\nLocation: http://elsewhere.test/robots.txt\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+        ]);
+        let transport = pinned_transport("pinned.test", "127.0.0.1");
+        let url = format!("http://pinned.test:{port}/robots.txt");
+        let resp = block_on(transport.get(get_req(&url, 1024)))
+            .unwrap()
+            .unwrap();
+        assert_eq!(resp.status, 302);
+        assert_eq!(
+            resp.header("Location"),
+            Some("http://elsewhere.test/robots.txt")
+        );
+    }
+
+    #[test]
+    fn reqwest_transport_caps_body_at_request_limit() {
+        let body = vec![b'a'; 600 * 1024];
+        let mut resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        resp.extend_from_slice(&body);
+        let port = serve(vec![resp]);
+        let transport = pinned_transport("capped.test", "127.0.0.1");
+        let url = format!("http://capped.test:{port}/");
+        let got = block_on(transport.get(get_req(&url, 500 * 1024)))
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.status, 200);
+        assert_eq!(got.body.len(), 500 * 1024);
+        assert!(got.truncated);
+    }
+
+    #[test]
+    fn reqwest_unpinned_host_is_refused_in_block_mode() {
+        let transport = ReqwestTransport::new(&Config::default()).unwrap();
+        let result = block_on(transport.get(get_req("http://unpinned.test:9/", 1024))).unwrap();
+        assert!(matches!(result, Err(crate::error::Error::Network(_))));
+    }
+
+    #[test]
+    fn pinned_address_is_used_for_the_connection() {
+        let port = serve(vec![
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec(),
+        ]);
+        let transport = pinned_transport("pinned.test", "127.0.0.1");
+        let url = format!("http://pinned.test:{port}/");
+        let got = block_on(transport.get(get_req(&url, 1024)))
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.body, b"ok");
+    }
+}
+
+#[cfg(test)]
+mod proxy_tests {
+    use std::io::{self, Read, Write};
+    use std::net::{Ipv4Addr, TcpListener, TcpStream};
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+
+    use url::Url;
+
+    use super::{GetRequest, ReqwestTransport, Transport, tls_config};
+    use crate::config::Config;
+    use crate::runtime::block_on;
+
+    fn get_req(url: &str) -> GetRequest {
+        GetRequest {
+            url: Url::parse(url).unwrap(),
+            accept: "text/plain".to_owned(),
+            timeout: Duration::from_secs(5),
+            max_body_bytes: 1024,
+        }
+    }
+
+    /// One HTTP response on 127.0.0.1, then close.
+    fn serve_http(body: &'static str) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut seen = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => seen.extend_from_slice(&buf[..n]),
+                }
+            }
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        });
+        port
+    }
+
+    /// Minimal SOCKS5 server (no auth). Reports the requested address type,
+    /// address and port, then relays the connection to the real destination.
+    fn serve_socks() -> (u16, mpsc::Receiver<(u8, Vec<u8>, u16)>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let Ok((mut client, _)) = listener.accept() else {
+                return;
+            };
+            let _ = socks_session(&mut client, &tx);
+        });
+        (port, rx)
+    }
+
+    fn socks_session(
+        client: &mut TcpStream,
+        tx: &mpsc::Sender<(u8, Vec<u8>, u16)>,
+    ) -> io::Result<()> {
+        let mut hdr = [0u8; 2];
+        client.read_exact(&mut hdr)?;
+        let mut methods = vec![0u8; usize::from(hdr[1])];
+        client.read_exact(&mut methods)?;
+        client.write_all(&[5, 0])?;
+        let mut req = [0u8; 4];
+        client.read_exact(&mut req)?;
+        let addr = match req[3] {
+            1 => {
+                let mut a = [0u8; 4];
+                client.read_exact(&mut a)?;
+                a.to_vec()
+            }
+            3 => {
+                let mut len = [0u8; 1];
+                client.read_exact(&mut len)?;
+                let mut d = vec![0u8; usize::from(len[0])];
+                client.read_exact(&mut d)?;
+                d
+            }
+            _ => return Ok(()),
+        };
+        let mut p = [0u8; 2];
+        client.read_exact(&mut p)?;
+        let port = u16::from_be_bytes(p);
+        let _ = tx.send((req[3], addr.clone(), port));
+        let dest = if req[3] == 1 {
+            Ipv4Addr::new(addr[0], addr[1], addr[2], addr[3]).to_string()
+        } else {
+            "127.0.0.1".to_owned()
+        };
+        let mut upstream = TcpStream::connect((dest.as_str(), port))?;
+        client.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0])?;
+        let mut up_read = upstream.try_clone()?;
+        let mut client_read = client.try_clone()?;
+        thread::spawn(move || {
+            let _ = io::copy(&mut client_read, &mut upstream);
+        });
+        let _ = io::copy(&mut up_read, client);
+        Ok(())
+    }
+
+    #[test]
+    fn tls_config_trusts_webpki_roots_and_offers_h2() {
+        let config = tls_config().unwrap();
+        assert_eq!(
+            config.alpn_protocols,
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+        );
+        assert_eq!(
+            super::root_store().roots.len(),
+            webpki_roots::TLS_SERVER_ROOTS.len()
+        );
+        assert!(!super::root_store().roots.is_empty());
+    }
+
+    #[test]
+    fn http_proxy_given_by_hostname_resolves_only_the_proxy_host() {
+        let port = serve_http("via-proxy");
+        let cfg = Config::builder()
+            .proxy(Some(
+                Url::parse(&format!("http://localhost:{port}")).unwrap(),
+            ))
+            .build()
+            .unwrap();
+        let transport = ReqwestTransport::new(&cfg).unwrap();
+        // The target name is never pinned and never resolved by us: the
+        // request goes to the proxy, which is the only host we may resolve.
+        let got = block_on(transport.get(get_req("http://target.test/x")))
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.body, b"via-proxy");
+    }
+
+    #[test]
+    fn socks5_target_is_sent_by_pinned_address() {
+        let (socks_port, seen) = serve_socks();
+        let http_port = serve_http("socks-ok");
+        let cfg = Config::builder()
+            .proxy(Some(
+                Url::parse(&format!("socks5://localhost:{socks_port}")).unwrap(),
+            ))
+            .build()
+            .unwrap();
+        let transport = ReqwestTransport::new(&cfg).unwrap();
+        // With a SOCKS5 proxy the client resolves the target itself, so the pin applies.
+        transport.pin("pinned.test", &[Ipv4Addr::LOCALHOST.into()]);
+        let got = block_on(transport.get(get_req(&format!("http://pinned.test:{http_port}/"))))
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.body, b"socks-ok");
+        let (atyp, addr, port) = seen.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(atyp, 1, "target must be sent as the pinned IPv4 address");
+        assert_eq!(addr, vec![127, 0, 0, 1]);
+        assert_eq!(port, http_port);
+    }
+
+    #[test]
+    fn socks5_unpinned_target_is_refused_before_connecting() {
+        let cfg = Config::builder()
+            .proxy(Some(Url::parse("socks5://localhost:1").unwrap()))
+            .build()
+            .unwrap();
+        let transport = ReqwestTransport::new(&cfg).unwrap();
+        let result = block_on(transport.get(get_req("http://unpinned.test:9/"))).unwrap();
+        assert!(matches!(result, Err(crate::error::Error::Network(_))));
+    }
+}
