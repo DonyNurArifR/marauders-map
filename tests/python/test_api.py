@@ -110,10 +110,10 @@ def test_config_rejects_unknown_names() -> None:
         Config(no_such_option=1)  # type: ignore[call-arg]
 
 
-@pytest.mark.parametrize("name", ["cache", "signatures"])
-def test_unavailable_stores_raise_config_error(name: str) -> None:
+def test_unavailable_cache_raises_config_error() -> None:
+    # The cache lands in T4.7. `signatures=True` is available since T3.6.
     with pytest.raises(ConfigError):
-        fetch("https://example.com/", Config(**{name: True}))
+        fetch("https://example.com/", Config(cache=True))
 
 
 def test_browser_true_raises_browser_error(server: ServerHandle) -> None:

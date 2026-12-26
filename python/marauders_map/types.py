@@ -6,6 +6,7 @@ plain dicts that the native module returns.
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal, TypeAlias
@@ -23,6 +24,14 @@ SiteKind: TypeAlias = Literal[
     "UnsupportedContent",
     "Unknown",
 ]
+
+ExtractSource: TypeAlias = Literal["EmbeddedJson", "Selector", "MainContent"]
+
+_EXTRACT_SOURCES: dict[str, ExtractSource] = {
+    "EmbeddedJson": "EmbeddedJson",
+    "Selector": "Selector",
+    "MainContent": "MainContent",
+}
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
@@ -103,6 +112,43 @@ class FetchResult:
     warnings: tuple[str, ...]
 
 
+@dataclass(frozen=True)
+class Extracted:
+    """The fields pulled from one page.
+
+    `fields` maps each schema field that was found to its value: `str`, `int`,
+    `float`, `bool`, `str` for a URL (absolute, http or https), or a list. An
+    optional field with no value and no default is not in `fields`; its name
+    is in `missing_optional`. `fallback_used` names the fields that were
+    resolved by the adaptive fallback (PLAN 4.14). `source` is the strongest
+    origin used: `EmbeddedJson`, then `Selector`, else `MainContent`.
+    """
+
+    url: str
+    fields: dict[str, Any]
+    missing_optional: list[str]
+    source: ExtractSource
+    fallback_used: list[str]
+
+
+def extracted_from_native(data: dict[str, Any]) -> Extracted:
+    """Builds an `Extracted` from the native extraction dict."""
+    fields = json.loads(str(data["fields_json"]))
+    if not isinstance(fields, dict):
+        raise TypeError("native fields must be a JSON object")
+    name = str(data["source"])
+    source = _EXTRACT_SOURCES.get(name)
+    if source is None:
+        raise ValueError(f"unknown extraction source from the native module: {name!r}")
+    return Extracted(
+        url=str(data["url"]),
+        fields=fields,
+        missing_optional=[str(n) for n in data["missing_optional"]],
+        source=source,
+        fallback_used=[str(n) for n in data["fallback_used"]],
+    )
+
+
 def stop_reason_from_native(data: dict[str, Any]) -> StopReason:
     """Builds a `StopReason` from the native stop dict."""
     return StopReason(
@@ -173,6 +219,8 @@ def _opt_str(value: object) -> str | None:
 
 
 __all__ = [
+    "ExtractSource",
+    "Extracted",
     "FetchResult",
     "NeedsBrowserPlan",
     "Plan",

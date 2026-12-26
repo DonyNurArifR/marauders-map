@@ -1,1 +1,8 @@
-{"kind": "ClientRendered", "plan": "NeedsBrowser"}
+{
+  "kind": "ClientRendered",
+  "plan": "NeedsBrowser",
+  "extract": {
+    "error": "ExtractionError",
+    "contains": "needs_browser"
+  }
+}

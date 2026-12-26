@@ -27,6 +27,7 @@ mod test_support;
 pub use classify::classify;
 pub use config::{Config, ConfigBuilder, RobotsMode, Scope, SsrfMode};
 pub use error::Error;
+pub use extract::schema::{from_json_str as schema_from_json, load_file as schema_load_file};
 pub use extract::{extract, main_content};
 pub use fetch::fetch;
 pub use measure::measure;

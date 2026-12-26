@@ -1,0 +1,10 @@
+# Embedded-JSON schema for the nextjs_pages fixture (PLAN 4.12.3, T3.7 fix round 1).
+# Every field is a JSON path into the __NEXT_DATA__ payload.
+name: product
+fields:
+  title: { json_path: "$.props.pageProps.product.title", type: str, required: true }
+  price: { json_path: "$.props.pageProps.product.price", type: float, default: null }
+  sku: { json_path: "$.props.pageProps.product.sku", type: str }
+  rating: { json_path: "$.props.pageProps.product.rating", type: float, default: null }
+  image: { json_path: "$.props.pageProps.product.image", type: url, default: null }
+  tags: { json_path: "$.props.pageProps.product.tags[*]", type: "list[str]" }

@@ -1027,6 +1027,7 @@ dependencies = [
  "marauders-core",
  "pyo3",
  "pyo3-log",
+ "serde_json",
  "tracing",
  "url",
 ]

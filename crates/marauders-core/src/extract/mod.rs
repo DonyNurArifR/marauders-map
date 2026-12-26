@@ -27,7 +27,6 @@ pub(crate) mod embedded_json;
 pub(crate) mod fallback;
 pub(crate) mod jsonpath;
 pub(crate) mod main_content;
-#[allow(dead_code, reason = "called by the schema API in T3.6")]
 pub(crate) mod schema;
 #[allow(dead_code, reason = "helpers for the T3.6 schema and API layer")]
 pub(crate) mod selectors;
@@ -169,6 +168,24 @@ fn extract_doc(
 const MAX_WARNINGS: usize = 100;
 
 /// Records a warning, up to [`MAX_WARNINGS`]; one final line says more were dropped.
+/// The type of a field as the schema writes it, for messages. Page values
+/// never go into a message (PLAN 4.12.2, G31-style log hygiene).
+fn type_label(kind: &FieldType) -> String {
+    match kind {
+        FieldType::Str => "str".to_owned(),
+        FieldType::Int => "int".to_owned(),
+        FieldType::Float => "float".to_owned(),
+        FieldType::Bool => "bool".to_owned(),
+        FieldType::Url => "url".to_owned(),
+        FieldType::List(inner) => format!("list[{}]", type_label(inner)),
+    }
+}
+
+/// The message for a value that does not coerce to a field's type.
+fn invalid_message(kind: &FieldType) -> String {
+    format!("value is not a valid {}", type_label(kind))
+}
+
 fn push_warning(warnings: &mut Vec<String>, message: String) {
     match warnings.len().cmp(&MAX_WARNINGS) {
         std::cmp::Ordering::Less => warnings.push(message),
@@ -266,10 +283,15 @@ fn css_field(
             };
             match raw.map(|r| coerce::scalar(inner, &r, url)) {
                 Some(Ok(value)) => items.push(value),
-                Some(Err(msg)) => {
+                Some(Err(_)) => {
+                    // The coercion message quotes the page value: keep the type only.
                     push_warning(
                         warnings,
-                        format!("field `{}`: dropped item ({msg})", spec.name),
+                        format!(
+                            "field `{}`: dropped item (not a valid {})",
+                            spec.name,
+                            type_label(inner)
+                        ),
                     );
                 }
                 None => {
@@ -300,7 +322,7 @@ fn css_field(
             learning.learn(&spec.name, el, Source::Primary, budget)?;
             Attempt::Found(value, origin)
         }
-        Err(msg) => Attempt::Invalid(msg),
+        Err(_) => Attempt::Invalid(invalid_message(&spec.kind)),
     })
 }
 
@@ -376,10 +398,15 @@ fn json_field(
                 match coerce::json_value(inner, candidate, url) {
                     Ok(Some(item)) => items.push(item),
                     Ok(None) => {}
-                    Err(msg) => {
+                    Err(_) => {
+                        // The coercion message quotes the page value: keep the type only.
                         push_warning(
                             warnings,
-                            format!("field `{}`: dropped item ({msg})", spec.name),
+                            format!(
+                                "field `{}`: dropped item (not a valid {})",
+                                spec.name,
+                                type_label(inner)
+                            ),
                         );
                     }
                 }
@@ -393,7 +420,7 @@ fn json_field(
     Ok(match coerce::json_value(&spec.kind, matches[0], url) {
         Ok(Some(value)) => Attempt::Found(value, origin),
         Ok(None) => Attempt::Missing,
-        Err(msg) => Attempt::Invalid(msg),
+        Err(_) => Attempt::Invalid(invalid_message(&spec.kind)),
     })
 }
 

@@ -18,7 +18,7 @@ A Python web scraping library with a Rust core. It fetches public web pages, cla
 | Fetch, redirects, retries, size and time limits | yes | yes |
 | Page classification and stop reasons | yes | yes |
 | `robots.txt` and SSRF checks | yes | yes |
-| Field extraction (CSS, embedded JSON) | yes | not yet |
+| Field extraction (CSS, embedded JSON) | yes | yes |
 | Crawling, cache | not yet | not yet |
 | Browser rendering, command line tool | not applicable | not yet |
 
@@ -47,6 +47,29 @@ elif result.plan.kind == "use_http":
 else:
     print(result.plan.kind)                 # needs_browser or skip
 ```
+
+### Extract fields
+
+A schema names the fields to pull out. It can be a dict or a `.yaml` or `.json` file:
+
+```python
+from marauders_map import Config, Schema, extract, fetch
+
+schema = Schema.load({
+    "name": "product",
+    "fields": {
+        "title": {"css": "h1", "type": "str", "required": True},
+        "price": {"css": ".price", "type": "float", "default": None},
+    },
+})
+
+result = fetch("https://example.com/p/1", config=Config(per_host_delay=1.0))
+data = extract(result, schema)
+print(data.fields)            # {"title": "...", "price": 19.99}
+print(data.missing_optional)  # optional fields that were not found
+```
+
+`extract` raises `RequiredFieldMissing` when a required field is not found. Pass `Config(signatures=True)` to keep learned selectors between runs, in the platform data directory or in `signature_dir`. `main_content(result)` returns the page's main text.
 
 A refusal by a site is a normal result, not an exception. Errors (bad config, network failure) raise subclasses of `MaraudersError`.
 

@@ -20,7 +20,7 @@ use url::Url;
 ///
 /// # Errors
 /// [`Error::Config`] for an unknown name, a value of the wrong type, an
-/// unsupported feature (`cache`, `signatures`), or a value out of range.
+/// unsupported feature (`cache`), or a value out of range.
 pub(crate) fn config_from_options(options: &Bound<'_, PyDict>) -> Result<Config, Error> {
     let mut builder = Config::builder();
     for (key, value) in options.iter() {
@@ -77,16 +77,6 @@ fn apply(b: ConfigBuilder, name: &str, v: &Bound<'_, PyAny>) -> Result<ConfigBui
         }
         "cache_ttl" => b.cache_ttl(secs(name, v)?),
         "cache_max_bytes" => b.cache_max_bytes(int(name, v)?),
-        // Signature stores are T3.5. Until then, `signatures = False` is the only value.
-        "signatures" => {
-            if flag(name, v)? {
-                return Err(Error::Config(
-                    "signatures = True is not available yet (signature stores land in T3.5)"
-                        .to_owned(),
-                ));
-            }
-            b
-        }
         "retries" => b.retries(int(name, v)?),
         "retry_backoff" => b.retry_backoff(secs(name, v)?),
         "max_dom_nodes" => b.max_dom_nodes(int(name, v)?),
