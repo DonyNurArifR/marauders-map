@@ -1,9 +1,10 @@
-//! Extraction (PLAN 4.12 to 4.13). Owner: rust-extract.
+//! Extraction (PLAN 4.12 to 4.14). Owner: rust-extract.
 //!
 //! Field resolution (PLAN 4.12.1): a JSON path reads the embedded documents
-//! (T3.3); a CSS selector reads the HTML; a field with no match is required
+//! (T3.3); a CSS selector reads the HTML; a CSS field that matches nothing
+//! uses the adaptive fallback (4.14); a field with no value is required
 //! (error), optional with a default (the default), or optional without one
-//! (listed in `missing_optional`). Fallback (4.14) is added in T3.5.
+//! (listed in `missing_optional`). One [`Budget`] covers the whole call.
 
 use serde_json::{Map, Value};
 use url::Url;
@@ -14,21 +15,39 @@ use crate::dom::parse_bounded;
 use crate::error::Error;
 use crate::extract::budget::{Budget, DEFAULT_BUDGET};
 use crate::extract::embedded_json::Embedded;
-use crate::types::{ExtractSource, Extracted, FieldSpec, FieldType, Schema, Selector};
+use crate::extract::fallback::{Learning, Scan, recover};
+use crate::types::{
+    ExtractSource, Extracted, FieldSpec, FieldType, Schema, Selector, SignatureStore,
+};
 
-#[allow(dead_code, reason = "wired into extract_fields by T3.6")]
 pub(crate) mod budget;
-#[allow(dead_code, reason = "wired into extract_fields by T3.6")]
 pub(crate) mod coerce;
-#[allow(dead_code, reason = "wired into extract_fields by T3.6")]
+#[allow(dead_code, reason = "helpers for the T3.6 schema and API layer")]
 pub(crate) mod embedded_json;
-#[allow(dead_code, reason = "wired into extract_fields by T3.6")]
+pub(crate) mod fallback;
 pub(crate) mod jsonpath;
 pub(crate) mod main_content;
 #[allow(dead_code, reason = "called by the schema API in T3.6")]
 pub(crate) mod schema;
-#[allow(dead_code, reason = "wired into extract_fields by T3.6")]
+#[allow(dead_code, reason = "helpers for the T3.6 schema and API layer")]
 pub(crate) mod selectors;
+
+/// Extracts every field of `schema` from `html`. `store`, when given, supplies
+/// and keeps the signatures of `(schema.name, host of url)` (4.14). Warnings
+/// are logged with `tracing`; they are not part of the result.
+///
+/// # Errors
+/// [`Error::RequiredMissing`] for a required field with no match,
+/// [`Error::Extraction`] for a required field that does not coerce, or a page
+/// past the parse limits or the time budget. A store failure is a warning.
+pub fn extract(
+    html: &str,
+    url: &Url,
+    schema: &Schema,
+    store: Option<&dyn SignatureStore>,
+) -> Result<Extracted, Error> {
+    extract_with_warnings(html, url, schema, store).map(|(extracted, _)| extracted)
+}
 
 /// The main content of `html` as plain text (PLAN 4.13): paragraphs are
 /// separated by one blank line and `script`, `nav`, `header`, `footer`, `aside`,
@@ -37,36 +56,28 @@ pub(crate) mod selectors;
 /// # Errors
 /// [`Error::Extraction`] for a page past the parse limits or the time budget.
 pub fn main_content(html: &str) -> Result<String, Error> {
-    let doc = parse_bounded(html)
-        .map_err(|e| Error::Extraction(format!("page exceeds parse limits: {e:?}")))?;
+    let doc = parse_page(html)?;
     main_content::main_content(&doc, &Budget::new(DEFAULT_BUDGET))
 }
 
-/// Extracts every field of `schema` from `html`. Warnings are logged with
-/// `tracing` (see [`extract_with_warnings`]).
+/// [`extract`] that also returns the warnings it raised (dropped list items,
+/// optional fields that failed to coerce, fallback hits).
 ///
 /// # Errors
-/// See [`extract_with_warnings`].
-#[allow(dead_code, reason = "called by the public extract API in T3.6")]
-pub(crate) fn extract_fields(html: &str, url: &Url, schema: &Schema) -> Result<Extracted, Error> {
-    extract_with_warnings(html, url, schema).map(|(extracted, _)| extracted)
-}
-
-/// [`extract_fields`] that also returns the warnings it raised (dropped list
-/// items, optional fields that failed to coerce).
-///
-/// # Errors
-/// [`Error::RequiredMissing`] for a required field with no match,
-/// [`Error::Extraction`] for a required field that does not coerce, or a page
-/// past the parse or text limits.
+/// See [`extract`].
 pub(crate) fn extract_with_warnings(
     html: &str,
     url: &Url,
     schema: &Schema,
+    store: Option<&dyn SignatureStore>,
 ) -> Result<(Extracted, Vec<String>), Error> {
     let doc = parse_page(html)?;
     // The budget starts after the parse, which has its own limits (dom.rs).
-    extract_doc(&doc, url, schema, &Budget::new(DEFAULT_BUDGET))
+    let budget = Budget::new(DEFAULT_BUDGET);
+    let mut learning = Learning::open(store, &schema.name, url);
+    let result = extract_doc(&doc, url, schema, &budget, &mut learning)?;
+    learning.finish();
+    Ok(result)
 }
 
 fn parse_page(html: &str) -> Result<Html, Error> {
@@ -79,6 +90,7 @@ fn extract_doc(
     url: &Url,
     schema: &Schema,
     budget: &Budget,
+    learning: &mut Learning<'_>,
 ) -> Result<(Extracted, Vec<String>), Error> {
     let mut out = Extracted {
         url: url.clone(),
@@ -89,10 +101,37 @@ fn extract_doc(
     };
     let mut warnings = Vec::new();
     let mut embedded: Option<Embedded> = None;
+    let mut scan = Scan::default();
     let (mut from_json, mut from_selector) = (false, false);
     for spec in &schema.fields {
         budget.check()?;
-        match resolve(doc, url, spec, &mut embedded, &mut warnings, budget)? {
+        let attempt = resolve(
+            doc,
+            url,
+            spec,
+            &mut embedded,
+            &mut warnings,
+            learning,
+            budget,
+        )?;
+        let attempt = match attempt {
+            Attempt::NoMatch => match recover(doc, url, spec, learning, &mut scan, budget)? {
+                Some((value, strategy)) => {
+                    push_warning(
+                        &mut warnings,
+                        format!(
+                            "field `{}`: selector matched nothing; fallback `{strategy}` used",
+                            spec.name
+                        ),
+                    );
+                    out.fallback_used.push(spec.name.clone());
+                    Attempt::Found(value, ExtractSource::Selector)
+                }
+                None => Attempt::Missing,
+            },
+            other => other,
+        };
+        match attempt {
             Attempt::Found(value, origin) => {
                 match origin {
                     ExtractSource::EmbeddedJson => from_json = true,
@@ -100,7 +139,7 @@ fn extract_doc(
                 }
                 out.fields.insert(spec.name.clone(), value);
             }
-            Attempt::Missing => absent(spec, &mut out)?,
+            Attempt::Missing | Attempt::NoMatch => absent(spec, &mut out)?,
             Attempt::Invalid(msg) => {
                 if spec.required {
                     return Err(Error::Extraction(format!("field `{}`: {msg}", spec.name)));
@@ -143,6 +182,8 @@ fn push_warning(warnings: &mut Vec<String>, message: String) {
 /// What one field produced.
 enum Attempt {
     Found(Value, ExtractSource),
+    /// A CSS selector matched no element: the fallback (4.14) may still resolve it.
+    NoMatch,
     /// Nothing matched.
     Missing,
     /// Something matched but does not coerce to the field type.
@@ -170,10 +211,11 @@ fn resolve(
     spec: &FieldSpec,
     embedded: &mut Option<Embedded>,
     warnings: &mut Vec<String>,
+    learning: &mut Learning<'_>,
     budget: &Budget,
 ) -> Result<Attempt, Error> {
     match &spec.selector {
-        Selector::Css(css) => css_field(doc, url, spec, css, warnings, budget),
+        Selector::Css(css) => css_field(doc, url, spec, css, warnings, learning, budget),
         Selector::JsonPath(path) => {
             // Parsed once per page, and only when a JSON field needs it (4.12.1).
             let found = match embedded {
@@ -194,12 +236,13 @@ fn css_field(
     spec: &FieldSpec,
     css: &str,
     warnings: &mut Vec<String>,
+    learning: &mut Learning<'_>,
     budget: &Budget,
 ) -> Result<Attempt, Error> {
     let target = selectors::compile(css)?;
     let (elements, truncated) = selectors::matches(doc, &target, budget)?;
     if elements.is_empty() {
-        return Ok(Attempt::Missing);
+        return Ok(Attempt::NoMatch);
     }
     if truncated {
         push_warning(
@@ -213,6 +256,7 @@ fn css_field(
     }
     let mut work = 0_u64;
     let origin = ExtractSource::Selector;
+    let first = elements[0];
     if let FieldType::List(inner) = &spec.kind {
         let mut items = Vec::with_capacity(elements.len());
         for el in elements {
@@ -240,6 +284,7 @@ fn css_field(
             // Every item was dropped: no value, so a required field is missing.
             return Ok(Attempt::Missing);
         }
+        learning.learn(&spec.name, first, budget, &mut work)?;
         return Ok(Attempt::Found(Value::Array(items), origin));
     }
     let el = elements[0];
@@ -251,7 +296,10 @@ fn css_field(
         None => selectors::text_of(el, &mut work, budget)?,
     };
     Ok(match coerce::scalar(&spec.kind, &raw, url) {
-        Ok(value) => Attempt::Found(value, origin),
+        Ok(value) => {
+            learning.learn(&spec.name, el, budget, &mut work)?;
+            Attempt::Found(value, origin)
+        }
         Err(msg) => Attempt::Invalid(msg),
     })
 }
@@ -354,10 +402,20 @@ mod tests {
     use serde_json::json;
     use url::Url;
 
-    use super::extract_with_warnings;
+    use super::extract_with_warnings as extract_inner;
     use crate::error::Error;
     use crate::extract::budget::Budget;
-    use crate::types::{FieldSpec, FieldType, Schema, Selector};
+    use crate::extract::fallback::Learning;
+    use crate::types::{Extracted, FieldSpec, FieldType, Schema, Selector};
+
+    /// [`extract_with_warnings`](super::extract_with_warnings) without a store.
+    fn extract_with_warnings(
+        html: &str,
+        url: &Url,
+        schema: &Schema,
+    ) -> Result<(Extracted, Vec<String>), Error> {
+        extract_inner(html, url, schema, None)
+    }
 
     fn url() -> Url {
         Url::parse("https://shop.example/items/1").unwrap()
@@ -388,7 +446,9 @@ mod tests {
 
     fn run(page: &str, s: &Schema, budget: &Budget) -> Result<(), Error> {
         let doc = super::parse_page(page)?;
-        super::extract_doc(&doc, &url(), s, budget).map(|_| ())
+        let u = url();
+        let mut learning = Learning::open(None, &s.name, &u);
+        super::extract_doc(&doc, &u, s, budget, &mut learning).map(|_| ())
     }
 
     fn assert_over_budget(result: Result<(), Error>) {

@@ -16,6 +16,7 @@ pub mod normalize;
 mod plan;
 pub mod resolver;
 pub mod runtime;
+mod signatures;
 pub mod types;
 
 #[cfg(test)]
@@ -26,10 +27,11 @@ mod test_support;
 pub use classify::classify;
 pub use config::{Config, ConfigBuilder, RobotsMode, Scope, SsrfMode};
 pub use error::Error;
-pub use extract::main_content;
+pub use extract::{extract, main_content};
 pub use fetch::fetch;
 pub use measure::measure;
 pub use plan::plan;
+pub use signatures::FileSignatureStore;
 pub use types::{
     Cache, CacheEntry, CacheError, CacheKey, CrawlError, ExtractSource, Extracted, FetchPlan,
     FetchResult, FieldSpec, FieldType, Link, LinkKind, ResponseParts, Schema, Selector, Signals,

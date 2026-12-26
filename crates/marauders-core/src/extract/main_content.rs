@@ -83,6 +83,26 @@ pub(crate) fn main_content(doc: &Html, budget: &Budget) -> Result<String, Error>
     render(root, budget)
 }
 
+/// Every element that survives the drop rules, in document order, skipping
+/// the subtrees of dropped elements. Iterative.
+pub(crate) fn visible_elements<'a>(
+    doc: &'a Html,
+    budget: &Budget,
+) -> Result<Vec<ElementRef<'a>>, Error> {
+    let mut out = Vec::new();
+    let mut stack = vec![doc.root_element()];
+    while let Some(el) = stack.pop() {
+        budget.check()?;
+        if is_dropped(el) {
+            continue;
+        }
+        out.push(el);
+        let kids: Vec<ElementRef<'a>> = el.children().filter_map(ElementRef::wrap).collect();
+        stack.extend(kids.into_iter().rev());
+    }
+    Ok(out)
+}
+
 /// One surviving element with its measures. `text` is the non-whitespace
 /// character count of the element's visible text, `link` the part of it inside
 /// `a` elements. Both include the descendants once [`measure`] has run.
