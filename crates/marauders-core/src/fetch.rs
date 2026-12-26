@@ -31,7 +31,7 @@ use url::Url;
 use crate::classify::classify;
 use crate::config::Config;
 use crate::error::Error;
-use crate::guard::pinning::{BoxFuture, GetRequest, Head, read_capped};
+use crate::guard::pinning::{BoxFuture, GetRequest, Head, RawResponse, read_capped};
 use crate::guard::{Decision, RunGuard, effective_delay};
 use crate::limits::{self, HostSlot};
 use crate::measure::measure;
@@ -206,7 +206,12 @@ async fn fetch_inner(
         }
         let delay = effective_delay(cfg.per_host_delay, decision.crawl_delay);
         slot.space(delay, deadline).await?;
-        let head = send_with_retries(guard, pause, &slot, &current, deadline, delay).await?;
+        let head = match send_with_retries(guard, pause, &slot, &current, deadline, delay).await? {
+            Arrived::Body(resp) => {
+                return page_body(&request_url, &current, resp, warnings, cfg).await;
+            }
+            Arrived::Head(head) => head,
+        };
         if is_stop(&current, &head) {
             return stop_response(&request_url, &current, head, warnings, cfg.max_dom_nodes).await;
         }
@@ -240,7 +245,7 @@ async fn fetch_inner(
             current = next;
             continue;
         }
-        return page_response(&request_url, &current, head, warnings, cfg).await;
+        return Ok(skipped_response(&request_url, &current, head, warnings));
     }
 }
 
@@ -297,42 +302,59 @@ async fn stop_response(
     ))
 }
 
-/// A response that is read as a page: media type, then body to the cap, then
-/// analysis (4.5 steps 6 to 9).
-async fn page_response(
+/// What a send returns: a response whose body was read because it is a page,
+/// or the head of a response whose body is not read (stop, redirect, or an
+/// unsupported media type). Redirect and skipped bodies are never read (I5).
+enum Arrived {
+    Head(Head),
+    Body(RawResponse),
+}
+
+/// A skipped response (unsupported media type): no body read (4.5 step 6).
+fn skipped_response(
     request_url: &Url,
     current: &Url,
     head: Head,
     mut warnings: Vec<String>,
+) -> FetchResult {
+    let Head {
+        status,
+        headers,
+        body,
+    } = head;
+    drop(body);
+    let content_type = header_of(&headers, "content-type").map(str::to_owned);
+    let media = media_for(content_type.as_deref(), &mut warnings);
+    let outcome = Outcome {
+        kind: SiteKind::UnsupportedContent,
+        plan: FetchPlan::Skip {
+            reason: SkipReason::UnsupportedContent { media_type: media },
+        },
+        body: None,
+        warnings: Vec::new(),
+    };
+    finish(request_url, current, status, headers, outcome, warnings)
+}
+
+/// A page whose body was read under the retry loop: size, emptiness, then
+/// analysis (4.5 steps 7 to 9).
+async fn page_body(
+    request_url: &Url,
+    current: &Url,
+    resp: RawResponse,
+    mut warnings: Vec<String>,
     cfg: &Config,
 ) -> Result<FetchResult, Error> {
-    let status = head.status;
-    let headers = head.headers.clone();
-    let content_type = head.header("content-type").map(str::to_owned);
-    let media = media_for(content_type.as_deref(), &mut warnings);
-    if !SUPPORTED_MEDIA.contains(&media.as_str()) {
-        let outcome = Outcome {
-            kind: SiteKind::UnsupportedContent,
-            plan: FetchPlan::Skip {
-                reason: SkipReason::UnsupportedContent { media_type: media },
-            },
-            body: None,
-            warnings: Vec::new(),
-        };
-        return Ok(finish(
-            request_url,
-            current,
-            status,
-            headers,
-            outcome,
-            warnings,
-        ));
-    }
-    let resp = read_capped(head, cfg.max_body_bytes).await?;
     if resp.truncated {
         return Err(Error::BodyTooLarge(cfg.max_body_bytes));
     }
-    if resp.body.is_empty() {
+    let RawResponse {
+        status,
+        headers,
+        body,
+        truncated: _,
+    } = resp;
+    if body.is_empty() {
         let outcome = Outcome {
             kind: SiteKind::Unknown,
             plan: FetchPlan::Skip {
@@ -350,13 +372,15 @@ async fn page_response(
             warnings,
         ));
     }
+    let content_type = header_of(&headers, "content-type").map(str::to_owned);
+    let media = media_for(content_type.as_deref(), &mut warnings);
     let page = Page {
         url: current.clone(),
         status,
         headers: headers.clone(),
         content_type,
         media,
-        body: resp.body,
+        body,
         max_dom_nodes: cfg.max_dom_nodes,
     };
     let outcome = analyze_blocking(page).await?;
@@ -514,12 +538,21 @@ async fn check_with_retries(
     }
 }
 
+/// One attempt's outcome before the retry decision.
+enum Attempt {
+    /// A retryable status (5xx, no challenge header). The body is not read.
+    Retry(Head),
+    Done(Arrived),
+}
+
 /// Sends one hop, retrying per 4.22. Each attempt is sent only with a
-/// non-zero remaining budget. Every retry waits its backoff or `Retry-After`,
-/// then the host spacing again, so `per_host_delay` and `Crawl-delay` still apply.
-/// A retry that would not leave `connect_timeout` returns the last response or
-/// error, as 4.22 says. Retries are decided from the status before any body is
-/// read.
+/// non-zero remaining budget. Retries cover retryable statuses and network
+/// errors, including a reset while the body of a page is read (4.22). Every
+/// retry waits its backoff or `Retry-After`, then the host spacing again, so
+/// `per_host_delay` and Crawl-delay still apply. When a retry cannot run (the
+/// budget or the spacing would pass the deadline), the last response or error
+/// is returned, as 4.22 says; spacing never turns it into `Timeout` (review
+/// round 2).
 async fn send_with_retries(
     guard: &RunGuard,
     pause: &dyn Pause,
@@ -527,7 +560,7 @@ async fn send_with_retries(
     url: &Url,
     deadline: Deadline,
     spacing: Duration,
-) -> Result<Head, Error> {
+) -> Result<Arrived, Error> {
     let cfg = &guard.cfg;
     let allowed = 1 + u32::from(cfg.retries);
     let mut attempt: u32 = 1;
@@ -536,7 +569,7 @@ async fn send_with_retries(
         if remaining.is_zero() {
             return Err(deadline.expired());
         }
-        let outcome = guard
+        let result = match guard
             .transport
             .get(GetRequest {
                 url: url.clone(),
@@ -544,20 +577,69 @@ async fn send_with_retries(
                 timeout: remaining,
                 max_body_bytes: cfg.max_body_bytes,
             })
-            .await;
-        let delay = match &outcome {
-            Ok(head) if is_retryable_status(head.status) => retry_delay(head, cfg, attempt),
+            .await
+        {
+            Err(e) => Err(e),
+            Ok(head) => arrive(url, head, cfg).await,
+        };
+        let delay = match &result {
+            Ok(Attempt::Retry(head)) => retry_delay(head, cfg, attempt),
             Err(Error::Network(_)) => backoff(cfg.retry_backoff, attempt),
-            _ => return outcome,
+            _ => return settle(result),
         };
         if attempt >= allowed || !deadline.allows_sleep(delay, cfg.connect_timeout) {
-            return outcome;
+            return settle(result);
         }
         tracing::debug!(attempt, delay_ms = delay.as_millis(), "retrying");
         pause.pause(delay).await;
-        slot.space(spacing, deadline).await?;
+        if slot.space(spacing, deadline).await.is_err() {
+            return settle(result);
+        }
         attempt += 1;
     }
+}
+
+/// Decides what a received head becomes: a retry, or a response whose body is
+/// read only when it is a page (4.5 steps 5 and 6, I5).
+async fn arrive(url: &Url, head: Head, cfg: &Config) -> Result<Attempt, Error> {
+    if is_retryable_status(head.status) && !challenge_headers(url, &head) {
+        return Ok(Attempt::Retry(head));
+    }
+    if is_stop(url, &head) || redirect_location(&head).is_some() || !media_supported(&head) {
+        return Ok(Attempt::Done(Arrived::Head(head)));
+    }
+    let resp = read_capped(head, cfg.max_body_bytes).await?;
+    Ok(Attempt::Done(Arrived::Body(resp)))
+}
+
+fn settle(result: Result<Attempt, Error>) -> Result<Arrived, Error> {
+    match result {
+        Ok(Attempt::Retry(head)) => Ok(Arrived::Head(head)),
+        Ok(Attempt::Done(arrived)) => Ok(arrived),
+        Err(e) => Err(e),
+    }
+}
+
+/// `true` when the head carries a challenge (4.7 item 1): such a response is
+/// a stop and is never retried (review round 2).
+fn challenge_headers(url: &Url, head: &Head) -> bool {
+    let parts = ResponseParts {
+        url,
+        status: head.status,
+        headers: &head.headers,
+        body_text: "",
+        content_type: None,
+    };
+    let signals = measure(&parts);
+    crate::challenge::detect(&parts, &signals).is_some()
+}
+
+/// The supported media types of 4.5 step 6, a missing type counting as HTML.
+fn media_supported(head: &Head) -> bool {
+    let media = head
+        .header("content-type")
+        .map_or_else(|| "text/html".to_owned(), decode::media_type);
+    SUPPORTED_MEDIA.contains(&media.as_str())
 }
 
 fn is_retryable_status(status: u16) -> bool {

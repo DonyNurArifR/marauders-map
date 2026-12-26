@@ -1038,3 +1038,119 @@ fn proxy_warning_on_ssrf_refusal() {
         r.warnings
     );
 }
+
+// ---- Review round 2 ----
+
+#[test]
+fn challenge_503_is_not_retried() {
+    let t = Arc::new(FakeTransport::default());
+    let url = "https://r2-challenge.test/page";
+    for _ in 0..3 {
+        t.reply(
+            url,
+            503,
+            &[("Retry-After", "0"), ("cf-mitigated", "challenge")],
+            b"",
+        );
+    }
+    let r = run_fake(
+        fake_cfg().retries(2).build().unwrap(),
+        &t,
+        resolver_for("r2-challenge.test", "93.184.216.70"),
+        &TokioPause,
+        url,
+    )
+    .unwrap();
+    assert_eq!(
+        t.sent().len(),
+        1,
+        "a challenge response must not be retried"
+    );
+    assert_eq!(r.kind, SiteKind::Challenge);
+}
+
+#[test]
+fn retry_spacing_past_deadline_returns_last_response() {
+    let t = Arc::new(FakeTransport::default());
+    t.reply(
+        "https://crawl60.test/robots.txt",
+        200,
+        &[],
+        b"User-agent: *\nCrawl-delay: 60\n",
+    );
+    let url = "https://crawl60.test/page";
+    t.reply(url, 503, &[("Retry-After", "0")], b"");
+    t.reply(url, 200, &[("Content-Type", "text/html")], HTML);
+    let cfg = Config::builder()
+        .connect_timeout(Duration::from_secs(1))
+        .total_timeout(Duration::from_secs(30))
+        .per_host_delay(Duration::ZERO)
+        .build()
+        .unwrap();
+    let started = Instant::now();
+    let r = run_fake(
+        cfg,
+        &t,
+        resolver_for("crawl60.test", "93.184.216.71"),
+        &TokioPause,
+        url,
+    );
+    let r = r.expect("spacing past the deadline must return the last response, not Err");
+    assert_eq!(r.status, 503);
+    assert!(
+        matches!(r.plan, FetchPlan::StopAndReport { .. }),
+        "plan {:?}",
+        r.plan
+    );
+    assert_eq!(t.sent().iter().filter(|s| s.url == url).count(), 1);
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn connection_reset_while_reading_200_body_is_retried() {
+    let t = Arc::new(FakeTransport::default());
+    let url = "https://reset-body.test/page";
+    t.reply_with(url, 200, &[("Content-Type", "text/html")], FakeBody::Error);
+    t.reply(url, 200, &[("Content-Type", "text/html")], HTML);
+    let r = run_fake(
+        fake_cfg().build().unwrap(),
+        &t,
+        resolver_for("reset-body.test", "93.184.216.72"),
+        &TokioPause,
+        url,
+    )
+    .expect("a reset while reading a 200 body must be retried per 4.22");
+    assert_eq!(r.status, 200);
+    assert!(r.body.is_some());
+    assert_eq!(t.sent().len(), 2);
+}
+
+#[test]
+fn header_challenge_on_200_and_202_stops_without_body_read() {
+    for status in [200u16, 202] {
+        let t = Arc::new(FakeTransport::default());
+        let url = "https://r2-hdr.test/page";
+        t.reply_with(
+            url,
+            status,
+            &[("Content-Type", "text/html"), ("cf-mitigated", "challenge")],
+            FakeBody::Hang,
+        );
+        let cfg = fake_cfg()
+            .total_timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let r = run_fake(
+            cfg,
+            &t,
+            resolver_for("r2-hdr.test", "93.184.216.73"),
+            &TokioPause,
+            url,
+        )
+        .unwrap();
+        assert_eq!(r.status, status);
+        assert_eq!(r.kind, SiteKind::Challenge, "status {status}");
+        assert!(r.body.is_none(), "status {status}");
+        assert!(t.body_reads().is_empty(), "status {status}: body read");
+    }
+}

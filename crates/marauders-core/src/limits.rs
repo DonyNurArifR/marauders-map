@@ -162,3 +162,49 @@ mod tests {
         assert!(elapsed >= Duration::from_millis(150), "elapsed {elapsed:?}");
     }
 }
+
+#[cfg(test)]
+mod deadline_tests {
+    use std::time::Duration;
+
+    use url::Url;
+
+    use super::acquire;
+    use crate::fetch::Deadline;
+    use crate::runtime::block_on;
+
+    #[test]
+    fn nothing_reserved_past_deadline() {
+        let url = Url::parse("http://reserve-test.invalid:8082/").unwrap();
+        let (refused, later) = block_on(async {
+            let slot = acquire(&url, 2).await.unwrap();
+            // First start is immediate and reserves 400 ms ahead.
+            slot.space(
+                Duration::from_millis(400),
+                Deadline::new(Duration::from_secs(10)),
+            )
+            .await
+            .unwrap();
+            // Next start would be at +400 ms, past a 300 ms deadline: refused.
+            let refused = slot
+                .space(
+                    Duration::from_secs(10),
+                    Deadline::new(Duration::from_millis(300)),
+                )
+                .await;
+            // If the refusal had reserved +10 s, this would be refused too.
+            let started = tokio::time::Instant::now();
+            let later = slot
+                .space(
+                    Duration::from_secs(1),
+                    Deadline::new(Duration::from_secs(2)),
+                )
+                .await;
+            (refused.is_err(), (later.is_ok(), started.elapsed()))
+        })
+        .unwrap();
+        assert!(refused, "a start past the deadline must be refused");
+        assert!(later.0, "the refused call must not reserve time");
+        assert!(later.1 < Duration::from_secs(1), "waited {:?}", later.1);
+    }
+}
