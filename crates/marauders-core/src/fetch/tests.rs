@@ -364,6 +364,54 @@ fn redirect_to_private_refused_via_transport_seam() {
 }
 
 #[test]
+fn redirect_to_private_is_refused_after_hop() {
+    // Two public hops succeed; the third hop points at a private address and
+    // must be refused by its own check, with nothing sent to it.
+    let resolver: Arc<dyn Resolver> = Arc::new(
+        MapResolver::default()
+            .with("public.test", &["93.184.216.34"])
+            .with("second.test", &["93.184.216.35"])
+            .with("internal.test", &["10.0.0.5"]),
+    );
+    let transport = Arc::new(FakeTransport::default());
+    transport.reply(
+        "https://public.test/start",
+        302,
+        &[("Location", "https://second.test/middle")],
+        b"",
+    );
+    transport.reply(
+        "https://second.test/middle",
+        302,
+        &[("Location", "https://internal.test/secret")],
+        b"",
+    );
+    let cfg = Config::builder()
+        .robots(RobotsMode::Ignore)
+        .build()
+        .unwrap();
+    let guard = RunGuard::new(cfg, resolver, Arc::clone(&transport) as Arc<dyn Transport>);
+    let u = Url::parse("https://public.test/start").unwrap();
+    let r = block_on(fetch_with(&guard, &TokioPause, &u))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        r.plan,
+        FetchPlan::StopAndReport {
+            reason: StopReason::SsrfBlocked {
+                address: "10.0.0.5".to_owned()
+            }
+        }
+    );
+    let urls: Vec<String> = transport.sent().into_iter().map(|s| s.url).collect();
+    assert_eq!(
+        urls,
+        vec!["https://public.test/start", "https://second.test/middle"],
+        "the private hop must not be sent"
+    );
+}
+
+#[test]
 fn no_env_proxy_used() {
     const CHILD: &str = "MARAUDERS_T23_PROXY_CHILD";
     if std::env::var_os(CHILD).is_some() {

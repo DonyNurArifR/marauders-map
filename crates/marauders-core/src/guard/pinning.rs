@@ -484,6 +484,102 @@ mod tests {
     }
 
     #[test]
+    fn pinned_address_used_for_connection() {
+        // The guard validates a test address through a resolver mock and pins
+        // it. The connect-time resolver then answers with that pinned list and
+        // never consults the system resolver, which cannot resolve this name.
+        use std::str::FromStr;
+        use std::sync::Arc;
+
+        use reqwest::dns::{Name, Resolve};
+
+        use super::PinnedResolver;
+        use crate::guard::RunGuard;
+        use crate::guard::pinning::Transport;
+        use crate::resolver::Resolver;
+        use crate::test_support::MapResolver;
+
+        let cfg = Config::builder()
+            .robots(crate::config::RobotsMode::Ignore)
+            .build()
+            .unwrap();
+        let transport = Arc::new(ReqwestTransport::new(&cfg).unwrap());
+        let resolver: Arc<dyn Resolver> =
+            Arc::new(MapResolver::default().with("pinned.test", &["93.184.216.34"]));
+        let guard = RunGuard::new(cfg, resolver, Arc::clone(&transport) as Arc<dyn Transport>);
+        let url = Url::parse("https://pinned.test/").unwrap();
+        let decision = block_on(guard.check(&url)).unwrap().unwrap();
+        assert_eq!(decision.stop, None);
+
+        let connect = PinnedResolver {
+            table: Arc::clone(&transport.table),
+            allow_unpinned: false,
+            system_host: None,
+            lookup_timeout: Duration::from_secs(1),
+        };
+        let name = Name::from_str("pinned.test").unwrap();
+        let addrs: Vec<std::net::SocketAddr> =
+            block_on(connect.resolve(name)).unwrap().unwrap().collect();
+        assert_eq!(
+            addrs,
+            vec![std::net::SocketAddr::new(
+                "93.184.216.34".parse().unwrap(),
+                0
+            )]
+        );
+    }
+
+    #[test]
+    fn dns_rebinding_second_lookup_ignored() {
+        // The first lookup validates a public address. The second answer for
+        // the same name is private. The fetch must send to the pinned address
+        // and must not look the name up again.
+        use std::sync::Arc;
+
+        use crate::config::RobotsMode;
+        use crate::fetch::{TokioPause, fetch_with};
+        use crate::guard::RunGuard;
+        use crate::guard::pinning::Transport;
+        use crate::resolver::Resolver;
+        use crate::test_support::{FakeTransport, SequenceResolver};
+        use crate::types::{FetchPlan, StopReason};
+
+        let resolver = Arc::new(SequenceResolver::new(&[&["93.184.216.34"], &["10.0.0.5"]]));
+        let transport = Arc::new(FakeTransport::default());
+        let cfg = Config::builder()
+            .robots(RobotsMode::Ignore)
+            .build()
+            .unwrap();
+        let guard = RunGuard::new(
+            cfg,
+            Arc::clone(&resolver) as Arc<dyn Resolver>,
+            Arc::clone(&transport) as Arc<dyn Transport>,
+        );
+        transport.reply(
+            "https://rebind.test/page",
+            200,
+            &[("Content-Type", "text/html")],
+            b"<html><body><p>ok</p></body></html>",
+        );
+        let url = Url::parse("https://rebind.test/page").unwrap();
+        let got = block_on(fetch_with(&guard, &TokioPause, &url))
+            .unwrap()
+            .unwrap();
+        assert_ne!(
+            got.plan,
+            FetchPlan::StopAndReport {
+                reason: StopReason::SsrfBlocked {
+                    address: "10.0.0.5".to_owned()
+                }
+            }
+        );
+        let sent = transport.sent();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].pinned, Some(vec!["93.184.216.34".parse().unwrap()]));
+        assert_eq!(resolver.calls(), 1, "the second lookup must not happen");
+    }
+
+    #[test]
     fn pinned_address_is_used_for_the_connection() {
         let port = serve(vec![
             b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec(),
