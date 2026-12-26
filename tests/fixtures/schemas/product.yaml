@@ -1,0 +1,10 @@
+# Shared extraction schema for the synthetic framework fixtures (PLAN 9.3, T3.7).
+# Every field is a CSS selector, so one schema reads each fixture's rendered markup.
+name: product
+fields:
+  title: { css: ".product-title", type: str, required: true }
+  price: { css: ".price", type: float, default: null }
+  sku: { css: ".sku", type: str }
+  rating: { css: ".rating", type: float, default: null }
+  image: { css: "img.product-image::attr(src)", type: url, default: null }
+  tags: { css: ".tag", type: "list[str]" }

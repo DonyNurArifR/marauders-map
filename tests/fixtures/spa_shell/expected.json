@@ -1,1 +1,8 @@
-{"kind": "ClientRendered", "plan": "NeedsBrowser"}
+{
+  "kind": "ClientRendered",
+  "plan": "NeedsBrowser",
+  "extract": {
+    "error": "RequiredFieldMissing",
+    "field": "title"
+  }
+}
