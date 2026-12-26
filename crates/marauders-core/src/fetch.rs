@@ -596,12 +596,31 @@ fn cacheable(fetched: &Fetched) -> Option<CacheEntry> {
     {
         return None;
     }
-
+    if not_storable(&result.headers) {
+        return None;
+    }
     Some(CacheEntry {
         status: result.status,
         headers: result.headers.clone(),
         body: result.body.clone()?,
         stored_at: result.fetched_at,
+    })
+}
+
+/// `Cache-Control` `no-store` or `private`, or `Vary: *`: the response is for
+/// one client, or cannot be matched later, so it is never stored (fix round 1).
+fn not_storable(headers: &[(String, String)]) -> bool {
+    headers.iter().any(|(name, value)| {
+        if name.eq_ignore_ascii_case("cache-control") {
+            value
+                .split(',')
+                .map(|token| token.trim().to_ascii_lowercase())
+                .any(|token| token == "no-store" || token == "private")
+        } else if name.eq_ignore_ascii_case("vary") {
+            value.split(',').any(|token| token.trim() == "*")
+        } else {
+            false
+        }
     })
 }
 

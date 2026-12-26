@@ -33,8 +33,12 @@ const OVERHEAD: u64 = 64;
 const FILE_VERSION: u32 = 1;
 /// Extra bytes allowed for the header line when a file is read back.
 const HEADER_ALLOWANCE: u64 = 1024 * 1024;
-/// Extension of entry files. Temp files start with `.` and never match.
+/// Extension of entry files.
 const ENTRY_EXT: &str = "entry";
+/// Prefix of temp files written before a rename. A temp file older than this
+/// is left by a crashed write and is removed.
+const TEMP_PREFIX: &str = ".tmp-";
+const STALE_TEMP: Duration = Duration::from_secs(600);
 
 /// Cache key for a request (4.15). SHA-256 over the method, the normalized URL
 /// and every setting that changes the stored result: `Accept`, `User-Agent`,
@@ -303,17 +307,7 @@ fn create_private_dir(dir: &Path) -> Result<(), CacheError> {
         }
         Err(error) => return Err(io_error(&error)),
     }
-    restrict_dir(dir)
-}
-
-#[cfg(unix)]
-fn restrict_dir(dir: &Path) -> Result<(), CacheError> {
-    use std::os::unix::fs::PermissionsExt as _;
-    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|e| io_error(&e))
-}
-
-#[cfg(not(unix))]
-fn restrict_dir(_dir: &Path) -> Result<(), CacheError> {
+    // A directory that already exists keeps its permissions: it is not chmod-ed.
     Ok(())
 }
 
@@ -392,19 +386,33 @@ impl Cache for DiskCache {
         if size > self.max_bytes {
             return Ok(());
         }
-        self.make_room(&path, size)?;
+        if !self.make_room(&path, size)? {
+            tracing::debug!("cache is full of in-progress writes; result not stored");
+            return Ok(());
+        }
         write_atomic(&self.dir, &path, &bytes, self.take_injected_failure())
     }
 }
 
 impl DiskCache {
-    /// Removes the oldest entry files until `incoming` more bytes fit.
-    fn make_room(&self, target: &Path, incoming: u64) -> Result<(), CacheError> {
+    /// Makes room for `incoming` bytes. Temp files older than `STALE_TEMP` are
+    /// removed; fresh temp files are counted but not removed. The oldest entry
+    /// files go first. `false` when the bytes still do not fit.
+    fn make_room(&self, target: &Path, incoming: u64) -> Result<bool, CacheError> {
         let read = fs::read_dir(&self.dir).map_err(|e| io_error(&e))?;
-        let mut files: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
+        let now = SystemTime::now();
+        let mut entries: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
+        let mut temp_bytes: u64 = 0;
         for item in read.flatten() {
             let path = item.path();
-            if path == target || path.extension().and_then(|e| e.to_str()) != Some(ENTRY_EXT) {
+            if path == target {
+                continue;
+            }
+            let name = item.file_name();
+            let name = name.to_string_lossy();
+            let is_temp = name.starts_with(TEMP_PREFIX);
+            let is_entry = path.extension().and_then(|e| e.to_str()) == Some(ENTRY_EXT);
+            if !is_temp && !is_entry {
                 continue;
             }
             let Ok(meta) = fs::symlink_metadata(&path) else {
@@ -414,18 +422,27 @@ impl DiskCache {
                 continue;
             }
             let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-            files.push((modified, meta.len(), path));
+            if is_temp {
+                if now.duration_since(modified).unwrap_or_default() >= STALE_TEMP {
+                    remove_quietly(&path);
+                } else {
+                    temp_bytes = temp_bytes.saturating_add(meta.len());
+                }
+                continue;
+            }
+            entries.push((modified, meta.len(), path));
         }
-        let mut total: u64 = files.iter().map(|(_, len, _)| *len).sum();
-        files.sort();
-        for (_, len, path) in files {
+        let mut total: u64 =
+            temp_bytes.saturating_add(entries.iter().map(|(_, len, _)| *len).sum::<u64>());
+        entries.sort();
+        for (_, len, path) in entries {
             if total.saturating_add(incoming) <= self.max_bytes {
                 break;
             }
             remove_quietly(&path);
             total = total.saturating_sub(len);
         }
-        Ok(())
+        Ok(total.saturating_add(incoming) <= self.max_bytes)
     }
 }
 
@@ -445,7 +462,10 @@ fn write_atomic(
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
     let count = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let temp = dir.join(format!(".tmp-{}-{count}-{nanos}", std::process::id()));
+    let temp = dir.join(format!(
+        "{TEMP_PREFIX}{}-{count}-{nanos}",
+        std::process::id()
+    ));
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]

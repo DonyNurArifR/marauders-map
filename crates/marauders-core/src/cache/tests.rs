@@ -428,3 +428,76 @@ fn cache_hit_still_passes_ssrf() {
     assert!(matches!(result.plan, FetchPlan::StopAndReport { .. }));
     assert!(transport.sent().is_empty());
 }
+
+/// Stores made for one 200 response with the given extra headers.
+fn stores_for(extra: &[(&str, &str)]) -> usize {
+    let cache = Arc::new(CountingCache::new());
+    let transport = Arc::new(FakeTransport::default());
+    let mut headers = vec![("content-type", "text/html")];
+    headers.extend_from_slice(extra);
+    transport.reply(PAGE, 200, &headers, &html_body());
+    let _ = fetch_once(&guard(cfg_with(cache.clone()), &transport)).unwrap();
+    cache.puts.load(Ordering::SeqCst)
+}
+
+#[test]
+fn no_store_private_and_vary_star_not_cached() {
+    assert_eq!(stores_for(&[("cache-control", "no-store")]), 0, "no-store");
+    assert_eq!(
+        stores_for(&[("cache-control", "max-age=60, private")]),
+        0,
+        "private"
+    );
+    assert_eq!(stores_for(&[("vary", "Accept-Language, *")]), 0, "Vary: *");
+    assert_eq!(
+        stores_for(&[("cache-control", "public, max-age=60")]),
+        1,
+        "a public response is stored"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn open_does_not_chmod_existing_dir() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new("nochmod");
+    std::fs::create_dir_all(dir.path()).unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let _cache = DiskCache::open(dir.path(), 1 << 20).unwrap();
+    let mode = std::fs::metadata(dir.path()).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o755, "an existing directory keeps its permissions");
+}
+
+#[test]
+fn stale_temp_removed_and_fresh_temp_counted() {
+    let dir = TempDir::new("temps");
+    let cache = DiskCache::open(dir.path(), 2_000).unwrap();
+    // A fresh temp file counts toward the cap: 1000 + the new entry is over 2000.
+    let fresh = dir.path().join(".tmp-fresh");
+    std::fs::write(&fresh, vec![b'f'; 1000]).unwrap();
+    let body = "z".repeat(1100);
+    cache
+        .put(&key(), entry(&body, OffsetDateTime::now_utc()))
+        .unwrap();
+    assert!(matches!(cache.get(&key()), Ok(None)), "no room: not stored");
+    assert!(fresh.exists(), "a fresh temp file is not removed");
+    // A stale temp file (left by a crash) is removed, which frees its bytes.
+    std::fs::remove_file(&fresh).unwrap();
+    let stale = dir.path().join(".tmp-stale");
+    std::fs::write(&stale, vec![b's'; 1000]).unwrap();
+    let old = SystemTime::now() - Duration::from_hours(2);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&stale)
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    cache
+        .put(&key(), entry(&body, OffsetDateTime::now_utc()))
+        .unwrap();
+    assert!(!stale.exists(), "a stale temp file is removed");
+    assert!(
+        matches!(cache.get(&key()), Ok(Some(_))),
+        "the entry now fits"
+    );
+}
