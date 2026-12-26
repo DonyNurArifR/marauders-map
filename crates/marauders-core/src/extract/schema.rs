@@ -4,7 +4,7 @@ use std::io::Read;
 use std::path::Path;
 
 use serde::Deserialize;
-use serde::de::{self, Deserializer, MapAccess, Visitor};
+use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 use url::Url;
 
@@ -85,8 +85,64 @@ fn schema_error(e: &dyn fmt::Display) -> Error {
 }
 
 /// Reads an optional value and keeps an explicit `null` as `Some(Null)`.
+/// A non-finite number (`.nan`, `.inf` in YAML) is an error here: `serde_json`
+/// would otherwise turn it into `null`, which an optional field accepts silently.
 fn present<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
-    Value::deserialize(d).map(Some)
+    d.deserialize_any(DefaultVisitor).map(Some)
+}
+
+struct DefaultVisitor;
+
+impl<'de> Visitor<'de> for DefaultVisitor {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON value")
+    }
+
+    fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
+        Ok(Value::Bool(v))
+    }
+
+    fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
+        Ok(Value::from(v))
+    }
+
+    fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
+        Ok(Value::from(v))
+    }
+
+    fn visit_f64<E: de::Error>(self, v: f64) -> Result<Value, E> {
+        if v.is_finite() {
+            Ok(Value::from(v))
+        } else {
+            Err(E::custom("a default must be a finite number"))
+        }
+    }
+
+    fn visit_str<E>(self, v: &str) -> Result<Value, E> {
+        Ok(Value::String(v.to_owned()))
+    }
+
+    fn visit_string<E>(self, v: String) -> Result<Value, E> {
+        Ok(Value::String(v))
+    }
+
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_none<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Value, A::Error> {
+        Value::deserialize(de::value::SeqAccessDeserializer::new(seq)).map_err(de::Error::custom)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Value, A::Error> {
+        Value::deserialize(de::value::MapAccessDeserializer::new(map)).map_err(de::Error::custom)
+    }
 }
 
 #[derive(Deserialize)]
@@ -362,6 +418,18 @@ fields:
         let yaml = lines.join("\n");
         let msg = config_msg(from_yaml_str(&yaml));
         assert!(msg.contains("repetition"), "{msg}");
+    }
+
+    #[test]
+    fn schema_rejects_non_finite_default() {
+        for literal in [".nan", ".inf", "-.inf"] {
+            let yaml =
+                format!("name: p\nfields:\n  x: {{ css: a, type: float, default: {literal} }}\n");
+            assert!(
+                config_msg(from_yaml_str(&yaml)).contains("finite"),
+                "{literal}"
+            );
+        }
     }
 
     #[test]

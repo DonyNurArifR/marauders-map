@@ -74,7 +74,10 @@ pub(crate) fn extract_with_warnings(
                 if spec.required {
                     return Err(Error::Extraction(format!("field `{}`: {msg}", spec.name)));
                 }
-                warnings.push(format!("field `{}`: {msg}; treated as missing", spec.name));
+                push_warning(
+                    &mut warnings,
+                    format!("field `{}`: {msg}; treated as missing", spec.name),
+                );
                 absent(spec, &mut out)?;
             }
         }
@@ -90,6 +93,20 @@ pub(crate) fn extract_with_warnings(
         tracing::warn!("{w}");
     }
     Ok((out, warnings))
+}
+
+/// Most warnings kept for one extraction. Later ones are counted, not stored.
+const MAX_WARNINGS: usize = 100;
+
+/// Records a warning, up to [`MAX_WARNINGS`]; one final line says more were dropped.
+fn push_warning(warnings: &mut Vec<String>, message: String) {
+    match warnings.len().cmp(&MAX_WARNINGS) {
+        std::cmp::Ordering::Less => warnings.push(message),
+        std::cmp::Ordering::Equal => {
+            warnings.push(format!("further warnings suppressed after {MAX_WARNINGS}"));
+        }
+        std::cmp::Ordering::Greater => {}
+    }
 }
 
 /// What one field produced.
@@ -139,6 +156,73 @@ fn resolve(
     }
 }
 
+fn css_field(
+    doc: &Html,
+    url: &Url,
+    spec: &FieldSpec,
+    css: &str,
+    warnings: &mut Vec<String>,
+) -> Result<Attempt, Error> {
+    let target = selectors::compile(css)?;
+    let (elements, truncated) = selectors::matches(doc, &target)?;
+    if elements.is_empty() {
+        return Ok(Attempt::Missing);
+    }
+    if truncated {
+        push_warning(
+            warnings,
+            format!(
+                "field `{}`: more than {} matches, the rest were dropped",
+                spec.name,
+                selectors::MAX_MATCHES
+            ),
+        );
+    }
+    let mut work = 0_u64;
+    let origin = ExtractSource::Selector;
+    if let FieldType::List(inner) = &spec.kind {
+        let mut items = Vec::with_capacity(elements.len());
+        for el in elements {
+            let raw = match &target.attr {
+                Some(attr) => el.value().attr(attr).map(str::to_owned),
+                None => Some(selectors::text_of(el, &mut work)?),
+            };
+            match raw.map(|r| coerce::scalar(inner, &r, url)) {
+                Some(Ok(value)) => items.push(value),
+                Some(Err(msg)) => {
+                    push_warning(
+                        warnings,
+                        format!("field `{}`: dropped item ({msg})", spec.name),
+                    );
+                }
+                None => {
+                    push_warning(
+                        warnings,
+                        format!("field `{}`: dropped item (attribute missing)", spec.name),
+                    );
+                }
+            }
+        }
+        if items.is_empty() {
+            // Every item was dropped: no value, so a required field is missing.
+            return Ok(Attempt::Missing);
+        }
+        return Ok(Attempt::Found(Value::Array(items), origin));
+    }
+    let el = elements[0];
+    let raw = match &target.attr {
+        Some(attr) => match el.value().attr(attr) {
+            Some(value) => value.to_owned(),
+            None => return Ok(Attempt::Invalid(format!("attribute `{attr}` missing"))),
+        },
+        None => selectors::text_of(el, &mut work)?,
+    };
+    Ok(match coerce::scalar(&spec.kind, &raw, url) {
+        Ok(value) => Attempt::Found(value, origin),
+        Err(msg) => Attempt::Invalid(msg),
+    })
+}
+
 /// A JSON path field. The first embedded document with a match is used.
 /// A JSON path never falls back to HTML (4.12.1 step 3).
 fn json_field(
@@ -160,87 +244,67 @@ fn json_field(
         }
     }
     if matches.is_empty() {
+        // A source that looked like a payload but did not parse may have held
+        // the value: report that rather than a silent miss (PLAN 4.6.1).
+        if !found.broken().is_empty() {
+            return Err(Error::Extraction(format!(
+                "embedded JSON could not be read ({} source(s)) and none has `{path_text}`",
+                found.broken().len()
+            )));
+        }
         return Ok(Attempt::Missing);
     }
     if truncated {
-        warnings.push(format!(
-            "field `{}`: more than {} matches, the rest were dropped",
-            spec.name,
-            jsonpath::MAX_WILDCARD_MATCHES
-        ));
+        push_warning(
+            warnings,
+            format!(
+                "field `{}`: more than {} matches, the rest were dropped",
+                spec.name,
+                jsonpath::MAX_WILDCARD_MATCHES
+            ),
+        );
     }
     let origin = ExtractSource::EmbeddedJson;
     if let FieldType::List(inner) = &spec.kind {
-        let mut items = Vec::with_capacity(matches.len());
-        for value in matches {
-            match coerce::json_value(inner, value, url) {
-                Ok(Some(item)) => items.push(item),
-                Ok(None) => {}
-                Err(msg) => warnings.push(format!("field `{}`: dropped item ({msg})", spec.name)),
+        // A list field takes the elements of an array match, and each other match as one item.
+        let mut items = Vec::new();
+        'matches: for value in matches {
+            let candidates: Vec<&Value> = match value {
+                Value::Array(elements) => elements.iter().collect(),
+                other => vec![other],
+            };
+            for candidate in candidates {
+                if items.len() == jsonpath::MAX_WILDCARD_MATCHES {
+                    push_warning(
+                        warnings,
+                        format!(
+                            "field `{}`: more than {} items, the rest were dropped",
+                            spec.name,
+                            jsonpath::MAX_WILDCARD_MATCHES
+                        ),
+                    );
+                    break 'matches;
+                }
+                match coerce::json_value(inner, candidate, url) {
+                    Ok(Some(item)) => items.push(item),
+                    Ok(None) => {}
+                    Err(msg) => {
+                        push_warning(
+                            warnings,
+                            format!("field `{}`: dropped item ({msg})", spec.name),
+                        );
+                    }
+                }
             }
+        }
+        if items.is_empty() {
+            return Ok(Attempt::Missing);
         }
         return Ok(Attempt::Found(Value::Array(items), origin));
     }
     Ok(match coerce::json_value(&spec.kind, matches[0], url) {
         Ok(Some(value)) => Attempt::Found(value, origin),
         Ok(None) => Attempt::Missing,
-        Err(msg) => Attempt::Invalid(msg),
-    })
-}
-
-fn css_field(
-    doc: &Html,
-    url: &Url,
-    spec: &FieldSpec,
-    css: &str,
-    warnings: &mut Vec<String>,
-) -> Result<Attempt, Error> {
-    let target = selectors::compile(css)?;
-    let (elements, truncated) = selectors::matches(doc, &target)?;
-    if elements.is_empty() {
-        return Ok(Attempt::Missing);
-    }
-    if truncated {
-        warnings.push(format!(
-            "field `{}`: more than {} matches, the rest were dropped",
-            spec.name,
-            selectors::MAX_MATCHES
-        ));
-    }
-    let mut work = 0_u64;
-    let origin = ExtractSource::Selector;
-    if let FieldType::List(inner) = &spec.kind {
-        let mut items = Vec::with_capacity(elements.len());
-        for el in elements {
-            let raw = match &target.attr {
-                Some(attr) => el.value().attr(attr).map(str::to_owned),
-                None => Some(selectors::text_of(el, &mut work)?),
-            };
-            match raw.map(|r| coerce::scalar(inner, &r, url)) {
-                Some(Ok(value)) => items.push(value),
-                Some(Err(msg)) => {
-                    warnings.push(format!("field `{}`: dropped item ({msg})", spec.name));
-                }
-                None => {
-                    warnings.push(format!(
-                        "field `{}`: dropped item (attribute missing)",
-                        spec.name
-                    ));
-                }
-            }
-        }
-        return Ok(Attempt::Found(Value::Array(items), origin));
-    }
-    let el = elements[0];
-    let raw = match &target.attr {
-        Some(attr) => match el.value().attr(attr) {
-            Some(value) => value.to_owned(),
-            None => return Ok(Attempt::Invalid(format!("attribute `{attr}` missing"))),
-        },
-        None => selectors::text_of(el, &mut work)?,
-    };
-    Ok(match coerce::scalar(&spec.kind, &raw, url) {
-        Ok(value) => Attempt::Found(value, origin),
         Err(msg) => Attempt::Invalid(msg),
     })
 }
@@ -328,6 +392,75 @@ mod tests {
             Some(&json!("https://shop.example/p/2"))
         );
         assert_eq!(out.source, crate::types::ExtractSource::EmbeddedJson);
+    }
+
+    #[test]
+    fn json_list_expands_array_matches() {
+        let page =
+            r#"<html><body><script id="__NEXT_DATA__">{"tags":["a","b"]}</script></body></html>"#;
+        let mut tags = field("tags", "", FieldType::List(Box::new(FieldType::Str)), false);
+        tags.selector = Selector::JsonPath("$.tags".to_owned());
+        let (out, _) = extract_with_warnings(page, &url(), &schema(vec![tags])).unwrap();
+        assert_eq!(out.fields.get("tags"), Some(&json!(["a", "b"])));
+    }
+
+    #[test]
+    fn required_list_with_every_item_dropped_is_missing() {
+        let page = r#"<html><body><span class="t">x</span><span class="t">y</span></body></html>"#;
+        let s = schema(vec![field(
+            "nums",
+            "span.t",
+            FieldType::List(Box::new(FieldType::Int)),
+            true,
+        )]);
+        let err = extract_with_warnings(page, &url(), &s).unwrap_err();
+        assert!(
+            matches!(err, Error::RequiredMissing(ref n) if n == "nums"),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn optional_list_all_dropped_uses_default() {
+        let page = r#"<html><body><span class="t">x</span></body></html>"#;
+        let mut nums = field(
+            "nums",
+            "span.t",
+            FieldType::List(Box::new(FieldType::Int)),
+            false,
+        );
+        nums.default = Some(json!([]));
+        let (out, _) = extract_with_warnings(page, &url(), &schema(vec![nums])).unwrap();
+        assert_eq!(out.fields.get("nums"), Some(&json!([])));
+    }
+
+    #[test]
+    fn warnings_are_capped_and_echoes_clipped() {
+        let long = "z".repeat(500);
+        let items = format!(r#"<span class="t">{long}</span>"#).repeat(300);
+        let page = format!("<html><body>{items}</body></html>");
+        let s = schema(vec![field(
+            "nums",
+            "span.t",
+            FieldType::List(Box::new(FieldType::Int)),
+            false,
+        )]);
+        let (out, warnings) = extract_with_warnings(&page, &url(), &s).unwrap();
+        assert_eq!(out.missing_optional, vec!["nums".to_owned()]);
+        assert!(warnings.len() <= 101, "{}", warnings.len());
+        assert!(warnings.iter().all(|w| w.len() < 300), "echo not clipped");
+    }
+
+    #[test]
+    fn broken_source_surfaces_only_without_a_good_one() {
+        let mut title = field("title", "", FieldType::Str, true);
+        title.selector = Selector::JsonPath("$.data.title".to_owned());
+        let broken = r#"<html><body><script>window.__NUXT__=(function(a){return a}("x"));</script></body></html>"#;
+        let err = extract_with_warnings(broken, &url(), &schema(vec![title.clone()])).unwrap_err();
+        assert!(matches!(err, Error::Extraction(_)), "{err:?}");
+        let good = r#"<html><body><script id="__NEXT_DATA__">{"data":{"title":"T"}}</script><script>window.__NUXT__=(function(a){return a}("x"));</script></body></html>"#;
+        let (out, _) = extract_with_warnings(good, &url(), &schema(vec![title])).unwrap();
+        assert_eq!(out.fields.get("title"), Some(&json!("T")));
     }
 
     #[test]

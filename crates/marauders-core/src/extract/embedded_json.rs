@@ -4,6 +4,10 @@
 //! `window.__NUXT__` assignment (Nuxt), and `SvelteKit` fetched-data scripts.
 //! Every payload is parsed with `serde_json`, whose recursion limit applies.
 //! Nothing here recurses on input depth.
+//!
+//! A source that matches a marker but does not parse is recorded in
+//! [`Embedded::broken`], not raised: it becomes an error only when no other
+//! source has the requested path (see `extract::json_field`).
 
 use scraper::Html;
 use serde_json::Value;
@@ -29,14 +33,16 @@ pub(crate) struct EmbeddedDoc {
 #[derive(Debug, Default, Clone, PartialEq)]
 pub(crate) struct Embedded {
     docs: Vec<EmbeddedDoc>,
+    /// Sources that matched a marker but did not parse, as messages without
+    /// any payload text.
+    broken: Vec<String>,
 }
 
 impl Embedded {
     /// Finds and parses the embedded documents of a parsed page.
     ///
     /// # Errors
-    /// [`Error::Extraction`] for a payload that is not valid JSON, or when the
-    /// payloads together exceed the byte budget.
+    /// [`Error::Extraction`] only when the script text read exceeds the byte budget.
     pub(crate) fn find(doc: &Html) -> Result<Self, Error> {
         let mut out = Self::default();
         let mut budget = Budget(MAX_EMBEDDED_BYTES);
@@ -44,35 +50,51 @@ impl Embedded {
             if el.value().name() != "script" {
                 continue;
             }
-            let id = el.value().attr("id");
+            let is_next = el.value().attr("id") == Some("__NEXT_DATA__");
             let sveltekit = el.value().attr("data-sveltekit-fetched").is_some();
-            if id != Some("__NEXT_DATA__") && !sveltekit && !has_nuxt_marker(el) {
+            // Nuxt payloads are read only from JavaScript scripts (see is_javascript).
+            let nuxt_candidate = is_javascript(el.value().attr("type")) && has_nuxt_marker(el);
+            if !is_next && !sveltekit && !nuxt_candidate {
                 continue;
             }
             let text = budget.take_text(el)?;
-            if id == Some("__NEXT_DATA__") {
-                let value = parse_json(&text, "__NEXT_DATA__")?;
-                out.docs.push(EmbeddedDoc {
-                    source: EmbeddedSource::NextData,
-                    value,
-                });
+            if is_next {
+                match parse_json(&text, "__NEXT_DATA__") {
+                    Ok(value) => out.docs.push(EmbeddedDoc {
+                        source: EmbeddedSource::NextData,
+                        value,
+                    }),
+                    Err(message) => out.broken.push(message),
+                }
             } else if sveltekit {
                 // data-b64 bodies are base64 and are not decoded in v1 (PLAN 4.12).
                 if el.value().attr("data-b64").is_none() {
-                    let value = sveltekit_document(&text)?;
-                    out.docs.push(EmbeddedDoc {
-                        source: EmbeddedSource::SvelteKit,
-                        value,
-                    });
+                    match sveltekit_document(&text) {
+                        Ok(value) => out.docs.push(EmbeddedDoc {
+                            source: EmbeddedSource::SvelteKit,
+                            value,
+                        }),
+                        Err(message) => out.broken.push(message),
+                    }
                 }
-            } else if let Some(value) = nuxt_assignment(&text)? {
-                out.docs.push(EmbeddedDoc {
-                    source: EmbeddedSource::Nuxt,
-                    value,
-                });
+            } else {
+                match nuxt_assignments(&text) {
+                    (Some(value), _) => out.docs.push(EmbeddedDoc {
+                        source: EmbeddedSource::Nuxt,
+                        value,
+                    }),
+                    (None, Some(message)) => out.broken.push(message),
+                    (None, None) => {}
+                }
             }
         }
         Ok(out)
+    }
+
+    /// Sources that matched a marker but did not parse. Errors only when no
+    /// other source has the requested path.
+    pub(crate) fn broken(&self) -> &[String] {
+        &self.broken
     }
 
     /// The parsed documents, in document order.
@@ -118,15 +140,30 @@ fn has_nuxt_marker(el: scraper::ElementRef<'_>) -> bool {
     el.text().any(|t| t.contains("window.__NUXT__"))
 }
 
-fn parse_json(text: &str, what: &str) -> Result<Value, Error> {
-    serde_json::from_str(text.trim())
-        .map_err(|e| Error::Extraction(format!("{what} is not valid JSON: {e}")))
+/// True for a script that runs as JavaScript: no type, or a JavaScript MIME
+/// type. `application/ld+json`, `application/json` and template types are not.
+fn is_javascript(script_type: Option<&str>) -> bool {
+    match script_type.map(|t| t.trim().to_ascii_lowercase()) {
+        None => true,
+        Some(t) => matches!(
+            t.as_str(),
+            "" | "text/javascript"
+                | "application/javascript"
+                | "text/ecmascript"
+                | "application/ecmascript"
+                | "module"
+        ),
+    }
+}
+
+fn parse_json(text: &str, what: &str) -> Result<Value, String> {
+    serde_json::from_str(text.trim()).map_err(|e| format!("{what} is not valid JSON: {e}"))
 }
 
 /// `SvelteKit` wraps each fetched response in an object with `status`,
-/// `statusText`, `headers` and `body`. The document exposed is the response body parsed as JSON when it
-/// is a JSON string, otherwise the wrapper itself.
-fn sveltekit_document(text: &str) -> Result<Value, Error> {
+/// `statusText`, `headers` and `body`. The document exposed is the response
+/// body parsed as JSON when it is a JSON string, otherwise the wrapper itself.
+fn sveltekit_document(text: &str) -> Result<Value, String> {
     let envelope = parse_json(text, "SvelteKit fetched data")?;
     let body = envelope.get("body").and_then(Value::as_str);
     Ok(body
@@ -134,27 +171,30 @@ fn sveltekit_document(text: &str) -> Result<Value, Error> {
         .unwrap_or(envelope))
 }
 
-/// The JSON value assigned to the first `window.__NUXT__ =` in `text`. Only a
-/// literal JSON value is read: a payload that uses JavaScript-only syntax is
-/// an extraction error. Trailing text after the value is ignored.
-fn nuxt_assignment(text: &str) -> Result<Option<Value>, Error> {
+/// The first JSON literal assigned to `window.__NUXT__` in `text`, and the
+/// first failure. Only an assignment counts: `==`, `===` and `!=` do not, and
+/// a right-hand side that is not a JSON literal (a JavaScript expression, an
+/// IIFE) is a failure, with no payload in its message.
+fn nuxt_assignments(text: &str) -> (Option<Value>, Option<String>) {
     const MARK: &str = "window.__NUXT__";
+    let mut failure = None;
     for (at, _) in text.match_indices(MARK) {
         let rest = text.get(at + MARK.len()..).unwrap_or_default().trim_start();
-        let Some(literal) = rest.strip_prefix('=') else {
+        let Some(rhs) = rest.strip_prefix('=') else {
             continue;
         };
-        let mut values =
-            serde_json::Deserializer::from_str(literal.trim_start()).into_iter::<Value>();
-        return match values.next() {
-            Some(Ok(value)) => Ok(Some(value)),
-            Some(Err(e)) => Err(Error::Extraction(format!(
-                "window.__NUXT__ is not a JSON literal: {e}"
-            ))),
-            None => Err(Error::Extraction("window.__NUXT__ has no value".to_owned())),
-        };
+        if rhs.starts_with('=') {
+            continue;
+        }
+        let mut values = serde_json::Deserializer::from_str(rhs.trim_start()).into_iter::<Value>();
+        match values.next() {
+            Some(Ok(value)) => return (Some(value), failure),
+            _ => {
+                failure.get_or_insert_with(|| "window.__NUXT__ is not a JSON literal".to_owned());
+            }
+        }
     }
-    Ok(None)
+    (None, failure)
 }
 
 #[cfg(test)]
@@ -205,8 +245,30 @@ mod tests {
     fn broken_json_is_extraction_error_not_panic() {
         let next = r#"<html><body><script id="__NEXT_DATA__">{"props": </script></body></html>"#;
         let nuxt_broken = r#"<html><body><script>window.__NUXT__={"data":</script></body></html>"#;
-        assert!(matches!(find(next), Err(Error::Extraction(_))));
-        assert!(matches!(find(nuxt_broken), Err(Error::Extraction(_))));
+        let next_found = find(next).unwrap();
+        assert_eq!(next_found.broken().len(), 1);
+        assert!(next_found.lookup_pointer("/props").is_none());
+        assert_eq!(find(nuxt_broken).unwrap().broken().len(), 1);
+    }
+
+    #[test]
+    fn script_that_only_mentions_marker_is_ignored() {
+        let html = r#"<html><body><script type="application/ld+json">{"d":"window.__NUXT__={}"}</script><script>if(window.__NUXT__ === undefined){}if(window.__NUXT__ == 1){}</script><script id="__NEXT_DATA__">{"props":{"a":1}}</script></body></html>"#;
+        let found = find(html).unwrap();
+        assert!(found.broken().is_empty());
+        assert_eq!(found.docs().len(), 1);
+        assert_eq!(
+            found.lookup_pointer("/props/a"),
+            Some(&serde_json::json!(1))
+        );
+    }
+
+    #[test]
+    fn nuxt_assignment_that_is_not_a_literal_is_recorded_not_fatal() {
+        let html = r#"<html><body><script>window.__NUXT__=(function(a){return {data:a}}("x"));</script><script>window.__NUXT__ = window.__NUXT__ || {};</script></body></html>"#;
+        let found = find(html).unwrap();
+        assert!(found.is_empty());
+        assert_eq!(found.broken().len(), 2);
     }
 
     #[test]

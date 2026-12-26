@@ -1,24 +1,37 @@
 //! Type coercion (PLAN 4.12.2). Owner: rust-extract.
 //!
-//! Every function bounds its input before it scans it: text longer than
-//! [`MAX_VALUE_CHARS`] is refused, so number and URL work is linear in a
-//! small constant.
+//! Every function bounds its input before it scans it: non-`str` text longer
+//! than [`MAX_VALUE_BYTES`] is refused. Error messages echo at most 64
+//! characters of the input.
 
 use serde_json::Value;
 use url::Url;
 
 use crate::types::FieldType;
 
-/// Longest scalar text coerced, in characters.
-pub(crate) const MAX_VALUE_CHARS: usize = 4096;
+/// Longest non-`str` scalar text coerced, in bytes.
+pub(crate) const MAX_VALUE_BYTES: usize = 16 * 1024;
+
+/// Characters of an input echoed in an error message.
+const MAX_ECHO_CHARS: usize = 64;
+
+/// `text`, cut to [`MAX_ECHO_CHARS`] characters for an error message.
+pub(crate) fn clip(text: &str) -> String {
+    if text.chars().count() <= MAX_ECHO_CHARS {
+        text.to_owned()
+    } else {
+        let head: String = text.chars().take(MAX_ECHO_CHARS).collect();
+        format!("{head}...")
+    }
+}
 
 /// Coerces one scalar text to `kind`. `kind` must not be a list.
 ///
 /// # Errors
-/// The message of a coercion error, which the caller wraps in a field error.
+/// The message of a coercion error, with the input clipped.
 pub(crate) fn scalar(kind: &FieldType, raw: &str, base: &Url) -> Result<Value, String> {
-    if *kind != FieldType::Str && raw.len() > MAX_VALUE_CHARS * 4 {
-        return Err(format!("value longer than {MAX_VALUE_CHARS} characters"));
+    if *kind != FieldType::Str && raw.len() > MAX_VALUE_BYTES {
+        return Err(format!("value longer than {MAX_VALUE_BYTES} bytes"));
     }
     match kind {
         FieldType::Str => Ok(Value::String(
@@ -36,13 +49,18 @@ pub(crate) fn scalar(kind: &FieldType, raw: &str, base: &Url) -> Result<Value, S
 /// booleans coerce only to their own type, or to `str`.
 ///
 /// # Errors
-/// The message of a coercion error.
+/// The message of a coercion error, with the input clipped.
 pub(crate) fn json_value(
     kind: &FieldType,
     value: &Value,
     base: &Url,
 ) -> Result<Option<Value>, String> {
-    let mismatch = || format!("{value} does not coerce to the field type");
+    let mismatch = || {
+        format!(
+            "{} does not coerce to the field type",
+            clip(&value.to_string())
+        )
+    };
     match value {
         Value::Null => Ok(None),
         Value::String(text) => scalar(kind, text, base).map(Some),
@@ -66,52 +84,114 @@ pub(crate) fn json_value(
     }
 }
 
-fn is_ignored_in_number(c: char) -> bool {
-    c.is_whitespace() || c == '\u{a0}' || c == ',' || c == '.'
+/// Whitespace removed, so spaces (and no-break spaces) never separate digits.
+fn compact(raw: &str) -> String {
+    raw.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
-/// Digits after dropping spaces, commas and dots, with a leading sign.
-fn int(raw: &str) -> Result<i64, String> {
-    let cleaned: String = raw.chars().filter(|c| !is_ignored_in_number(*c)).collect();
-    cleaned
-        .parse::<i64>()
-        .map_err(|_| format!("`{raw}` is not an integer"))
-}
-
-/// Like [`int`], with one decimal separator. The rightmost `.` or `,` is the
-/// decimal point when exactly two digits follow it; other separators are
-/// thousands separators.
-fn float(raw: &str) -> Result<Value, String> {
-    let bad = || format!("`{raw}` is not a number");
-    let compact: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
-    let (sign, body) = match compact.strip_prefix('-') {
+/// A leading `-` or `+`, and the rest.
+fn split_sign(text: &str) -> (&str, &str) {
+    match text.strip_prefix('-') {
         Some(rest) => ("-", rest),
-        None => ("", compact.strip_prefix('+').unwrap_or(&compact)),
+        None => ("", text.strip_prefix('+').unwrap_or(text)),
+    }
+}
+
+fn digits(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// True when `text` splits on `sep` into thousands groups: a first group of
+/// one to three digits, then groups of exactly three.
+fn grouped(text: &str, sep: char) -> bool {
+    let mut parts = text.split(sep);
+    let Some(first) = parts.next() else {
+        return false;
     };
-    let last_sep = body.rfind(['.', ',']);
-    let (int_part, frac) = match last_sep {
-        Some(p) if body.len() - p - 1 == 2 => (&body[..p], Some(&body[p + 1..])),
-        _ => (body, None),
+    (1..=3).contains(&first.len()) && digits(first) && parts.all(|p| p.len() == 3 && digits(p))
+}
+
+fn without_separators(text: &str) -> String {
+    text.chars().filter(char::is_ascii_digit).collect()
+}
+
+fn int(raw: &str) -> Result<i64, String> {
+    let bad = || format!("`{}` is not an integer", clip(raw));
+    let text = compact(raw);
+    let (sign, body) = split_sign(&text);
+    let has_dot = body.contains('.');
+    let has_comma = body.contains(',');
+    let valid = match (has_dot, has_comma) {
+        (false, false) => digits(body),
+        (true, false) => grouped(body, '.'),
+        (false, true) => grouped(body, ','),
+        (true, true) => false,
     };
-    let int_digits: String = int_part
-        .chars()
-        .filter(|c| *c != '.' && *c != ',')
-        .collect();
-    let int_digits = if int_digits.is_empty() && frac.is_some() {
-        "0".to_owned()
-    } else {
-        int_digits
-    };
-    let frac_ok = frac.is_none_or(|f| f.bytes().all(|b| b.is_ascii_digit()));
-    let int_ok = !int_digits.is_empty() && int_digits.bytes().all(|b| b.is_ascii_digit());
-    if !int_ok || !frac_ok {
+    if !valid {
         return Err(bad());
     }
-    let text = match frac {
-        Some(f) => format!("{sign}{int_digits}.{f}"),
-        None => format!("{sign}{int_digits}"),
+    format!("{sign}{}", without_separators(body))
+        .parse::<i64>()
+        .map_err(|_| bad())
+}
+
+/// The integer part and the optional fraction digits of a float body, or
+/// `None` when the separators do not form a valid number.
+///
+/// - A lone `.` or `,` is a thousands separator only when it leaves exactly
+///   three digits after it and one to three before it (`1,234`, `1.234`).
+///   Otherwise it is the decimal point (`4.5`, `1,5`, `.5`).
+/// - Repeated single separators must be valid thousands groups.
+/// - With both separators, the rightmost is the decimal point and the other
+///   must form valid thousands groups on its own.
+fn decimal_split(body: &str) -> Option<(String, Option<String>)> {
+    let has_dot = body.contains('.');
+    let has_comma = body.contains(',');
+    match (has_dot, has_comma) {
+        (false, false) => digits(body).then(|| (body.to_owned(), None)),
+        (true, true) => {
+            let p = body.rfind(['.', ','])?;
+            let decimal = body[p..].chars().next()?;
+            let other = if decimal == '.' { ',' } else { '.' };
+            let (int_part, frac) = (&body[..p], &body[p + 1..]);
+            (grouped(int_part, other) && digits(frac))
+                .then(|| (without_separators(int_part), Some(frac.to_owned())))
+        }
+        (dot, _) => {
+            let sep = if dot { '.' } else { ',' };
+            let count = body.matches(sep).count();
+            if count >= 2 {
+                return grouped(body, sep).then(|| (without_separators(body), None));
+            }
+            let p = body.find(sep)?;
+            let (before, after) = (&body[..p], &body[p + 1..]);
+            if !digits(after) {
+                return None;
+            }
+            if after.len() == 3 && (1..=3).contains(&before.len()) && digits(before) {
+                return Some((format!("{before}{after}"), None));
+            }
+            (before.is_empty() || digits(before))
+                .then(|| (before.to_owned(), Some(after.to_owned())))
+        }
+    }
+}
+
+fn float(raw: &str) -> Result<Value, String> {
+    let bad = || format!("`{}` is not a number", clip(raw));
+    let text = compact(raw);
+    let (sign, body) = split_sign(&text);
+    let (int_part, frac) = decimal_split(body).ok_or_else(bad)?;
+    let int_part = if int_part.is_empty() {
+        "0".to_owned()
+    } else {
+        int_part
     };
-    let value: f64 = text.parse().map_err(|_| bad())?;
+    let number = match frac {
+        Some(f) => format!("{sign}{int_part}.{f}"),
+        None => format!("{sign}{int_part}"),
+    };
+    let value: f64 = number.parse().map_err(|_| bad())?;
     serde_json::Number::from_f64(value)
         .map(Value::Number)
         .ok_or_else(bad)
@@ -121,7 +201,7 @@ fn boolean(raw: &str) -> Result<Value, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "true" | "yes" | "1" => Ok(Value::Bool(true)),
         "false" | "no" | "0" => Ok(Value::Bool(false)),
-        _ => Err(format!("`{raw}` is not a boolean")),
+        _ => Err(format!("`{}` is not a boolean", clip(raw))),
     }
 }
 
@@ -133,10 +213,10 @@ fn url(raw: &str, base: &Url) -> Result<Value, String> {
     }
     let resolved = base
         .join(trimmed)
-        .map_err(|_| format!("`{trimmed}` is not a URL"))?;
+        .map_err(|_| format!("`{}` is not a URL", clip(trimmed)))?;
     match resolved.scheme() {
         "http" | "https" => Ok(Value::String(resolved.into())),
-        other => Err(format!("URL scheme `{other}` is not http or https")),
+        other => Err(format!("URL scheme `{}` is not http or https", clip(other))),
     }
 }
 
@@ -182,6 +262,52 @@ mod tests {
         assert_eq!(v("no"), Ok(json!(false)));
         assert_eq!(v("0"), Ok(json!(false)));
         assert!(v("maybe").is_err());
+    }
+
+    #[test]
+    fn int_rejects_non_group_separators() {
+        let v = |s| scalar(&FieldType::Int, s, &base());
+        for bad in ["19.99", "4.5", "1,5", ",,5", "1.234.5"] {
+            assert!(v(bad).is_err(), "{bad}");
+        }
+        assert_eq!(v("1.234"), Ok(json!(1234)));
+    }
+
+    #[test]
+    fn float_lone_separator_is_decimal() {
+        let v = |s| scalar(&FieldType::Float, s, &base());
+        let good: [(&str, f64); 14] = [
+            ("4.5", 4.5),
+            ("1.5", 1.5),
+            ("0.5", 0.5),
+            ("19.9", 19.9),
+            ("1,5", 1.5),
+            ("3,14158", 3.14158),
+            ("1234.5", 1234.5),
+            (".5", 0.5),
+            ("1,234", 1234.0),
+            ("1.234", 1234.0),
+            ("1,234.56", 1234.56),
+            ("1.234,56", 1234.56),
+            ("1,234,567.89", 1_234_567.89),
+            ("1.234.567", 1_234_567.0),
+        ];
+        for (s, n) in good {
+            assert_eq!(v(s), Ok(json!(n)), "{s}");
+        }
+        for bad in ["1,23.45", "1.5,5", "1.234.5", "5.", ",,5", "1..5"] {
+            assert!(v(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn coercion_limit_and_echo_are_bounded() {
+        let long = "1".repeat(20_000);
+        let err = scalar(&FieldType::Float, &long, &base()).unwrap_err();
+        assert!(err.contains("bytes"), "{err}");
+        let junk = format!("{}x", "9".repeat(3000));
+        let err = scalar(&FieldType::Float, &junk, &base()).unwrap_err();
+        assert!(err.len() < 200, "echo not clipped: {} bytes", err.len());
     }
 
     #[test]
