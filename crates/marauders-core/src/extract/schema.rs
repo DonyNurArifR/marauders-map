@@ -26,7 +26,7 @@ const MAX_NAME_BYTES: usize = 128;
 pub fn from_json_str(text: &str) -> Result<Schema, Error> {
     check_size(text)?;
     let raw: RawSchema = serde_json::from_str(text)
-        .map_err(|e| parse_error("JSON", Some((e.line(), e.column())), &e.to_string()))?;
+        .map_err(|e| parse_error("JSON", Some((e.line(), e.column()))))?;
     build(raw).map_err(|msg| Error::Config(format!("schema: {msg}")))
 }
 
@@ -36,10 +36,8 @@ pub fn from_json_str(text: &str) -> Result<Schema, Error> {
 /// [`Error::Config`] for any malformed or invalid schema.
 pub fn from_yaml_str(text: &str) -> Result<Schema, Error> {
     check_size(text)?;
-    let raw: RawSchema = serde_yaml_ng::from_str(text).map_err(|e| {
-        let at = e.location().map(|at| (at.line(), at.column()));
-        parse_error("YAML", at, &e.to_string())
-    })?;
+    let raw: RawSchema = serde_yaml_ng::from_str(text)
+        .map_err(|e| parse_error("YAML", e.location().map(|at| (at.line(), at.column()))))?;
     build(raw).map_err(|msg| Error::Config(format!("schema: {msg}")))
 }
 
@@ -89,32 +87,15 @@ pub fn load_file(path: &Path) -> Result<Schema, Error> {
     }
 }
 
-/// A parse error for a schema text: the position and the parser's wording.
-/// The parser quotes the offending text (keys, values) in backticks or double
-/// quotes, and that text may come from a file that is not a schema, so quoted
-/// spans are removed. A file's content never reaches an error message.
-fn parse_error(format: &str, at: Option<(usize, usize)>, parser_message: &str) -> Error {
-    // serde appends " at line L column C"; the position is reported separately.
-    let wording = parser_message
-        .rsplit_once(" at line ")
-        .map_or(parser_message, |(head, _)| head);
-    let mut kept = String::new();
-    let mut quote: Option<char> = None;
-    for c in wording.chars() {
-        match quote {
-            Some(q) if c == q => quote = None,
-            Some(_) => {}
-            None if c == '`' || c == '"' => quote = Some(c),
-            None => kept.push(c),
-        }
-    }
-    let wording: String = kept.split_whitespace().collect::<Vec<_>>().join(" ");
-    let wording: String = wording.chars().take(120).collect();
+/// A parse error for a schema text: a fixed message with the position. The
+/// parser's own wording is not used, because it can quote keys and values from
+/// a file that is not a schema (escaped quotes and backticks included).
+fn parse_error(format: &str, at: Option<(usize, usize)>) -> Error {
     match at {
         Some((line, column)) => Error::Config(format!(
-            "schema: not valid {format} at line {line} column {column}: {wording}"
+            "schema: not valid {format} at line {line} column {column}"
         )),
-        None => Error::Config(format!("schema: not valid {format}: {wording}")),
+        None => Error::Config(format!("schema: not valid {format}")),
     }
 }
 
@@ -248,14 +229,18 @@ fn build(raw: RawSchema) -> Result<Schema, String> {
     }
     let mut seen = HashSet::new();
     let mut fields = Vec::with_capacity(raw.fields.0.len());
-    for (name, field) in raw.fields.0 {
+    // Errors name a field by its position: a key is file text, and must not be echoed.
+    for (index, (name, field)) in raw.fields.0.into_iter().enumerate() {
+        let at = index + 1;
         if name.is_empty() || name.len() > MAX_NAME_BYTES {
-            return Err(format!("field name must be 1 to {MAX_NAME_BYTES} bytes"));
+            return Err(format!(
+                "field #{at} name must be 1 to {MAX_NAME_BYTES} bytes"
+            ));
         }
         if !seen.insert(name.clone()) {
-            return Err(format!("duplicate field name `{name}`"));
+            return Err(format!("field #{at} repeats an earlier field name"));
         }
-        fields.push(field_spec(name, field)?);
+        fields.push(field_spec(at, name, field)?);
     }
     Ok(Schema {
         name: raw.name,
@@ -263,32 +248,32 @@ fn build(raw: RawSchema) -> Result<Schema, String> {
     })
 }
 
-fn field_spec(name: String, raw: RawField) -> Result<FieldSpec, String> {
+fn field_spec(at: usize, name: String, raw: RawField) -> Result<FieldSpec, String> {
     if raw.xpath.is_some() {
         return Err(format!(
-            "field `{name}`: xpath selectors are not supported in v1"
+            "field #{at}: xpath selectors are not supported in v1"
         ));
     }
     let chosen = usize::from(raw.css.is_some()) + usize::from(raw.json_path.is_some());
     if chosen != 1 {
         return Err(format!(
-            "field `{name}`: exactly one selector (css or json_path) is required"
+            "field #{at}: exactly one selector (css or json_path) is required"
         ));
     }
     let selector = match (raw.css, raw.json_path) {
         (Some(css), None) => {
-            selectors::compile(&css).map_err(|e| format!("field `{name}`: {}", message(&e)))?;
+            selectors::compile(&css).map_err(|_| format!("field #{at}: invalid css selector"))?;
             Selector::Css(css)
         }
         (None, Some(path)) => {
-            jsonpath::parse(&path).map_err(|e| format!("field `{name}`: {}", message(&e)))?;
+            jsonpath::parse(&path).map_err(|_| format!("field #{at}: invalid json path"))?;
             Selector::JsonPath(path)
         }
-        _ => return Err(format!("field `{name}`: exactly one selector is required")),
+        _ => return Err(format!("field #{at}: exactly one selector is required")),
     };
-    let kind = parse_type(&raw.kind).map_err(|m| format!("field `{name}`: {m}"))?;
+    let kind = parse_type(&raw.kind).map_err(|m| format!("field #{at}: {m}"))?;
     if let Some(default) = &raw.default {
-        check_default(&kind, default, raw.required).map_err(|m| format!("field `{name}`: {m}"))?;
+        check_default(&kind, default, raw.required).map_err(|m| format!("field #{at}: {m}"))?;
     }
     Ok(FieldSpec {
         name,
@@ -300,13 +285,6 @@ fn field_spec(name: String, raw: RawField) -> Result<FieldSpec, String> {
     })
 }
 
-fn message(e: &Error) -> String {
-    match e {
-        Error::Config(m) => m.clone(),
-        other => other.to_string(),
-    }
-}
-
 /// `str`, `int`, `float`, `bool`, `url`, or `list[T]` for a non-list `T`.
 fn parse_type(text: &str) -> Result<FieldType, String> {
     if let Some(inner) = text.strip_prefix("list[").and_then(|t| t.strip_suffix(']')) {
@@ -314,7 +292,8 @@ fn parse_type(text: &str) -> Result<FieldType, String> {
             .map(|t| FieldType::List(Box::new(t)))
             .ok_or_else(|| format!("unknown list item type `{inner}`"));
     }
-    scalar_type(text).ok_or_else(|| format!("unknown type `{text}`"))
+    scalar_type(text)
+        .ok_or_else(|| "unknown type; use str, int, float, bool, url or list[T]".to_owned())
 }
 
 fn scalar_type(text: &str) -> Option<FieldType> {
@@ -420,9 +399,9 @@ fields:
     fn schema_rejects_duplicate_names() {
         let text =
             r#"{"name":"p","fields":{"a":{"css":"a","type":"str"},"a":{"css":"b","type":"str"}}}"#;
-        assert!(config_msg(from_json_str(text)).contains("duplicate"));
+        assert!(config_msg(from_json_str(text)).contains("repeats an earlier"));
         let yaml = "name: p\nfields:\n  a: { css: a, type: str }\n  a: { css: b, type: str }\n";
-        assert!(config_msg(from_yaml_str(yaml)).contains("duplicate"));
+        assert!(config_msg(from_yaml_str(yaml)).contains("repeats an earlier"));
     }
 
     #[test]
@@ -461,7 +440,7 @@ fields:
         ));
         let yaml = lines.join("\n");
         let msg = config_msg(from_yaml_str(&yaml));
-        assert!(msg.contains("repetition"), "{msg}");
+        assert!(msg.contains("not valid YAML at line"), "{msg}");
     }
 
     #[test]
@@ -470,7 +449,7 @@ fields:
             let yaml =
                 format!("name: p\nfields:\n  x: {{ css: a, type: float, default: {literal} }}\n");
             assert!(
-                config_msg(from_yaml_str(&yaml)).contains("finite"),
+                config_msg(from_yaml_str(&yaml)).contains("not valid YAML at line"),
                 "{literal}"
             );
         }

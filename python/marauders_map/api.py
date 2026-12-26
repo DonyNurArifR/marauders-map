@@ -335,8 +335,9 @@ def extract(
 
     A `FetchResult` supplies its body and its final URL (relative links resolve
     against it). Raw HTML needs `url`, which must be a clean http or https URL.
-    A result with no body (a stop, a skip) raises `ExtractionError`; the
-    `NeedsBrowser` plan does not, since its HTTP body is complete as text.
+    Only a `use_http` result is extracted. A stop or a skip (no body) and a
+    `needs_browser` result (its HTTP body is partial) each raise `ExtractionError`
+    naming the plan kind.
 
     `config` matters only for `signatures`: with it on, learned selectors are
     read and written in the signature store (PLAN 4.14). With no config, nothing
@@ -369,8 +370,8 @@ def main_content(result_or_html: FetchResult | str, *, url: str | None = None) -
     """Return the main content of a fetch result or raw HTML as plain text (PLAN 4.13).
 
     Paragraphs are separated by one blank line. `url` is accepted for symmetry
-    with `extract`; the text does not depend on it. A result with no body raises
-    `ExtractionError`.
+    with `extract`; the text does not depend on it. Only a `use_http` result is
+    accepted: a stop, a skip or a `needs_browser` result raises `ExtractionError`.
     """
     if isinstance(result_or_html, FetchResult):
         html = _body_of(result_or_html, "main_content")

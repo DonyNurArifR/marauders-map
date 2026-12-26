@@ -391,3 +391,42 @@ def test_raw_html_url_keeps_query_and_drops_nothing_else() -> None:
         PRODUCT_HTML, Schema.load(PRODUCT_SCHEMA), url="https://shop.example.test/p/1?ref=a#frag"
     )
     assert data.url == "https://shop.example.test/p/1?ref=a"
+
+
+@pytest.mark.parametrize(
+    ("text", "secret"),
+    [
+        ('{"name":"p","fields":"x\\"SECRET1"}', "SECRET1"),
+        ('{"name":"p","fields":{"a`SECRET2`":{}}}', "SECRET2"),
+        ('{"name":"p","fields":{"a":{"css":"a","type":"SECRET3"}}}', "SECRET3"),
+        ('name: p\nfields:\n  a: {css: a, type: "SECRET4"}\n', "SECRET4"),
+        ("name: p\nfields:\n  a: {css: a, type: str, colour: SECRET5}\n", "SECRET5"),
+        ('name: "SECRET6\n', "SECRET6"),
+    ],
+)
+def test_schema_error_never_echoes_file_text(
+    tmp_path: pathlib.Path, text: str, secret: str
+) -> None:
+    path = tmp_path / "schema.yaml"
+    path.write_text(text, encoding="utf-8")
+    with pytest.raises(SchemaError) as info:
+        Schema.load(path)
+    assert secret not in str(info.value)
+    assert "line" in str(info.value) or "type" in str(info.value)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '{"name":"p","fields":{"a":{"css":"a[SECRET8","type":"str"}}}',
+        '{"name":"p","fields":{"a":{"json_path":"$.SECRET9[?(@)]","type":"str"}}}',
+        '{"name":"p","fields":{"SECRET10`":{"css":"a[","type":"str"}}}',
+        '{"name":"p","fields":{"SECRET11":{"css":"a","type":"str"},"SECRET11":{"css":"b","type":"str"}}}',
+    ],
+)
+def test_schema_error_never_echoes_values_or_keys(tmp_path: pathlib.Path, text: str) -> None:
+    path = tmp_path / "schema.json"
+    path.write_text(text, encoding="utf-8")
+    with pytest.raises(SchemaError) as info:
+        Schema.load(path)
+    assert "SECRET" not in str(info.value)
