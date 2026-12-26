@@ -4,6 +4,7 @@
 
 pub mod config;
 pub mod error;
+pub mod normalize;
 pub mod types;
 
 pub use config::{Config, ConfigBuilder, RobotsMode, Scope, SsrfMode};
