@@ -1,0 +1,335 @@
+//! Conversions between Python values and core types (PLAN 4.16, 4.4.1).
+//!
+//! Option dicts come from the Python `Config` class. Every value is checked
+//! here, so a bad value is a `ConfigError` and never a panic or an
+//! `OverflowError`. Results go back to Python as plain dicts and lists; the
+//! Python layer builds the frozen dataclasses from them.
+
+use std::time::Duration;
+
+use marauders_core::normalize::normalize;
+use marauders_core::{
+    Config, ConfigBuilder, Error, FetchPlan, FetchResult, ResponseParts, RobotsMode, Scope,
+    Signals, SiteKind, SkipReason, SsrfMode, StopReason, classify, measure, plan,
+};
+use pyo3::prelude::*;
+use pyo3::types::{PyBool, PyDict, PyList, PyTuple};
+use url::Url;
+
+/// Builds a validated core [`Config`] from an option dict.
+///
+/// # Errors
+/// [`Error::Config`] for an unknown name, a value of the wrong type, an
+/// unsupported feature (`cache`, `signatures`), or a value out of range.
+pub(crate) fn config_from_options(options: &Bound<'_, PyDict>) -> Result<Config, Error> {
+    let mut builder = Config::builder();
+    for (key, value) in options.iter() {
+        let name: String = key
+            .extract()
+            .map_err(|_| Error::Config("option names must be strings".to_owned()))?;
+        builder = apply(builder, &name, &value)?;
+    }
+    builder.build()
+}
+
+#[allow(clippy::too_many_lines)] // one arm per option, in PLAN 4.4.1 order
+fn apply(b: ConfigBuilder, name: &str, v: &Bound<'_, PyAny>) -> Result<ConfigBuilder, Error> {
+    Ok(match name {
+        "connect_timeout" => b.connect_timeout(secs(name, v)?),
+        "read_idle_timeout" => b.read_idle_timeout(secs(name, v)?),
+        "total_timeout" => b.total_timeout(secs(name, v)?),
+        "max_body_bytes" => b.max_body_bytes(int(name, v)?),
+        "max_redirects" => b.max_redirects(int(name, v)?),
+        "user_agent" => b.user_agent(text(name, v)?),
+        "accept" => b.accept(text(name, v)?),
+        "proxy" => b.proxy(optional_url(name, v)?),
+        "robots" => b.robots(match text(name, v)?.as_str() {
+            "respect" => RobotsMode::Respect,
+            "ignore" => RobotsMode::Ignore,
+            _ => return Err(choice(name, "respect or ignore")),
+        }),
+        "ssrf" => b.ssrf(match text(name, v)?.as_str() {
+            "block" => SsrfMode::Block,
+            "allow" => SsrfMode::Allow,
+            _ => return Err(choice(name, "block or allow")),
+        }),
+        "cookies" => b.cookies(flag(name, v)?),
+        "per_host_concurrency" => b.per_host_concurrency(int(name, v)?),
+        "per_host_delay" => b.per_host_delay(secs(name, v)?),
+        "max_depth" => b.max_depth(int(name, v)?),
+        "max_pages" => b.max_pages(int(name, v)?),
+        "follow_scope" => b.follow_scope(match text(name, v)?.as_str() {
+            "same_host" => Scope::SameHost,
+            "same_domain" => Scope::SameDomain,
+            "any" => Scope::Any,
+            _ => return Err(choice(name, "same_host, same_domain or any")),
+        }),
+        "follow_nofollow" => b.follow_nofollow(flag(name, v)?),
+        "sitemaps" => b.sitemaps(flag(name, v)?),
+        // The cache is T4.7. Until it exists, `cache = False` is the only value.
+        "cache" => {
+            if flag(name, v)? {
+                return Err(Error::Config(
+                    "cache = True is not available yet (the cache lands in T4.7)".to_owned(),
+                ));
+            }
+            b
+        }
+        "cache_ttl" => b.cache_ttl(secs(name, v)?),
+        "cache_max_bytes" => b.cache_max_bytes(int(name, v)?),
+        // Signature stores are T3.5. Until then, `signatures = False` is the only value.
+        "signatures" => {
+            if flag(name, v)? {
+                return Err(Error::Config(
+                    "signatures = True is not available yet (signature stores land in T3.5)"
+                        .to_owned(),
+                ));
+            }
+            b
+        }
+        "retries" => b.retries(int(name, v)?),
+        "retry_backoff" => b.retry_backoff(secs(name, v)?),
+        "max_dom_nodes" => b.max_dom_nodes(int(name, v)?),
+        "max_crawl_duration" => b.max_crawl_duration(secs(name, v)?),
+        "browser_pages" => b.browser_pages(int(name, v)?),
+        "browser_timeout" => b.browser_timeout(secs(name, v)?),
+        "browser_wait_selector" => b.browser_wait_selector(optional_text(name, v)?),
+        _ => return Err(Error::Config(format!("unknown option {name:?}"))),
+    })
+}
+
+fn config_err(name: &str, msg: &str) -> Error {
+    Error::Config(format!("{name} {msg}"))
+}
+
+fn choice(name: &str, allowed: &str) -> Error {
+    config_err(name, &format!("must be {allowed}"))
+}
+
+fn flag(name: &str, v: &Bound<'_, PyAny>) -> Result<bool, Error> {
+    if !v.is_instance_of::<PyBool>() {
+        return Err(config_err(name, "must be a bool"));
+    }
+    v.extract::<bool>()
+        .map_err(|_| config_err(name, "must be a bool"))
+}
+
+fn int<T: TryFrom<i128>>(name: &str, v: &Bound<'_, PyAny>) -> Result<T, Error> {
+    if v.is_instance_of::<PyBool>() {
+        return Err(config_err(name, "must be an integer, not a bool"));
+    }
+    let n: i128 = v
+        .extract()
+        .map_err(|_| config_err(name, "must be an integer in range"))?;
+    T::try_from(n).map_err(|_| config_err(name, "is out of range"))
+}
+
+fn secs(name: &str, v: &Bound<'_, PyAny>) -> Result<Duration, Error> {
+    if v.is_instance_of::<PyBool>() {
+        return Err(config_err(name, "must be a number of seconds, not a bool"));
+    }
+    let value: f64 = v
+        .extract()
+        .map_err(|_| config_err(name, "must be a number of seconds"))?;
+    Duration::try_from_secs_f64(value)
+        .map_err(|_| config_err(name, "must be a finite number of seconds, 0 or more"))
+}
+
+fn text(name: &str, v: &Bound<'_, PyAny>) -> Result<String, Error> {
+    v.extract::<String>()
+        .map_err(|_| config_err(name, "must be a string"))
+}
+
+fn optional_text(name: &str, v: &Bound<'_, PyAny>) -> Result<Option<String>, Error> {
+    if v.is_none() {
+        return Ok(None);
+    }
+    text(name, v).map(Some)
+}
+
+fn optional_url(name: &str, v: &Bound<'_, PyAny>) -> Result<Option<Url>, Error> {
+    let Some(raw) = optional_text(name, v)? else {
+        return Ok(None);
+    };
+    normalize(&raw)
+        .map(Some)
+        .map_err(|_| config_err(name, "must be a URL"))
+}
+
+/// The result of a fetch as a dict. Keys are listed in `_native.pyi`.
+pub(crate) fn fetch_result_dict<'py>(
+    py: Python<'py>,
+    r: &FetchResult,
+) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("url", r.url.as_str())?;
+    d.set_item("final_url", r.final_url.as_str())?;
+    d.set_item("status", r.status)?;
+    d.set_item("headers", pairs(py, &r.headers)?)?;
+    d.set_item("body", r.body.as_deref())?;
+    d.set_item("kind", site_kind_name(r.kind))?;
+    d.set_item("plan", plan_dict(py, &r.plan)?)?;
+    d.set_item(
+        "fetched_at_micros",
+        r.fetched_at.unix_timestamp_nanos() / 1_000,
+    )?;
+    d.set_item("from_cache", r.from_cache)?;
+    d.set_item("warnings", PyList::new(py, &r.warnings)?)?;
+    Ok(d)
+}
+
+/// The stop as a dict, or `None` when the URL may be requested.
+pub(crate) fn stop_dict<'py>(py: Python<'py>, stop: &StopReason) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    let (reason, status, signal, provider, retry_after, address) = match stop {
+        StopReason::Challenge { signal } => {
+            ("challenge", None, Some(signal.clone()), None, None, None)
+        }
+        StopReason::Captcha { provider } => ("captcha", None, None, provider.clone(), None, None),
+        StopReason::LoginWall => ("login_wall", None, None, None, None, None),
+        StopReason::RateLimited { retry_after_secs } => {
+            ("rate_limited", None, None, None, *retry_after_secs, None)
+        }
+        StopReason::Forbidden => ("forbidden", None, None, None, None, None),
+        StopReason::RobotsDisallowed => ("robots_disallowed", None, None, None, None, None),
+        StopReason::SsrfBlocked { address } => (
+            "ssrf_blocked",
+            None,
+            None,
+            None,
+            None,
+            Some(address.clone()),
+        ),
+        StopReason::RedirectLimit => ("redirect_limit", None, None, None, None, None),
+        StopReason::ServerError { status } => {
+            ("server_error", Some(*status), None, None, None, None)
+        }
+    };
+    d.set_item("reason", reason)?;
+    d.set_item("status", status)?;
+    d.set_item("signal", signal)?;
+    d.set_item("provider", provider)?;
+    d.set_item("retry_after_secs", retry_after)?;
+    d.set_item("address", address)?;
+    Ok(d)
+}
+
+pub(crate) fn plan_dict<'py>(py: Python<'py>, plan: &FetchPlan) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    match plan {
+        FetchPlan::UseHttp => d.set_item("kind", "use_http")?,
+        FetchPlan::NeedsBrowser { reason } => {
+            d.set_item("kind", "needs_browser")?;
+            d.set_item("reason", reason)?;
+        }
+        FetchPlan::Skip { reason } => {
+            d.set_item("kind", "skip")?;
+            match reason {
+                SkipReason::UnsupportedContent { media_type } => {
+                    d.set_item("reason", "unsupported_content")?;
+                    d.set_item("media_type", media_type)?;
+                }
+                SkipReason::EmptyBody => {
+                    d.set_item("reason", "empty_body")?;
+                    d.set_item("media_type", None::<&str>)?;
+                }
+            }
+        }
+        FetchPlan::StopAndReport { reason } => {
+            for (key, value) in stop_dict(py, reason)?.iter() {
+                d.set_item(key, value)?;
+            }
+            d.set_item("kind", "stop")?;
+        }
+    }
+    Ok(d)
+}
+
+/// `SiteKind` names are `PascalCase` in every output (PLAN 4.16, G73).
+pub(crate) fn site_kind_name(kind: SiteKind) -> &'static str {
+    match kind {
+        SiteKind::Static => "Static",
+        SiteKind::ServerRendered => "ServerRendered",
+        SiteKind::EmbeddedJson => "EmbeddedJson",
+        SiteKind::ClientRendered => "ClientRendered",
+        SiteKind::Php => "Php",
+        SiteKind::Blocked => "Blocked",
+        SiteKind::Challenge => "Challenge",
+        SiteKind::Captcha => "Captcha",
+        SiteKind::LoginRequired => "LoginRequired",
+        SiteKind::UnsupportedContent => "UnsupportedContent",
+        SiteKind::Unknown => "Unknown",
+    }
+}
+
+/// Classifies a response given as Python values.
+///
+/// # Errors
+/// [`Error::Config`] for a bad status, [`Error::InvalidUrl`] for a bad URL.
+pub(crate) fn classify_response(
+    final_url: &str,
+    status: i128,
+    headers: &[(String, String)],
+    body: &str,
+) -> Result<SiteKind, Error> {
+    with_parts(final_url, status, headers, body, classify)
+}
+
+/// The plan for a response given as Python values. The body was not rendered
+/// by a browser, so `rendered` is false.
+///
+/// # Errors
+/// As [`classify_response`].
+pub(crate) fn plan_response(
+    final_url: &str,
+    status: i128,
+    headers: &[(String, String)],
+    body: &str,
+) -> Result<FetchPlan, Error> {
+    with_parts(final_url, status, headers, body, |parts, signals| {
+        let kind = classify(parts, signals);
+        plan(kind, parts, signals, false)
+    })
+}
+
+fn with_parts<R>(
+    final_url: &str,
+    status: i128,
+    headers: &[(String, String)],
+    body: &str,
+    f: impl FnOnce(&ResponseParts<'_>, &Signals) -> R,
+) -> Result<R, Error> {
+    let url = normalize(final_url)?;
+    let status = u16::try_from(status).map_err(|_| config_err("status", "is out of range"))?;
+    let lowered: Vec<(String, String)> = headers
+        .iter()
+        .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
+        .collect();
+    let content_type = lowered
+        .iter()
+        .find(|(k, _)| k == "content-type")
+        .map(|(_, v)| {
+            v.split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase()
+        });
+    let parts = ResponseParts {
+        url: &url,
+        status,
+        headers: &lowered,
+        body_text: body,
+        content_type: content_type.as_deref(),
+    };
+    let signals = measure(&parts);
+    Ok(f(&parts, &signals))
+}
+
+fn pairs<'py>(py: Python<'py>, headers: &[(String, String)]) -> PyResult<Bound<'py, PyList>> {
+    let items = headers
+        .iter()
+        .map(|(k, v)| PyTuple::new(py, [k.as_str(), v.as_str()]))
+        .collect::<PyResult<Vec<_>>>()?;
+    PyList::new(py, items)
+}

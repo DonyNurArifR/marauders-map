@@ -14,6 +14,10 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 marauders-core.workspace = true
 pyo3.workspace = true
+url.workspace = true
+pyo3-log.workspace = true
+# `log` makes tracing events reach the `log` crate, which pyo3-log forwards to Python.
+tracing = { workspace = true, features = ["log"] }
 
 [lints]
 workspace = true
