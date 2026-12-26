@@ -17,7 +17,9 @@ pub const DEFAULT_ACCEPT: &str =
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RobotsMode {
     #[default]
+    /// Consult `robots.txt` and refuse URLs it disallows.
     Respect,
+    /// Do not consult `robots.txt`. Results then carry a policy warning.
     Ignore,
 }
 
@@ -25,7 +27,9 @@ pub enum RobotsMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SsrfMode {
     #[default]
+    /// Refuse private, loopback, link-local and metadata addresses.
     Block,
+    /// Allow those addresses. Results then carry a policy warning.
     Allow,
 }
 
@@ -33,8 +37,11 @@ pub enum SsrfMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Scope {
     #[default]
+    /// Follow links only within the host of the start URL.
     SameHost,
+    /// Follow links within the domain of the start URL.
     SameDomain,
+    /// Follow links to any host.
     Any,
 }
 
@@ -45,35 +52,77 @@ pub enum Scope {
 #[non_exhaustive]
 #[derive(Clone)]
 pub struct Config {
+    /// Time allowed to establish a connection. Default 10 s; 1 to 60 s.
     pub connect_timeout: Duration,
+    /// Longest wait between reads of a response. Default 15 s; 1 to 120 s.
     pub read_idle_timeout: Duration,
+    /// Limit on the whole request, from connect to last body byte. Default 30 s;
+    /// at least `connect_timeout` and at most 300 s.
     pub total_timeout: Duration,
+    /// Largest response body accepted, in bytes. A longer body fails with
+    /// `Error::BodyTooLarge`. Default 10 MiB; 64 KiB to 100 MiB.
     pub max_body_bytes: u64,
+    /// Redirects followed before stopping with a redirect-limit result. Default 5; 0 to 20.
     pub max_redirects: u8,
+    /// `User-Agent` header value. Printable ASCII. Default names this crate and its version.
     pub user_agent: String,
+    /// `Accept` header value. Printable ASCII. Default is [`DEFAULT_ACCEPT`].
     pub accept: String,
     /// Only `http`, `https` or `socks5` schemes (4.4.4).
     pub proxy: Option<Url>,
+    /// Whether `robots.txt` is consulted. Default [`RobotsMode::Respect`].
     pub robots: RobotsMode,
+    /// Whether private and internal addresses are blocked. Default [`SsrfMode::Block`].
     pub ssrf: SsrfMode,
+    /// Whether the HTTP client keeps cookies and sends them back. Default `true`.
     pub cookies: bool,
+    /// Requests in flight at once to one host. Default 2; 1 to 32.
     pub per_host_concurrency: u16,
+    /// Minimum pause between requests to one host. A longer `Crawl-delay` from
+    /// `robots.txt` takes its place. Default 1 s; 0 to 60 s.
     pub per_host_delay: Duration,
+    /// Deepest link level a crawl follows from its start URL. Default 3; 0 to 50.
+    /// Crawling is not implemented yet, so the fetch path does not read this.
     pub max_depth: u16,
+    /// Most pages a crawl visits. Default 100; 1 to 1,000,000. Not read by the
+    /// fetch path yet.
     pub max_pages: u32,
+    /// Which links a crawl may follow. Default [`Scope::SameHost`]. Not read by the
+    /// fetch path yet.
     pub follow_scope: Scope,
+    /// Whether a crawl follows links marked `rel="nofollow"`. Default `false`.
+    /// Not read by the fetch path yet.
     pub follow_nofollow: bool,
+    /// Whether a crawl reads sitemaps. Default `false`. Not read by the fetch path yet.
     pub sitemaps: bool,
+    /// Response cache. `None` means no cache. Default `None`. Not read by the fetch
+    /// path yet; the cache lands later.
     pub cache: Option<Arc<dyn Cache>>,
+    /// How long a cached response stays fresh. Default 1 h. Not read yet.
     pub cache_ttl: Duration,
+    /// Size limit for the response cache, in bytes. Default 256 MiB. Not read yet.
     pub cache_max_bytes: u64,
+    /// Store for selector fallback signatures (4.14). `None` means no store.
+    /// Default `None`. The fetch path does not read it.
     pub signatures: Option<Arc<dyn SignatureStore>>,
+    /// Extra attempts after a transient failure (a network error or a retryable
+    /// status). Default 2; 0 to 5.
     pub retries: u8,
+    /// Base wait before a retry. Each retry doubles it, with jitter. Default 500 ms;
+    /// 0 to 60 s.
     pub retry_backoff: Duration,
+    /// Largest DOM node count a page may have. A page over the limit is refused
+    /// with `Error::Extraction`. Default 500,000.
     pub max_dom_nodes: u32,
+    /// Time limit for a whole crawl. Default 3600 s. Not read by the fetch path yet.
     pub max_crawl_duration: Duration,
+    /// Browser pages open at once. Default 2; 1 to 8. Browser rendering is not
+    /// implemented yet.
     pub browser_pages: u16,
+    /// Time limit for one browser page load. Default 30 s. Not used yet.
     pub browser_timeout: Duration,
+    /// CSS selector a browser waits for after load. `None` waits for nothing extra.
+    /// Default `None`. Must not be empty. Not used yet.
     pub browser_wait_selector: Option<String>,
 }
 
@@ -293,6 +342,7 @@ macro_rules! setters {
     ($($name:ident: $ty:ty),* $(,)?) => {
         $(
             #[must_use]
+            #[doc = concat!("Sets the `", stringify!($name), "` option. See [`Config`] for its meaning.")]
             pub fn $name(mut self, value: $ty) -> Self {
                 self.inner.$name = value;
                 self

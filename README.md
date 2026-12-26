@@ -29,9 +29,10 @@ You need Rust (the version in `rust-toolchain.toml`), Python 3.10 or newer, and 
 ```sh
 uv venv --python 3.12 .venv
 source .venv/bin/activate
-uv pip install maturin pytest
-maturin develop
+uv pip install -e ".[dev]"
 ```
+
+The editable install builds the Rust extension with maturin, so the commands under Develop work straight after it.
 
 ## Use
 
@@ -69,7 +70,7 @@ print(data.fields)            # {"title": "...", "price": 19.99}
 print(data.missing_optional)  # optional fields that were not found
 ```
 
-`extract` raises `RequiredFieldMissing` when a required field is not found. Pass `Config(signatures=True)` to keep learned selectors between runs, in the platform data directory or in `signature_dir`. `main_content(result)` returns the page's main text.
+`extract` raises `RequiredFieldMissing` when a required field is not found. Pass `Config(signatures=True)` to `extract(..., config=...)` to keep learned selectors between runs, in the platform data directory or in `signature_dir`. Without that config, `extract` learns nothing. `main_content(result)` returns the page's main text.
 
 A refusal by a site is a normal result, not an exception. Errors (bad config, network failure) raise subclasses of `MaraudersError`.
 

@@ -1,6 +1,7 @@
 //! Core of marauders-map: data model and errors.
 
 #![forbid(unsafe_code)]
+#![warn(missing_docs)]
 
 mod challenge;
 mod classify;
