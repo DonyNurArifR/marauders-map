@@ -49,6 +49,8 @@ pub(crate) const MAX_MATCHES: usize = 10_000;
 pub(crate) const MAX_CHAIN: usize = 64;
 /// Distinct class tokens longer than seven bytes allowed on one page.
 pub(crate) const MAX_DISTINCT_LONG_CLASSES: usize = 100_000;
+/// Ancestor-walk budget: [`walk_cost`] times the compound count of the list.
+pub(crate) const MAX_WALK_COST: u64 = 1_000_000_000;
 /// Work units (one per node visited and one per text byte) for one field.
 pub(crate) const MAX_TEXT_WORK: u64 = 32 * 1024 * 1024;
 
@@ -60,6 +62,8 @@ pub(crate) struct CssTarget {
     /// True when the selector tests a class (anywhere, including `:not`), so
     /// the class budget applies. `#id` does not intern, so it does not count.
     pub(crate) may_test_class: bool,
+    /// Compound selectors in the whole list (the multiplier in the walk budget).
+    pub(crate) compounds: u64,
     /// The text handed to scraper: the canonical form of what was parsed.
     pub(crate) canonical: String,
 }
@@ -402,6 +406,7 @@ fn parse_list(text_in: &str) -> Result<Vec<Complex>, Error> {
         g.skip_ws();
         let complex = g.complex()?;
         check_non_subject(&complex)?;
+        check_of_type(&complex)?;
         out.push(complex);
         if out.len() > MAX_LIST {
             return Err(bad("too many selectors in one list"));
@@ -437,6 +442,26 @@ fn check_non_subject(c: &Complex) -> Result<(), Error> {
             if !allowed {
                 return Err(bad("only a plain selector may come before a combinator"));
             }
+        }
+    }
+    Ok(())
+}
+
+/// `:first-of-type`, `:last-of-type`, `:nth-of-type` need a type name. Without
+/// one (`*:nth-of-type(2)`, bare `:last-of-type`) scraper evaluates every
+/// element against its sibling run, which was quadratic over distinct tag
+/// names (measured 0.43 s for 20,000 siblings).
+fn check_of_type(c: &Complex) -> Result<(), Error> {
+    for (_, compound) in &c.parts {
+        let typed = matches!(compound.tag.as_deref(), Some(tag) if tag != "*");
+        let of_type = compound.simples.iter().any(|s| {
+            matches!(
+                s,
+                Simple::FirstOfType | Simple::LastOfType | Simple::NthOfType(_)
+            )
+        });
+        if of_type && !typed {
+            return Err(bad("an of-type pseudo needs a type name"));
         }
     }
     Ok(())
@@ -562,12 +587,14 @@ pub(crate) fn compile(css: &str) -> Result<CssTarget, Error> {
     let may_test_class = list
         .iter()
         .any(|c| c.parts.iter().any(|(_, p)| p.simples.iter().any(has_class)));
+    let compounds = list.iter().map(|c| c.parts.len() as u64).sum();
     let canonical = canonical(&list);
     let selector = Selector::parse(&canonical).map_err(|_| bad("not accepted by the parser"))?;
     Ok(CssTarget {
         selector,
         attr,
         may_test_class,
+        compounds,
         canonical,
     })
 }
@@ -586,6 +613,31 @@ pub(crate) fn compile(css: &str) -> Result<CssTarget, Error> {
 ///
 /// # Errors
 /// [`Error::Extraction`] when one bucket chain or the total exceeds the budget.
+/// Ancestor-walk cost of a page: the sum over every element of the attributes
+/// and class tokens on that element and on all of its ancestors. A selector
+/// with a descendant or child combinator, or an attribute or class test, checks
+/// those values once per ancestor it walks, so this bounds that work. One
+/// iterative pass, no recursion on depth. Saturates instead of overflowing.
+pub(crate) fn walk_cost(doc: &Html) -> u64 {
+    let mut total: u64 = 0;
+    let mut stack = vec![(doc.tree.root(), 0_u64)];
+    while let Some((node, above)) = stack.pop() {
+        let mut here = above;
+        if let Some(el) = node.value().as_element() {
+            let classes = el
+                .attr("class")
+                .map_or(0, |c| c.split_ascii_whitespace().count());
+            let own = el.attrs().count().saturating_add(classes) as u64;
+            here = here.saturating_add(own);
+            total = total.saturating_add(here);
+        }
+        for child in node.children() {
+            stack.push((child, here));
+        }
+    }
+    total
+}
+
 pub(crate) fn class_budget(doc: &Html) -> Result<(), Error> {
     let mut seen: HashSet<&str> = HashSet::new();
     let mut chains: HashMap<usize, usize> = HashMap::new();
@@ -637,6 +689,13 @@ pub(crate) fn matches<'a>(
 ) -> Result<(Vec<ElementRef<'a>>, bool), Error> {
     if target.may_test_class {
         class_budget(doc)?;
+    }
+    let cost = walk_cost(doc);
+    if cost.saturating_mul(target.compounds) > MAX_WALK_COST {
+        return Err(Error::Extraction(format!(
+            "selector work exceeds the budget: ancestor walk cost {cost} times {} compound(s) is over {MAX_WALK_COST}",
+            target.compounds
+        )));
     }
     let mut found: Vec<ElementRef<'a>> =
         doc.select(&target.selector).take(MAX_MATCHES + 1).collect();
@@ -909,5 +968,122 @@ mod tests {
         let html =
             "<html><body><p>Price <script>var x=1;</script><style>p{}</style>10</p></body></html>";
         assert_eq!(first_text(html, "p"), "Price 10");
+    }
+
+    /// `n` formatted items joined into one string.
+    fn repeat_fmt(n: usize, f: impl Fn(usize) -> String) -> String {
+        let mut s = String::new();
+        for i in 0..n {
+            s += &f(i);
+        }
+        s
+    }
+
+    #[test]
+    fn of_type_pseudo_needs_a_type_name() {
+        for bad in [
+            "*:nth-of-type(2)",
+            ":last-of-type",
+            ":first-of-type",
+            "*:last-of-type",
+            "div > :nth-of-type(odd)",
+        ] {
+            assert!(compile(bad).is_err(), "accepted: {bad}");
+        }
+        for ok in ["p:last-of-type", "li:nth-of-type(2)", "p:first-of-type"] {
+            assert!(compile(ok).is_ok(), "refused: {ok}");
+        }
+    }
+
+    #[test]
+    fn walk_cost_sums_attributes_and_classes_down_each_path() {
+        // div: 2 attributes (cumulative 2). p with class="c": 1 attribute and
+        // 1 class token (cumulative 4). Second p: nothing (cumulative 2).
+        // html and body add nothing. Total 0 + 0 + 2 + 4 + 2 = 8.
+        let doc = parse_bounded(
+            r#"<html><body><div id="a" x="1"><p class="c">t</p><p>u</p></div></body></html>"#,
+        )
+        .unwrap();
+        assert_eq!(super::walk_cost(&doc), 8);
+    }
+
+    #[test]
+    fn match_budget_refuses_deep_attribute_walk() {
+        // 500 nested divs with 999 attributes each, 5,000 paragraphs at the bottom.
+        let attrs: String = repeat_fmt(999, |i| format!(" data-a{i}=\"v\""));
+        let mut h = String::from("<html><body>");
+        for _ in 0..500 {
+            h.push_str("<div");
+            h.push_str(&attrs);
+            h.push('>');
+        }
+        for _ in 0..5_000 {
+            h.push_str("<p>x</p>");
+        }
+        for _ in 0..500 {
+            h.push_str("</div>");
+        }
+        h.push_str("</body></html>");
+        let doc = parse_bounded(&h).unwrap();
+        let target = compile("[zz] p").unwrap();
+        assert!(matches!(matches(&doc, &target), Err(Error::Extraction(_))));
+    }
+
+    #[test]
+    fn match_budget_refuses_many_class_tokens_on_an_ancestor() {
+        // body holds 20,000 class tokens; 50,000 paragraphs sit under it.
+        let toks: String = repeat_fmt(20_000, |i| format!("c{i:05} "));
+        let mut h = format!("<html><body class=\"{toks}\">");
+        for _ in 0..50_000 {
+            h.push_str("<p>x</p>");
+        }
+        h.push_str("</body></html>");
+        let doc = parse_bounded(&h).unwrap();
+        let target = compile(".zz p").unwrap();
+        assert!(matches!(matches(&doc, &target), Err(Error::Extraction(_))));
+    }
+
+    #[test]
+    fn ordinary_utility_css_page_is_within_budget() {
+        // 100,000 elements, 20 classes each, nested about 30 deep, with a span at every other level.
+        let cls: String = repeat_fmt(20, |i| format!("u{i} "));
+        let mut h = String::from("<html><body>");
+        let mut open = 0;
+        for i in 0..100_000 {
+            h.push_str("<div class=\"");
+            h.push_str(&cls);
+            h.push_str("\">");
+            open += 1;
+            if i % 2 == 1 {
+                h.push_str("<span>t</span>");
+            }
+            if open == 30 {
+                for _ in 0..open {
+                    h.push_str("</div>");
+                }
+                open = 0;
+            }
+        }
+        for _ in 0..open {
+            h.push_str("</div>");
+        }
+        h.push_str("</body></html>");
+        let doc = parse_bounded(&h).unwrap();
+        let target = compile(".u1 .u2 span").unwrap();
+        let (found, _) = matches(&doc, &target).unwrap();
+        assert!(!found.is_empty());
+    }
+
+    #[test]
+    fn sibling_runs_with_comments_and_text_still_match() {
+        let mut h = String::from("<html><body><p>a</p>");
+        h.push_str(&"<!---->".repeat(5_000));
+        h.push_str(&"<p>b</p>".repeat(5_000));
+        h.push_str("</body></html>");
+        let doc = parse_bounded(&h).unwrap();
+        let (found, _) = matches(&doc, &compile("p:nth-of-type(2)").unwrap()).unwrap();
+        assert_eq!(found.len(), 1);
+        let (found, _) = matches(&doc, &compile("p:last-of-type").unwrap()).unwrap();
+        assert_eq!(found.len(), 1);
     }
 }
