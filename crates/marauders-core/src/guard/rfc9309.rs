@@ -48,12 +48,25 @@ struct Rule {
     specificity: usize,
 }
 
-/// One pattern token. A raw `*` is a wildcard; an escaped `%2A` is a literal
-/// byte (RFC 9309 2.2.3), so `/a%2A` blocks `/a*` and no other path.
+/// One token of a pattern or a path (RFC 9309 2.2.2 and 2.2.3).
+/// `Lit` is one literal byte. `Esc` is one percent-escape that is not an
+/// unreserved byte, kept as its byte value (so `%2F` is never `/`). `Star` is a
+/// raw `*` wildcard, present only in patterns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tok {
     Star,
     Lit(u8),
+    Esc(u8),
+}
+
+impl Tok {
+    /// Length in the encoded form: an escape is three bytes (rule B).
+    fn encoded_len(self) -> usize {
+        match self {
+            Tok::Star | Tok::Lit(_) => 1,
+            Tok::Esc(_) => 3,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -173,8 +186,8 @@ impl RobotsTxt {
     /// `/robots.txt` is always allowed. Longest match wins; Allow wins ties.
     #[must_use]
     pub(crate) fn allows(&self, path_and_query: &[u8], token: &str) -> bool {
-        let path = decode_path(path_and_query);
-        if path == b"/robots.txt" {
+        let path = tokenize(path_and_query, false);
+        if path == tokenize(b"/robots.txt", false) {
             return true;
         }
         let selected = select(&self.groups, token);
@@ -271,66 +284,78 @@ fn hex_value(b: u8) -> Option<u8> {
     }
 }
 
-/// Normal form of a pattern (N4). A raw `*` is `Star`; a raw trailing `$`
-/// anchors the end; every other byte, escaped or not, is `Lit`. Escapes decode
-/// to literal bytes. Consecutive `Star` collapse.
+/// Tokens of a path or pattern body. Unreserved escapes decode to `Lit`;
+/// other escapes and raw bytes that must be escaped (space, controls,
+/// non-ASCII) become `Esc`, so both sides compare the same encoded form (2.2.2).
+/// `*` is a wildcard only when `star_is_wildcard` (patterns).
+fn tokenize(bytes: &[u8], star_is_wildcard: bool) -> Vec<Tok> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if c == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(h), Some(l)) = (hex_value(bytes[i + 1]), hex_value(bytes[i + 2]))
+        {
+            let v = h * 16 + l;
+            out.push(
+                if v.is_ascii_alphanumeric() || matches!(v, b'-' | b'.' | b'_' | b'~') {
+                    Tok::Lit(v)
+                } else {
+                    Tok::Esc(v)
+                },
+            );
+            i += 3;
+            continue;
+        }
+        out.push(if c == b'*' && star_is_wildcard {
+            Tok::Star
+        } else if c <= 0x20 || c >= 0x7f {
+            Tok::Esc(c)
+        } else {
+            Tok::Lit(c)
+        });
+        i += 1;
+    }
+    out
+}
+
+/// Normal form of a pattern: its tokens, its specificity in encoded bytes
+/// (rule B), and whether it is anchored. A raw trailing `$` anchors the end
+/// and is not a token. Consecutive `Star` collapse. A `Star` is appended
+/// unless anchored, so matching is a full-length match.
 fn normalize_pattern(value: &str) -> (Vec<Tok>, usize) {
     let (body, anchored) = match value.strip_suffix('$') {
         Some(body) => (body, true),
         None => (value, false),
     };
-    let bytes = body.as_bytes();
-    let mut out: Vec<Tok> = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let tok = match bytes[i] {
-            b'*' => Tok::Star,
-            b'%' if i + 2 < bytes.len() => match (hex_value(bytes[i + 1]), hex_value(bytes[i + 2]))
-            {
-                (Some(h), Some(l)) => {
-                    i += 2;
-                    Tok::Lit(h * 16 + l)
-                }
-                _ => Tok::Lit(b'%'),
-            },
-            c => Tok::Lit(c),
-        };
-        i += 1;
+    let mut out: Vec<Tok> = Vec::with_capacity(body.len());
+    for tok in tokenize(body.as_bytes(), true) {
         if tok == Tok::Star && out.last() == Some(&Tok::Star) {
             continue;
         }
         out.push(tok);
     }
-    let specificity = out.len();
+    let specificity = out.iter().map(|t| t.encoded_len()).sum();
     if !anchored && out.last() != Some(&Tok::Star) {
         out.push(Tok::Star);
     }
     (out, specificity)
 }
 
-/// Escapes decoded to their bytes, on the path side (`%2A` in a path is the
-/// byte `*`, matched as a literal). Invalid escapes are kept.
-fn decode_path(bytes: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(h), Some(l)) = (hex_value(bytes[i + 1]), hex_value(bytes[i + 2]))
-        {
-            out.push(h * 16 + l);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
+/// Pattern token against path token. An escaped `*` or `$` in a pattern
+/// (N4) matches the literal byte in the path, or the same escape.
+fn same(pat: Tok, text: Tok) -> bool {
+    match (pat, text) {
+        (Tok::Lit(a), Tok::Lit(b)) | (Tok::Esc(a), Tok::Esc(b)) => a == b,
+        (Tok::Esc(a), Tok::Lit(b)) => a == b && (a == b'*' || a == b'$'),
+        _ => false,
     }
-    out
 }
 
 /// Full-length glob match over tokens. Single backtrack point (classic
 /// two-pointer), so no recursion and no exponential case.
-fn glob_match(pat: &[Tok], text: &[u8]) -> bool {
+fn glob_match(pat: &[Tok], text: &[Tok]) -> bool {
     let (mut p, mut t) = (0usize, 0usize);
     let mut star: Option<usize> = None;
     let mut mark = 0usize;
@@ -341,7 +366,7 @@ fn glob_match(pat: &[Tok], text: &[u8]) -> bool {
                 p += 1;
                 mark = t;
             }
-            Some(Tok::Lit(b)) if *b == text[t] => {
+            Some(&tok) if same(tok, text[t]) => {
                 p += 1;
                 t += 1;
             }
@@ -625,16 +650,47 @@ mod tests {
     }
 
     #[test]
+    fn escaped_reserved_slash_does_not_match_allow_slash() {
+        let r = rules("User-agent: *\nDisallow: /\nAllow: /public/\n");
+        assert!(r.allows(b"/public/x", UA));
+        assert!(!r.allows(b"/public%2Fsecret", UA));
+    }
+
+    #[test]
+    fn escaped_question_mark_does_not_match_allow_query() {
+        let r = rules("User-agent: *\nDisallow: /search\nAllow: /search?q=\n");
+        assert!(r.allows(b"/search?q=x", UA));
+        assert!(!r.allows(b"/search%3Fq=x", UA));
+    }
+
+    #[test]
+    fn escaped_star_is_literal_and_matches_escape_or_literal() {
+        let r = rules("User-agent: *\nDisallow: /a%2A\n");
+        assert!(!r.allows(b"/a*", UA));
+        assert!(!r.allows(b"/a%2A", UA));
+        assert!(r.allows(b"/abc", UA));
+    }
+
+    #[test]
+    fn non_ascii_counts_encoded_length_for_specificity() {
+        let r = rules("User-agent: *\nAllow: /page\nDisallow: /*\u{e9}\n");
+        assert!(!r.allows(b"/page/%C3%A9", UA));
+        assert!(!r.allows(b"/page/\xc3\xa9", UA));
+        assert!(r.allows(b"/page/other", UA));
+    }
+
+    #[test]
     fn glob_match_basics() {
         let pat = |v: &str| normalize_pattern(v).0;
-        assert!(glob_match(&pat("/a*"), b"/abc"));
-        assert!(glob_match(&pat("*"), b""));
+        let txt = |v: &str| super::tokenize(v.as_bytes(), false);
+        assert!(glob_match(&pat("/a*"), &txt("/abc")));
+        assert!(glob_match(&pat("*"), &txt("")));
         assert!(
-            glob_match(&pat("/a"), b"/ab"),
+            glob_match(&pat("/a"), &txt("/ab")),
             "unanchored pattern is a prefix match"
         );
-        assert!(glob_match(&pat("/a$"), b"/a"));
-        assert!(!glob_match(&pat("/a$"), b"/ab"));
+        assert!(glob_match(&pat("/a$"), &txt("/a")));
+        assert!(!glob_match(&pat("/a$"), &txt("/ab")));
     }
 
     proptest! {
