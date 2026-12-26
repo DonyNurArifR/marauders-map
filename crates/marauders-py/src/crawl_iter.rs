@@ -7,7 +7,11 @@
 //!
 //! Items come back as plain values: `("item", fetch-result dict)`,
 //! `("error", {url, error_class, message})`, `("pending", None)` or
-//! `("ended", None)`. `python/marauders_map/api.py` builds the dataclasses.
+//! `("ended", None)`. Item dicts carry `depth`, the depth the URL was found at.
+//! `python/marauders_map/api.py` builds the dataclasses.
+//!
+//! The lock is never waited for with the GIL held: every method that takes it
+//! detaches first.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -112,12 +116,14 @@ impl NativeCrawl {
         match polled.map_err(|e| errors::to_py(py, &e))? {
             Poll::Pending => Ok(("pending", None)),
             Poll::Ended => Ok(("ended", None)),
-            Poll::Item(item) => match *item {
-                Ok(result) => Ok(("item", Some(convert::fetch_result_dict(py, &result)?))),
-                Err(CrawlError { url, error }) => {
-                    Ok(("error", Some(error_dict(py, &url, &error)?)))
-                }
-            },
+            Poll::Item(item, depth) => {
+                let (state, dict) = match *item {
+                    Ok(result) => ("item", convert::fetch_result_dict(py, &result)?),
+                    Err(CrawlError { url, error }) => ("error", error_dict(py, &url, &error)?),
+                };
+                dict.set_item("depth", depth)?;
+                Ok((state, Some(dict)))
+            }
         }
     }
 
@@ -129,34 +135,40 @@ impl NativeCrawl {
     /// `MaraudersError` when the crawl has ended.
     fn enqueue(&self, py: Python<'_>, urls: &Bound<'_, PyAny>, depth: u16) -> PyResult<usize> {
         let urls: Vec<String> = urls.extract()?;
-        let refs: Vec<&str> = urls.iter().map(String::as_str).collect();
-        let mut guard = lock(&self.inner);
-        let Some(stream) = guard.as_mut() else {
-            return Err(errors::to_py(
-                py,
-                &Error::Internal("crawl has ended".to_owned()),
-            ));
-        };
-        stream
-            .enqueue(&refs, depth)
-            .map_err(|e| errors::to_py(py, &e))
+        // The lock is taken with the GIL released: a poll in another thread may
+        // hold it for up to its wait, and that thread needs no GIL to finish.
+        let queued = py.detach(|| {
+            let refs: Vec<&str> = urls.iter().map(String::as_str).collect();
+            match lock(&self.inner).as_mut() {
+                None => Err(Error::Internal("crawl has ended".to_owned())),
+                Some(stream) => stream.enqueue(&refs, depth),
+            }
+        });
+        queued.map_err(|e| errors::to_py(py, &e))
     }
 
     /// The summary as a dict, once the crawl has ended. `None` before then.
     fn summary<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
-        let guard = lock(&self.inner);
-        match guard.as_ref().and_then(CrawlStream::summary) {
+        let found = py.detach(|| {
+            lock(&self.inner)
+                .as_ref()
+                .and_then(CrawlStream::summary)
+                .cloned()
+        });
+        match found {
             None => Ok(None),
-            Some(summary) => Ok(Some(summary_dict(py, summary)?)),
+            Some(summary) => Ok(Some(summary_dict(py, &summary)?)),
         }
     }
 
     /// Cancels the crawl: no new request starts and in-flight tasks are aborted.
-    /// A crawl that already ended keeps its summary.
-    fn close(&self) {
-        if let Some(stream) = lock(&self.inner).as_mut() {
-            stream.cancel();
-        }
+    /// A crawl that already ended keeps its summary. Safe in a forked child.
+    fn close(&self, py: Python<'_>) {
+        py.detach(|| {
+            if let Some(stream) = lock(&self.inner).as_mut() {
+                stream.cancel();
+            }
+        });
     }
 }
 

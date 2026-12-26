@@ -20,7 +20,7 @@ A Python web scraping library with a Rust core. It fetches public web pages, cla
 | `robots.txt` and SSRF checks | yes | yes |
 | Field extraction (CSS, embedded JSON) | yes | yes |
 | Crawling (scope, depth and page limits, sitemaps) | yes | yes |
-| Response cache | yes | not yet |
+| Response cache (in memory, per process) | yes | yes |
 | Browser rendering, command line tool | not yet | not yet |
 
 ## Build from source
@@ -96,6 +96,8 @@ print(pages.summary)  # counts, once the crawl has ended
 ```
 
 Links are followed within `follow_scope` (the same host by default), up to `max_depth` and `max_pages`. Each URL goes through the same `robots.txt`, SSRF and per-host checks as `fetch`. A stop is an item, not an exception. Leaving the `with` block (or calling `close()`) cancels the crawl.
+
+Pass `cache=True` to `Config` to keep successful pages in memory for `cache_ttl` seconds (one hour by default). Calls with the same `cache_max_bytes` share the cache. Responses that set cookies, stops and skips are never cached. The cache is not on disk yet.
 
 Limits of the crawl: pages are fetched over plain HTTP, so links that appear only after JavaScript runs are not found. A page that needs a browser is returned with its plan (`needs_browser`) and its links are not followed. `browser=True` is not available yet.
 

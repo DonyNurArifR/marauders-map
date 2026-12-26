@@ -110,10 +110,11 @@ def test_config_rejects_unknown_names() -> None:
         Config(no_such_option=1)  # type: ignore[call-arg]
 
 
-def test_unavailable_cache_raises_config_error() -> None:
-    # The cache lands in T4.7. `signatures=True` is available since T3.6.
+def test_cache_option_is_a_bool() -> None:
+    # `cache=True` attaches the in-memory store (T4.8); the fetch tests use it.
+    assert Config(cache=True).cache is True
     with pytest.raises(ConfigError):
-        fetch("https://example.com/", Config(cache=True))
+        Config(cache="yes")  # type: ignore[arg-type]
 
 
 def test_browser_true_raises_browser_error(server: ServerHandle) -> None:

@@ -95,12 +95,13 @@ pub struct Config {
     pub follow_nofollow: bool,
     /// Whether a crawl reads sitemaps. Default `false`. Not read by the fetch path yet.
     pub sitemaps: bool,
-    /// Response cache. `None` means no cache. Default `None`. Not read by the fetch
-    /// path yet; the cache lands later.
+    /// Response cache. `None` means no cache. Default `None`. Read by the fetch
+    /// path (PLAN 4.15). The Python `cache=True` option sets it to the shared
+    /// in-memory store.
     pub cache: Option<Arc<dyn Cache>>,
-    /// How long a cached response stays fresh. Default 1 h. Not read yet.
+    /// How long a cached response stays fresh. Default 1 h. `0` disables reads.
     pub cache_ttl: Duration,
-    /// Size limit for the response cache, in bytes. Default 256 MiB. Not read yet.
+    /// Size limit for the response cache, in bytes. Default 256 MiB.
     pub cache_max_bytes: u64,
     /// Store for selector fallback signatures (4.14). `None` means no store.
     /// Default `None`. The fetch path does not read it.

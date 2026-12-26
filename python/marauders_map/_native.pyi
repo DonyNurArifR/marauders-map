@@ -94,10 +94,12 @@ class CrawlStream:
 
     `poll` waits at most `wait` seconds (0 to 60) with the GIL released and returns
     `(state, payload)`: ("item", fetch-result dict), ("error", {url, error_class,
-    message}), ("pending", None) or ("ended", None). A second thread polling at
-    the same time raises MaraudersError. Raises ConfigError for a bad option or
-    seed-free misuse, FetchError for a seed that is not a clean URL, and
-    MaraudersError after a fork.
+    message}), ("pending", None) or ("ended", None). Item payloads carry `depth`,
+    the depth the URL was found at. A second thread polling at the same time
+    raises MaraudersError. `enqueue`, `summary` and `close` do not wait for the
+    lock with the GIL held. Raises ConfigError for a bad option, FetchError for a
+    seed that is not a clean URL, and MaraudersError after a fork where the
+    runtime is needed.
     """
 
     def __init__(self, seeds: list[str], options: dict[str, object]) -> None: ...

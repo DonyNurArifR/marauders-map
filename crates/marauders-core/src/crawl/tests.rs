@@ -1123,3 +1123,38 @@ fn enqueue_respects_max_pages_and_skips_bad_input() {
     let too_many: Vec<&str> = vec!["https://enqueue-limit.test/z"; 1_001];
     assert!(stream.enqueue(&too_many, 1).is_err());
 }
+
+#[test]
+fn enqueue_strips_credentials_so_variants_are_one_page() {
+    // `user:pw@` variants of one page are one page: they are deduplicated and
+    // the request never carries the credentials (PLAN 4.10.1).
+    let fake = Arc::new(FakeTransport::default());
+    page(&fake, "https://enqueue-cred.test/", &[]);
+    page(&fake, "https://enqueue-cred.test/a", &[]);
+    let cfg = cfg().max_pages(10).build().unwrap();
+    let guard = Arc::new(RunGuard::new(cfg, Arc::new(AnyPublic), fake.clone()));
+    let seed = vec![Url::parse("https://enqueue-cred.test/").unwrap()];
+    let mut stream = crawl_with(
+        guard,
+        Arc::new(TokioPause),
+        Arc::new(HostGate::default()),
+        seed,
+    )
+    .unwrap();
+    let _first = stream.next().unwrap();
+    let accepted = stream
+        .enqueue(
+            &[
+                "https://u1:pw-one@enqueue-cred.test/a",
+                "https://u2:pw-two@enqueue-cred.test/a",
+            ],
+            1,
+        )
+        .unwrap();
+    assert_eq!(accepted, 2);
+    let rest: Vec<CrawlItem> = stream.by_ref().collect();
+    assert_eq!(rest.len(), 1, "the two variants are one page");
+    let sent = sent_urls(&fake);
+    assert!(sent.iter().all(|u| !u.contains('@')), "{sent:?}");
+    assert_eq!(sent.iter().filter(|u| u.ends_with("/a")).count(), 1);
+}

@@ -199,8 +199,8 @@ pub struct CrawlStream {
 /// What a bounded wait on the stream produced.
 #[derive(Debug)]
 pub enum Poll {
-    /// The next item (boxed: it is much larger than the other variants).
-    Item(Box<CrawlItem>),
+    /// The next item and its depth (boxed: it is much larger than the other variants).
+    Item(Box<CrawlItem>, u16),
     /// Nothing arrived within the wait. The crawl is still running.
     Pending,
     /// The crawl has ended. [`CrawlStream::summary`] is set unless it was cancelled.
@@ -292,7 +292,7 @@ impl CrawlStream {
                 self.finish()?;
                 Ok(Poll::Ended)
             }
-            Recv::Event(Event::Item(item)) => Ok(Poll::Item(item)),
+            Recv::Event(Event::Item(item, depth)) => Ok(Poll::Item(item, depth)),
             Recv::Event(Event::Idle) if self.dirty => {
                 self.dirty = false;
                 // The loop is alive: it is waiting for this command. If it is
@@ -353,7 +353,7 @@ impl Iterator for CrawlStream {
     fn next(&mut self) -> Option<CrawlItem> {
         loop {
             match self.poll_next(None) {
-                Ok(Poll::Item(item)) => return Some(*item),
+                Ok(Poll::Item(item, _)) => return Some(*item),
                 Ok(Poll::Pending) => {}
                 Ok(Poll::Ended) => return None,
                 Err(error) => {
@@ -431,9 +431,16 @@ pub(crate) fn crawl_with(
 }
 
 /// What the loop sends to the consumer.
+///
+/// Idle protocol (PLAN 4.10.4). The loop sends `Idle` only when nothing is
+/// queued or in flight, then waits for a command. The consumer sends `Resume`
+/// (it called `enqueue` since the last `Idle`) or `Finish` (it did not). So the
+/// loop cannot end while the consumer still holds an item: the consumer only
+/// answers `Idle` by asking for the next event, after it has finished with the
+/// item it holds, and enqueues made meanwhile are taken before the answer.
 enum Event {
-    /// One finished item (boxed to keep the channel small).
-    Item(Box<CrawlItem>),
+    /// One finished item and its depth (boxed to keep the channel small).
+    Item(Box<CrawlItem>, u16),
     /// Nothing is queued or in flight. The consumer answers with `Resume` or
     /// `Finish`, and the loop waits for that answer.
     Idle,
@@ -530,6 +537,16 @@ async fn send(tx: &mpsc::Sender<Event>, event: Event, until: Option<Instant>) ->
     }
 }
 
+/// Offers the enqueued URLs that are waiting. `Resume` and `Finish` only answer
+/// an `Idle` and are handled by [`idle`], so they are not expected here.
+fn drain_enqueues(ports: &mut Ports, frontier: &mut Frontier) {
+    while let Ok(command) = ports.commands.try_recv() {
+        if let Command::Enqueue { urls, depth } = command {
+            take_enqueued(frontier, urls, depth, &ports.pending);
+        }
+    }
+}
+
 /// The loop has nothing queued or in flight. Reports `Idle` and serves
 /// commands until the consumer answers. `true` to keep crawling (`Resume`),
 /// `false` to end (`Finish`, a dropped consumer, or the time limit).
@@ -591,12 +608,7 @@ async fn drive(
     let mut task_hosts: HashMap<Id, (String, Url)> = HashMap::new();
     let mut in_flight: HashMap<String, usize> = HashMap::new();
     loop {
-        while let Ok(command) = ports.commands.try_recv() {
-            // `Resume` and `Finish` only answer an `Idle`, which is sent below.
-            if let Command::Enqueue { urls, depth } = command {
-                take_enqueued(frontier, urls, depth, &ports.pending);
-            }
-        }
+        drain_enqueues(ports, frontier);
         while tasks.len() < MAX_IN_FLIGHT && before(until) {
             let now = Instant::now();
             let busy = &in_flight;
@@ -679,7 +691,13 @@ async fn drive(
             frontier.offer(link.url, done.depth.saturating_add(1));
         }
         let tally = tally(&done.item);
-        if !send(&ports.tx, Event::Item(Box::new(done.item)), until).await {
+        if !send(
+            &ports.tx,
+            Event::Item(Box::new(done.item), done.depth),
+            until,
+        )
+        .await
+        {
             return;
         }
         summary.add(tally);
@@ -703,9 +721,12 @@ async fn seed(
                 frontier.offer(url, 0);
             }
             Err(error) => {
-                let item = Err(CrawlError { url: seed, error });
+                let item = Err(CrawlError {
+                    url: frontier::without_userinfo(seed),
+                    error,
+                });
                 let tally = tally(&item);
-                if !send(&ports.tx, Event::Item(Box::new(item)), until).await {
+                if !send(&ports.tx, Event::Item(Box::new(item), 0), until).await {
                     return false;
                 }
                 summary.add(tally);

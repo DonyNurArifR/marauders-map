@@ -87,8 +87,14 @@ class Config:
     directory when that is `None` (see `_default_signature_dir`). `fetch` and
     `check_request` ignore it.
 
+    `cache=True` attaches the process-wide in-memory store (PLAN 4.15). Stores
+    are shared by `cache_max_bytes`, so calls with the same limit see each other's
+    entries. Entries expire after `cache_ttl` (0 disables reads). Only plain
+    successful pages are stored; a response that sets cookies, a stop and a skip
+    are not.
+
     Raises `ConfigError` for an unknown name, a value of the wrong type, a value
-    out of range, a non-finite duration, or `cache=True` (the cache lands in T4.7).
+    out of range, or a non-finite duration.
 
     `repr()` shows the proxy without its credentials.
     """
@@ -165,8 +171,12 @@ class Config:
     def __setattr__(self, name: str, value: object) -> None:
         if name not in _FIELDS:
             raise ConfigError(f"unknown option {name!r}")
-        if name == "signatures" and not isinstance(value, bool):
-            raise ConfigError("signatures must be a bool")
+        if name in ("signatures", "cache") and not isinstance(value, bool):
+            raise ConfigError(f"{name} must be a bool")
+        if name == "cache_max_bytes" and (
+            isinstance(value, bool) or not isinstance(value, int) or value < 0
+        ):
+            raise ConfigError("cache_max_bytes must be a non-negative int")
         if name == "signature_dir":
             _check_signature_dir(value)
         object.__setattr__(self, name, value)
@@ -411,17 +421,26 @@ class CrawlIterator:
     calls `next()` while another is waiting gets `MaraudersError`.
 
     Ctrl-C interrupts a waiting `next()`. Iterators do not survive a fork: after
-    `os.fork()`, using one raises `MaraudersError`.
+    `os.fork()`, `next()` raises `MaraudersError`, and `close()` and `_enqueue`
+    do not hang.
+
+    Idle protocol (PLAN 4.10.4). When nothing is queued or in flight the crawl
+    waits for you. It ends only when you ask for the next item and nothing was
+    enqueued since the last time it waited. So while you hold an item, the crawl
+    cannot end; URLs you enqueue for that item are fetched before it does.
 
     `_enqueue` is private. It offers URLs to the running crawl, which applies
     scope, dedup, `max_depth`, `max_pages`, robots and SSRF exactly as for links
     it found itself (PLAN 4.10.4). The browser fallback uses it in T4.10.
     """
 
-    __slots__ = ("_native",)
+    __slots__ = ("_depth", "_native")
 
     def __init__(self, native: _native.CrawlStream) -> None:
         self._native = native
+        # Depth of the item `__next__` returned last (PLAN 4.10.4). Private: the
+        # browser fallback enqueues its links at this depth + 1.
+        self._depth = 0
 
     def __iter__(self) -> CrawlIterator:
         return self
@@ -429,9 +448,10 @@ class CrawlIterator:
     def __next__(self) -> FetchResult | CrawlError:
         while True:
             state, payload = self._native.poll(_POLL_SECONDS)
-            if state == "item" and payload is not None:
-                return fetch_result_from_native(payload)
-            if state == "error" and payload is not None:
+            if state in ("item", "error") and payload is not None:
+                self._depth = int(payload["depth"])
+                if state == "item":
+                    return fetch_result_from_native(payload)
                 return crawl_error_from_native(payload)
             if state == "ended":
                 raise StopIteration
@@ -487,7 +507,9 @@ def crawl(
     """Start a crawl from `seeds` and return an iterator over its results.
 
     Seeds are depth 0 and set the scope origin (the first seed). The crawl starts
-    when you first iterate, and it follows links within `config.follow_scope`,
+    when `crawl()` is called: its first requests begin at once. Finished results
+    wait in a short buffer until you iterate, so a slow consumer slows the crawl
+    down rather than losing results. It follows links within `config.follow_scope`,
     `max_depth` and `max_pages`. Each URL goes through the same robots, SSRF and
     per-host limits as `fetch`.
 
