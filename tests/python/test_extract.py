@@ -233,18 +233,18 @@ def test_no_signature_store_without_config(tmp_path: pathlib.Path) -> None:
     assert list(tmp_path.iterdir()) == []
 
 
-@pytest.mark.parametrize("platform", ["darwin", "linux"])
+@pytest.mark.parametrize("platform", ["darwin", "linux", "win32"])
 def test_default_signature_dir_is_under_platform_base(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, platform: str
+    monkeypatch: pytest.MonkeyPatch, isolated_home: pathlib.Path, platform: str
 ) -> None:
     from marauders_map import api
 
-    home = tmp_path / "home"
-    monkeypatch.setenv("HOME", str(home))
-    monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+    home = isolated_home
     monkeypatch.setattr(api.sys, "platform", platform)
     if platform == "darwin":
         base = home / "Library" / "Application Support"
+    elif platform == "win32":
+        base = home / "AppData" / "Roaming"
     else:
         base = home / ".local" / "share"
     assert api._default_signature_dir() == base / "marauders-map" / "signatures"
@@ -341,17 +341,14 @@ def test_signature_options_are_type_checked(kwargs: dict[str, object], message: 
         Config(**kwargs)  # type: ignore[arg-type]
 
 
-def test_signature_dir_expands_user(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    monkeypatch.setenv("HOME", str(tmp_path))
+def test_signature_dir_expands_user(isolated_home: pathlib.Path) -> None:
     schema = Schema.load(
         {"name": "product", "fields": {"price": {"css": ".price", "type": "float"}}}
     )
     cfg = Config(signatures=True, signature_dir="~/sigs")
     first = '<span class="price" data-testid="price-main">12.5</span>'
     extract_fn(first, schema, url=PAGE_URL, config=cfg)
-    assert len(list((tmp_path / "sigs").glob("*.json"))) == 1
+    assert len(list((isolated_home / "sigs").glob("*.json"))) == 1
 
 
 def test_deeply_nested_schema_dict_is_schema_error() -> None:
