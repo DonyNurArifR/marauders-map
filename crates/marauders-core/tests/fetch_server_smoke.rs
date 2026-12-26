@@ -53,3 +53,24 @@ fn server_ignores_query_string_on_fixtures() {
     let s = TestServer::start();
     assert_eq!(s.get("/f/static/?n=1").body, s.get("/f/static/?n=2").body);
 }
+
+#[test]
+fn server_hits_counts_per_path_and_reset_clears() {
+    let s = TestServer::start();
+    s.reset();
+    let _ = s.get("/f/static/");
+    let _ = s.get("/f/static/?n=2");
+    let hits = s.get("/__hits").text();
+    assert!(hits.contains("\"/f/static/\": 2"), "hits: {hits}");
+    s.reset();
+    assert_eq!(s.get("/__hits").text().trim(), "{}");
+}
+
+#[test]
+fn server_retry_after_is_controllable() {
+    let s = TestServer::start();
+    s.reset();
+    let r = s.get("/flaky503/?retry_after=86400");
+    assert_eq!((r.status, r.header("retry-after")), (503, Some("86400")));
+    assert_eq!(s.get("/flaky503/?retry_after=86400").status, 200);
+}

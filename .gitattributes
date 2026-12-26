@@ -1,0 +1,2 @@
+# Fixture bytes must not be rewritten (CRLF, invalid UTF-8, gzip-like bodies).
+tests/fixtures/** -text

@@ -43,9 +43,11 @@ Expectation conventions for `expected.json` live with the fixtures, not here.
 from __future__ import annotations
 
 import gzip
+import http.cookies
 import http.server
 import json
 import re
+import sys
 import threading
 import time
 from pathlib import Path
@@ -59,6 +61,9 @@ FIXTURES_DIR = REPO_ROOT / "tests" / "fixtures"
 MAX_REDIRECTS = 1000
 MAX_SLOW_MS = 60_000
 MAX_POST_BYTES = 1024 * 1024
+BOMB_BYTES = 64 * 1024 * 1024
+CHUNK_BYTES = 64 * 1024
+MAX_RETRY_AFTER = 10**10
 FIXTURE_NAME = re.compile(r"^[a-z0-9_]+$")
 
 
@@ -86,7 +91,9 @@ def load_fixture(fixtures_dir: Path, name: str) -> tuple[dict[str, Any], bytes] 
 
 
 def render_body(meta: dict[str, Any], raw: bytes, base: str) -> bytes:
-    """Apply `body_repeat`, `{{base}}` and `body_encoding` to a body."""
+    """Apply `body_hex`, `body_repeat`, `{{base}}` and `body_encoding` to a body."""
+    if "body_hex" in meta:
+        return bytes.fromhex(str(meta["body_hex"]))
     if "body_repeat" in meta:
         repeat = meta["body_repeat"]
         raw = raw + str(repeat["unit"]).encode("utf-8") * int(repeat["count"])
@@ -103,6 +110,23 @@ class App:
         self._lock = threading.Lock()
         self._hits: dict[str, int] = {}
         self._robots: tuple[int, bytes] | None = None
+        self._path_hits: dict[str, int] = {}
+        self._bomb: bytes | None = None
+
+    def record_path(self, path: str) -> None:
+        with self._lock:
+            self._path_hits[path] = self._path_hits.get(path, 0) + 1
+
+    def path_hits(self) -> dict[str, int]:
+        with self._lock:
+            return dict(self._path_hits)
+
+    def bomb(self) -> bytes:
+        """A gzip stream that inflates to BOMB_BYTES of zeros. Built once."""
+        with self._lock:
+            if self._bomb is None:
+                self._bomb = gzip.compress(b"\0" * BOMB_BYTES, compresslevel=9, mtime=0)
+            return self._bomb
 
     def next_hit(self, name: str) -> int:
         """Return how many earlier requests hit `name` since the last reset."""
@@ -114,6 +138,7 @@ class App:
     def reset(self) -> None:
         with self._lock:
             self._hits.clear()
+            self._path_hits.clear()
             self._robots = None
 
     def set_robots(self, status: int, body: bytes) -> None:
@@ -136,10 +161,17 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         return  # keep test output quiet
 
     def do_GET(self) -> None:
+        self._record()
         self._route_get()
 
     def do_POST(self) -> None:
+        self._record()
         self._route_post()
+
+    def _record(self) -> None:
+        path = urlsplit(self.path).path
+        if path not in ("/__hits", "/__reset"):
+            self.app.record_path(path)
 
     # -- GET ---------------------------------------------------------------
 
@@ -173,6 +205,42 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         if match:
             self._status(int(match.group(1)))
             return
+        if path == "/__hits":
+            self._send(
+                200, json.dumps(self.app.path_hits(), sort_keys=True).encode(), "application/json"
+            )
+            return
+        if path == "/cookie/set":
+            self._send(
+                200, b"set", "text/plain; charset=utf-8", [("Set-Cookie", "sid=synthetic; Path=/")]
+            )
+            return
+        if path == "/cookie/echo":
+            self._send(200, self.headers.get("Cookie", "").encode(), "text/plain; charset=utf-8")
+            return
+        if path == "/cookie/check":
+            self._cookie_check(query)
+            return
+        if path.startswith("/gzip/"):
+            self._serve_gzip(path[len("/gzip/") :])
+            return
+        if path == "/bomb/gzip":
+            self._send(
+                200, self.app.bomb(), "text/html; charset=utf-8", [("Content-Encoding", "gzip")]
+            )
+            return
+        if path == "/oversize/close":
+            self._serve_unframed("oversize_body")
+            return
+        if path == "/oversize/chunked":
+            self._serve_chunked("oversize_body")
+            return
+        if path in ("/flaky503", "/flaky503/"):
+            self._flaky_503(query)
+            return
+        if path == "/delayed503":
+            self._delayed_503(query)
+            return
         if path == "/sitemap_index.xml":
             self._serve_fixture("sitemap_index")
             return
@@ -195,7 +263,10 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         if delay_ms:
             time.sleep(delay_ms / 1000)
         if hit == 0 and "first_status" in meta:
-            self._send(int(meta["first_status"]), b"", meta.get("content_type"))
+            first = [(str(k), str(v)) for k, v in meta.get("first_headers", [])]
+            listed = any(k.lower() == "content-type" for k, _ in first)
+            ctype = None if listed else meta.get("content_type")
+            self._send(int(meta["first_status"]), b"", ctype, first)
             return
         body = render_body(meta, raw, self.app.base)
         headers = [(str(k), str(v)) for k, v in meta.get("headers", [])]
@@ -215,6 +286,94 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             self._send(200, gzip.compress(raw, mtime=0), "application/gzip")
         else:
             self._send(200, raw, "application/xml; charset=utf-8")
+
+    def _cookie_check(self, query: dict[str, list[str]]) -> None:
+        name = query.get("name", [""])[0]
+        value = query.get("value", [""])[0]
+        jar: http.cookies.SimpleCookie = http.cookies.SimpleCookie()
+        try:
+            jar.load(self.headers.get("Cookie", ""))
+        except http.cookies.CookieError:
+            jar = http.cookies.SimpleCookie()
+        ok = name in jar and jar[name].value == value
+        if ok:
+            self._send(200, b"ok", "text/plain; charset=utf-8")
+        else:
+            self._send(403, b"mismatch", "text/plain; charset=utf-8")
+
+    def _serve_gzip(self, name: str) -> None:
+        loaded = load_fixture(self.app.fixtures_dir, name)
+        if loaded is None:
+            self._send(404, b"no such fixture", "text/plain; charset=utf-8")
+            return
+        meta, raw = loaded
+        body = gzip.compress(render_body(meta, raw, self.app.base), mtime=0)
+        ctype = meta.get("content_type", "text/html; charset=utf-8")
+        self._send(200, body, ctype, [("Content-Encoding", "gzip")])
+
+    def _fixture_body(self, name: str) -> tuple[dict[str, Any], bytes] | None:
+        loaded = load_fixture(self.app.fixtures_dir, name)
+        if loaded is None:
+            return None
+        meta, raw = loaded
+        return meta, render_body(meta, raw, self.app.base)
+
+    def _serve_unframed(self, name: str) -> None:
+        """200 with no Content-Length: the body ends when the connection closes."""
+        found = self._fixture_body(name)
+        if found is None:
+            self._send(404, b"no such fixture", "text/plain; charset=utf-8")
+            return
+        meta, body = found
+        self.send_response(200)
+        self.send_header("Content-Type", str(meta.get("content_type", "text/html")))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _serve_chunked(self, name: str) -> None:
+        """200 with Transfer-Encoding: chunked, sent as HTTP/1.1 and then closed."""
+        found = self._fixture_body(name)
+        if found is None:
+            self._send(404, b"no such fixture", "text/plain; charset=utf-8")
+            return
+        meta, body = found
+        head = (
+            "HTTP/1.1 200 OK\r\n"
+            f"Content-Type: {meta.get('content_type', 'text/html')}\r\n"
+            "Transfer-Encoding: chunked\r\n"
+            "Connection: close\r\n\r\n"
+        )
+        self.wfile.write(head.encode("latin-1"))
+        for start in range(0, len(body), CHUNK_BYTES):
+            piece = body[start : start + CHUNK_BYTES]
+            self.wfile.write(f"{len(piece):x}\r\n".encode("latin-1") + piece + b"\r\n")
+        self.wfile.write(b"0\r\n\r\n")
+
+    def _flaky_503(self, query: dict[str, list[str]]) -> None:
+        """First request after a reset gets 503 with Retry-After; later ones get 200."""
+        try:
+            retry = int(query.get("retry_after", ["1"])[0])
+        except ValueError:
+            self._send(400, b"retry_after must be an integer", "text/plain; charset=utf-8")
+            return
+        if not 0 <= retry <= MAX_RETRY_AFTER:
+            self._send(400, b"retry_after out of range", "text/plain; charset=utf-8")
+            return
+        if self.app.next_hit("/flaky503") == 0:
+            self._send(
+                503, b"retry later", "text/plain; charset=utf-8", [("Retry-After", str(retry))]
+            )
+        else:
+            self._serve_fixture("static")
+
+    def _delayed_503(self, query: dict[str, list[str]]) -> None:
+        try:
+            ms = int(query.get("ms", ["0"])[0])
+        except ValueError:
+            self._send(400, b"ms must be an integer", "text/plain; charset=utf-8")
+            return
+        time.sleep(min(max(ms, 0), MAX_SLOW_MS) / 1000)
+        self._send(503, b"delayed", "text/plain; charset=utf-8")
 
     def _redirect(self, location: str) -> None:
         self._send(302, b"", None, [("Location", location)])
@@ -305,6 +464,13 @@ class _Handler(http.server.BaseHTTPRequestHandler):
 
 class _Server(http.server.ThreadingHTTPServer):
     daemon_threads = True
+
+    def handle_error(self, request: object, client_address: object) -> None:
+        """Client aborts are expected in tests. Do not print a traceback for them."""
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
+            return
+        super().handle_error(request, client_address)  # type: ignore[arg-type]
 
 
 def make_server(fixtures_dir: Path = FIXTURES_DIR, port: int = 0) -> _Server:

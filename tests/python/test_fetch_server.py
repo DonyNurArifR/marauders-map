@@ -5,13 +5,67 @@ from __future__ import annotations
 
 import gzip
 import json
+import pathlib
 import socket
+import subprocess
+import sys
 from typing import Any
 
 import pytest
-from _server_harness import FIXTURES_DIR, ServerHandle, running_server
+from _server_harness import FIXTURES_DIR, REPO_ROOT, ServerHandle, running_server
 
 MIB = 1024 * 1024
+
+# Pinned so a fixture added or removed without updating this set fails the run.
+FIXTURE_NAMES = frozenset(
+    [
+        "always_503",
+        "binary_pdf",
+        "broken_json",
+        "captcha_script_hcaptcha",
+        "captcha_script_recaptcha",
+        "captcha_script_turnstile",
+        "captcha_widget",
+        "challenge_header",
+        "challenge_header_aws_waf_captcha",
+        "challenge_header_aws_waf_challenge",
+        "challenge_header_cf_mitigated",
+        "charset_header_cp1252",
+        "charset_meta",
+        "dom_bomb",
+        "empty_body",
+        "flaky_503_retry_after",
+        "flaky_503_then_200",
+        "forbidden_403",
+        "interstitial_403",
+        "interstitial_403_challenge_wording",
+        "invalid_utf8",
+        "link_hub",
+        "login_wall",
+        "nextjs_app_streaming",
+        "nextjs_pages",
+        "no_content_type",
+        "no_false_positive_on_normal_page",
+        "nuxt",
+        "oversize_body",
+        "php_form",
+        "rate_limited_429",
+        "redirect_loop",
+        "redirect_to_private",
+        "robots_disallow",
+        "robots_malformed",
+        "robots_missing",
+        "robots_unauthorized",
+        "server_rendered",
+        "short_unknown",
+        "sitemap_index",
+        "slow_timeout",
+        "spa_shell",
+        "static",
+        "sveltekit",
+        "wordpress_like",
+    ]
+)
 
 
 def _fixture_names() -> list[str]:
@@ -19,6 +73,8 @@ def _fixture_names() -> list[str]:
 
 
 def _expected_body(meta: dict[str, Any], raw: bytes, base: str) -> bytes:
+    if "body_hex" in meta:
+        return bytes.fromhex(str(meta["body_hex"]))
     if "body_repeat" in meta:
         repeat = meta["body_repeat"]
         raw = raw + str(repeat["unit"]).encode() * int(repeat["count"])
@@ -28,6 +84,7 @@ def _expected_body(meta: dict[str, Any], raw: bytes, base: str) -> bytes:
 
 def test_server_serves_every_fixture(server: ServerHandle) -> None:
     names = _fixture_names()
+    assert set(names) == FIXTURE_NAMES, "fixture set changed; update FIXTURE_NAMES"
     assert len(names) >= 18, "PLAN 9.3 requires at least 18 fixtures"
     for name in names:
         folder = FIXTURES_DIR / name
@@ -155,3 +212,129 @@ def test_each_server_has_its_own_state() -> None:
         assert second.get("/f/flaky_503_then_200/")[0] == 200
         assert second.set_robots({"fixture": "robots_disallow"}) == 200
         assert first.get("/robots.txt")[0] == 404
+
+
+def test_server_binds_loopback_only() -> None:
+    # PLAN 9.5 name. The module's own factory must bind 127.0.0.1 only.
+    code = (
+        "import sys; sys.path.insert(0, '.');"
+        "from tests.server.app import make_server;"
+        "s = make_server(); print(s.server_address[0]); s.server_close()"
+    )
+    out = subprocess.run(  # noqa: S603 - fixed argv
+        [sys.executable, "-c", code], cwd=REPO_ROOT, capture_output=True, text=True, check=True
+    )
+    assert out.stdout.strip() == "127.0.0.1"
+
+
+def test_cookie_set_echo_and_check(server: ServerHandle) -> None:
+    status, headers, _ = server.get("/cookie/set")
+    assert status == 200
+    assert headers["set-cookie"].startswith("sid=synthetic")
+    assert server.get("/cookie/echo")[2] == b""
+    status, _, body = server.request("GET", "/cookie/echo", headers={"Cookie": "sid=synthetic"})
+    assert (status, body) == (200, b"sid=synthetic")
+    assert (
+        server.request(
+            "GET", "/cookie/check?name=sid&value=synthetic", headers={"Cookie": "sid=synthetic"}
+        )[0]
+        == 200
+    )
+    assert server.request("GET", "/cookie/check?name=sid&value=synthetic")[0] == 403
+
+
+def test_gzip_content_encoding_route(server: ServerHandle) -> None:
+    import gzip
+
+    status, headers, body = server.get("/gzip/static")
+    assert status == 200
+    assert headers["content-encoding"] == "gzip"
+    assert gzip.decompress(body) == (FIXTURES_DIR / "static" / "body.html").read_bytes()
+
+
+def test_compression_bomb_route(server: ServerHandle) -> None:
+    import zlib
+
+    status, headers, body = server.get("/bomb/gzip")
+    assert status == 200
+    assert headers["content-encoding"] == "gzip"
+    assert len(body) < 1 * MIB  # small on the wire
+    decoder = zlib.decompressobj(wbits=31)
+    total = 0
+    data = body
+    while data and total < 128 * MIB:
+        total += len(decoder.decompress(data, 1 << 20))
+        data = decoder.unconsumed_tail
+    assert total >= 64 * MIB
+
+
+def test_oversize_without_content_length(server: ServerHandle) -> None:
+    for path in ("/oversize/close", "/oversize/chunked"):
+        status, headers, body = server.get(path)
+        assert status == 200, path
+        assert 11 * MIB <= len(body) < 11 * MIB + 100, path
+        if path == "/oversize/close":
+            assert "content-length" not in headers
+        else:
+            assert headers.get("transfer-encoding") == "chunked"
+
+
+def test_charset_header_and_invalid_utf8_bodies(server: ServerHandle) -> None:
+    status, headers, body = server.get("/f/charset_header_cp1252/")
+    assert status == 200
+    assert headers["content-type"] == "text/html; charset=windows-1252"
+    assert "\u20ac12.50".encode("cp1252") in body
+    status, _, body = server.get("/f/invalid_utf8/")
+    assert status == 200
+    assert b"\xff\xfe" in body
+    with pytest.raises(UnicodeDecodeError):
+        body.decode("utf-8")
+
+
+def test_flaky_retry_after_honours_headers(server: ServerHandle) -> None:
+    server.reset()
+    status, headers, _ = server.get("/f/flaky_503_retry_after/")
+    assert (status, headers["retry-after"]) == (503, "120")
+    assert server.get("/f/flaky_503_retry_after/")[0] == 200
+    server.reset()
+    status, headers, _ = server.get("/flaky503/?retry_after=86400")
+    assert (status, headers["retry-after"]) == (503, "86400")
+    assert server.get("/flaky503/?retry_after=86400")[0] == 200
+
+
+def test_delayed_503_route(server: ServerHandle) -> None:
+    import time
+
+    started = time.monotonic()
+    status, _, _ = server.get("/delayed503?ms=300")
+    assert status == 503
+    assert time.monotonic() - started >= 0.25
+
+
+def test_hits_counts_per_path_and_reset_clears(server: ServerHandle) -> None:
+    import json as _json
+
+    server.reset()
+    server.get("/f/static/")
+    server.get("/f/static/?n=2")
+    server.get("/robots.txt")
+    status, _, body = server.get("/__hits")
+    assert status == 200
+    hits = _json.loads(body)
+    assert hits["/f/static/"] == 2
+    assert hits["/robots.txt"] == 1
+    server.reset()
+    assert _json.loads(server.get("/__hits")[2]) == {}
+
+
+def test_client_abort_prints_no_traceback(tmp_path: pathlib.Path) -> None:
+    import socket
+
+    err = tmp_path / "stderr.txt"
+    with err.open("w+") as stderr, running_server(stderr=stderr) as server:
+        raw = socket.create_connection((server.host, server.port), timeout=10)
+        raw.sendall(b"GET /oversize/close HTTP/1.1\r\nHost: x\r\n\r\n")
+        raw.recv(1024)
+        raw.close()
+        assert server.get("/f/static/")[0] == 200
+    assert "Traceback" not in err.read_text()

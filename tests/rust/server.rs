@@ -28,6 +28,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::time::Duration;
 
+/// How long `start` waits for the server's port line.
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(20);
+
 /// A response received from the test server.
 pub struct Response {
     pub status: u16,
@@ -80,14 +83,27 @@ impl TestServer {
             .take()
             .unwrap_or_else(|| panic!("test server has no stdout"));
 
-        let mut reader = BufReader::new(stdout);
+        // A thread reads the child's stdout so the startup wait can time out.
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            loop {
+                let mut line = String::new();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if tx.send(line).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
         let mut port = None;
         for _ in 0..4 {
-            let mut line = String::new();
-            match reader.read_line(&mut line) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
-            }
+            let Ok(line) = rx.recv_timeout(STARTUP_TIMEOUT) else {
+                break;
+            };
             if let Some(p) = line.trim().strip_prefix("PORT=") {
                 port = p.parse::<u16>().ok();
                 break;
