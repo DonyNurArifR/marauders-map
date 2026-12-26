@@ -18,6 +18,7 @@ use url::Url;
 
 use crate::config::{Config, SsrfMode};
 use crate::error::Error;
+use crate::guard::cookies::PslCookieStore;
 
 /// A boxed future that borrows from `'a`. Keeps [`Transport`] object-safe.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -275,8 +276,10 @@ impl ReqwestTransport {
             .tls_backend_preconfigured(tls_config()?)
             .connect_timeout(cfg.connect_timeout)
             .read_timeout(cfg.read_idle_timeout)
-            .cookie_store(cfg.cookies)
             .user_agent(cfg.user_agent.clone());
+        if cfg.cookies {
+            builder = builder.cookie_provider(Arc::new(PslCookieStore::default()));
+        }
         if let Some(proxy) = &cfg.proxy {
             let p = reqwest::Proxy::all(proxy.as_str())
                 .map_err(|e| Error::Config(format!("proxy rejected: {e}")))?;

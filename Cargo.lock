@@ -998,6 +998,7 @@ dependencies = [
  "html5ever",
  "phf_shared",
  "proptest",
+ "publicsuffix",
  "reqwest",
  "rustls",
  "scraper",
