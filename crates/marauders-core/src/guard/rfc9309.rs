@@ -9,8 +9,8 @@ use std::time::Duration;
 pub(crate) const MAX_LINE_BYTES: usize = 4096;
 /// Allow and Disallow lines per file. More fails closed.
 pub(crate) const MAX_RULE_LINES: usize = 1000;
-/// Normalized pattern bytes per rule. Longer fails closed.
-pub(crate) const MAX_PATTERN_BYTES: usize = 512;
+/// Pattern tokens per rule (matching cost). More fails closed.
+pub(crate) const MAX_PATTERN_TOKENS: usize = 512;
 /// Path bytes matched at most. Longer paths are disallowed.
 pub(crate) const MAX_MATCH_PATH_BYTES: usize = 2048;
 /// Upper bound for a Crawl-delay.
@@ -44,7 +44,7 @@ struct Rule {
     /// Normalized pattern. A trailing `Star` is appended unless the pattern is
     /// anchored with `$`, so matching is a full-length match.
     pattern: Vec<Tok>,
-    /// Token count without the appended `Star`, for "longest match".
+    /// Encoded length without the appended `Star`, for "longest match".
     specificity: usize,
 }
 
@@ -142,7 +142,9 @@ impl RobotsTxt {
                         continue;
                     }
                     let (pattern, specificity) = normalize_pattern(value);
-                    if specificity > MAX_PATTERN_BYTES {
+                    // The appended `Star` is one token over the written pattern.
+                    let appended = usize::from(!value.ends_with('$') && !value.ends_with('*'));
+                    if pattern.len() - appended > MAX_PATTERN_TOKENS {
                         return Parsed::TooComplex("robots.txt pattern too long");
                     }
                     // A rule before any User-agent line has no group and is ignored.
@@ -284,9 +286,16 @@ fn hex_value(b: u8) -> Option<u8> {
     }
 }
 
+/// Printable bytes that `url::Url` escapes in a path or query. Raw and
+/// escaped forms of these are the same token. `#`, `?` and other reserved
+/// bytes are not listed: they stay distinct from their escapes (2.2.2).
+fn url_escapes(c: u8) -> bool {
+    matches!(c, b'"' | b'\'' | b'<' | b'>' | b'^' | b'`' | b'{' | b'}')
+}
+
 /// Tokens of a path or pattern body. Unreserved escapes decode to `Lit`;
 /// other escapes and raw bytes that must be escaped (space, controls,
-/// non-ASCII) become `Esc`, so both sides compare the same encoded form (2.2.2).
+/// non-ASCII, `url_escapes`) become `Esc`, so both sides compare the same encoded form (2.2.2).
 /// `*` is a wildcard only when `star_is_wildcard` (patterns).
 fn tokenize(bytes: &[u8], star_is_wildcard: bool) -> Vec<Tok> {
     let mut out = Vec::with_capacity(bytes.len());
@@ -310,7 +319,7 @@ fn tokenize(bytes: &[u8], star_is_wildcard: bool) -> Vec<Tok> {
         }
         out.push(if c == b'*' && star_is_wildcard {
             Tok::Star
-        } else if c <= 0x20 || c >= 0x7f {
+        } else if c <= 0x20 || c >= 0x7f || url_escapes(c) {
             Tok::Esc(c)
         } else {
             Tok::Lit(c)
@@ -677,6 +686,81 @@ mod tests {
         assert!(!r.allows(b"/page/%C3%A9", UA));
         assert!(!r.allows(b"/page/\xc3\xa9", UA));
         assert!(r.allows(b"/page/other", UA));
+    }
+
+    /// `path_and_query` exactly as the transport would pass it.
+    fn via_url(suffix: &str) -> String {
+        let url = url::Url::parse(&format!("http://x.test{suffix}")).unwrap();
+        match url.query() {
+            Some(q) => format!("{}?{q}", url.path()),
+            None => url.path().to_owned(),
+        }
+    }
+
+    #[test]
+    fn url_escaped_bytes_match_raw_and_escaped_rules() {
+        let mut failed = Vec::new();
+        for c in ['"', '<', '>', '^', '{', '}', '`', '\'', '|', '[', ']'] {
+            let escaped = format!("%{:02X}", u32::from(c));
+            for prefix in ["/a", "/s?q="] {
+                for written in [c.to_string(), escaped.clone()] {
+                    let r = rules(&format!("User-agent: *\nDisallow: {prefix}{written}\n"));
+                    for request in [c.to_string(), escaped.clone()] {
+                        let path = via_url(&format!("{prefix}{request}"));
+                        // `|[]` are never escaped by Url and stay distinct.
+                        let distinct = "|[]".contains(c) && written != request;
+                        if r.allows(path.as_bytes(), UA) != distinct {
+                            failed.push(format!("rule {prefix}{written} path {path}"));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(failed.is_empty(), "{failed:#?}");
+    }
+
+    #[test]
+    fn every_printable_byte_matches_as_url_emits_it() {
+        // `#` starts a comment, `%` an escape, `\` becomes `/` in Url.
+        for c in (0x21u8..0x7f)
+            .map(char::from)
+            .filter(|c| !"#%\\".contains(*c))
+        {
+            for prefix in ["/a", "/s?q="] {
+                // The trailing `z` keeps `*` and `$` from being operators.
+                let r = rules(&format!("User-agent: *\nDisallow: {prefix}{c}z\n"));
+                let path = via_url(&format!("{prefix}{c}z"));
+                assert!(!r.allows(path.as_bytes(), UA), "{c:?} {path}");
+            }
+        }
+    }
+
+    #[test]
+    fn reserved_bytes_stay_distinct_from_their_escapes() {
+        for c in ['/', '?', '&', '=', ':', '@', '!', '(', ')', '+', ',', ';'] {
+            let escaped = format!("%{:02X}", u32::from(c));
+            let raw_rule = rules(&format!("User-agent: *\nDisallow: /a{c}\n"));
+            assert!(
+                raw_rule.allows(via_url(&format!("/a{escaped}")).as_bytes(), UA),
+                "{c}"
+            );
+            let esc_rule = rules(&format!("User-agent: *\nDisallow: /a{escaped}\n"));
+            assert!(
+                esc_rule.allows(via_url(&format!("/a{c}")).as_bytes(), UA),
+                "{c}"
+            );
+        }
+        let r = rules("User-agent: *\nDisallow: /a%23\n");
+        assert!(r.allows(b"/a#", UA));
+    }
+
+    #[test]
+    fn pattern_bound_counts_tokens_not_encoded_length() {
+        // 100 Cyrillic letters: 200 tokens, 600 encoded bytes.
+        let word = "\u{436}".repeat(100);
+        let r = rules(&format!("User-agent: *\nDisallow: /{word}\n"));
+        assert!(!r.allows(via_url(&format!("/{word}")).as_bytes(), UA));
+        assert!(r.allows(b"/other", UA));
     }
 
     #[test]
