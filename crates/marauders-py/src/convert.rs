@@ -13,7 +13,7 @@ use marauders_core::{
     Signals, SiteKind, SkipReason, SsrfMode, StopReason, classify, measure, plan,
 };
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyDict, PyList, PyTuple};
+use pyo3::types::{PyAny, PyBool, PyDict, PyList, PyTuple};
 use url::Url;
 
 /// Builds a validated core [`Config`] from an option dict.
@@ -156,6 +156,17 @@ fn optional_url(name: &str, v: &Bound<'_, PyAny>) -> Result<Option<Url>, Error> 
         .map_err(|_| config_err(name, "must be a URL"))
 }
 
+/// Reads a URL argument. A value that is not a clean string is an
+/// `InvalidUrl`, which becomes a `FetchError`.
+///
+/// # Errors
+/// [`Error::InvalidUrl`] for a non-string or a string with lone surrogates.
+pub(crate) fn url_arg(value: &Bound<'_, PyAny>) -> Result<String, Error> {
+    value
+        .extract::<String>()
+        .map_err(|_| Error::InvalidUrl("URL must be a string without lone surrogates".to_owned()))
+}
+
 /// The result of a fetch as a dict. Keys are listed in `_native.pyi`.
 pub(crate) fn fetch_result_dict<'py>(
     py: Python<'py>,
@@ -262,17 +273,55 @@ pub(crate) fn site_kind_name(kind: SiteKind) -> &'static str {
     }
 }
 
+/// A response argument, read and checked on the Python thread (before the GIL
+/// is released).
+pub(crate) struct Response {
+    pub(crate) final_url: String,
+    pub(crate) status: i128,
+    pub(crate) headers: Vec<(String, String)>,
+    pub(crate) body: String,
+}
+
+/// Reads the four arguments of `classify` and `plan`. Anything that is not the
+/// right shape is a `ConfigError` or `InvalidUrl`, never a conversion error.
+///
+/// # Errors
+/// [`Error::InvalidUrl`] for a URL that is not a clean string;
+/// [`Error::Config`] for a bad status, headers or body.
+pub(crate) fn read_response(
+    final_url: &Bound<'_, PyAny>,
+    status: &Bound<'_, PyAny>,
+    headers: &Bound<'_, PyAny>,
+    body: &Bound<'_, PyAny>,
+) -> Result<Response, Error> {
+    Ok(Response {
+        final_url: final_url.extract::<String>().map_err(|_| {
+            Error::InvalidUrl("URL must be a string without lone surrogates".to_owned())
+        })?,
+        status: status
+            .extract::<i128>()
+            .map_err(|_| config_err("status", "must be an integer"))?,
+        headers: headers
+            .extract::<Vec<(String, String)>>()
+            .map_err(|_| config_err("headers", "must be a list of (name, value) string pairs"))?,
+        body: body
+            .extract::<String>()
+            .map_err(|_| config_err("body", "must be a string without lone surrogates"))?,
+    })
+}
+
 /// Classifies a response given as Python values.
 ///
 /// # Errors
 /// [`Error::Config`] for a bad status, [`Error::InvalidUrl`] for a bad URL.
-pub(crate) fn classify_response(
-    final_url: &str,
-    status: i128,
-    headers: &[(String, String)],
-    body: &str,
-) -> Result<SiteKind, Error> {
-    with_parts(final_url, status, headers, body, classify)
+pub(crate) fn classify_response(response: &Response) -> Result<SiteKind, Error> {
+    with_parts(
+        &response.final_url,
+        response.status,
+        &response.headers,
+        &response.body,
+        classify,
+    )
 }
 
 /// The plan for a response given as Python values. The body was not rendered
@@ -280,16 +329,14 @@ pub(crate) fn classify_response(
 ///
 /// # Errors
 /// As [`classify_response`].
-pub(crate) fn plan_response(
-    final_url: &str,
-    status: i128,
-    headers: &[(String, String)],
-    body: &str,
-) -> Result<FetchPlan, Error> {
-    with_parts(final_url, status, headers, body, |parts, signals| {
-        let kind = classify(parts, signals);
-        plan(kind, parts, signals, false)
-    })
+pub(crate) fn plan_response(response: &Response) -> Result<FetchPlan, Error> {
+    with_parts(
+        &response.final_url,
+        response.status,
+        &response.headers,
+        &response.body,
+        |parts, signals| plan(classify(parts, signals), parts, signals, false),
+    )
 }
 
 fn with_parts<R>(

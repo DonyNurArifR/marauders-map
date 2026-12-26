@@ -4,14 +4,17 @@
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
+from collections.abc import Iterator
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 import pytest
 from _server_harness import ServerHandle
 from marauders_map import _native
-from marauders_map.errors import ConfigError, FetchError
+from marauders_map.errors import ConfigError, FetchError, MaraudersError
 
 # Loopback is refused by default (SSRF guard), so these tests allow it and
 # silence robots. Each test that needs it asserts the matching warnings.
@@ -95,3 +98,111 @@ def test_log_records_reach_marauders_map_logger(
     assert any(r.levelno == logging.WARNING and "robots" in r.getMessage() for r in ours)
     # Bodies are never logged.
     assert all("<html" not in r.getMessage().lower() for r in caplog.records)
+
+
+BODY_MARKER = "SECRET-BODY-MARKER-7731"
+COOKIE_MARKER = "SECRET-COOKIE-MARKER-4420"
+HIDDEN_MARKER = "SECRET-HIDDEN-MARKER-9053"
+
+
+class _MarkerHandler(BaseHTTPRequestHandler):
+    def do_GET(self) -> None:
+        body = (
+            f"<html><body><p>{BODY_MARKER}</p>"
+            f'<form><input type="hidden" name="t" value="{HIDDEN_MARKER}"></form>'
+            "</body></html>"
+        ).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Set-Cookie", f"session={COOKIE_MARKER}; Path=/")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format: str, *args: object) -> None:
+        return
+
+
+@pytest.fixture
+def marker_server() -> Iterator[str]:
+    """A loopback server whose page and cookie carry known markers."""
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), _MarkerHandler)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{httpd.server_address[1]}/page"
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_debug_logs_carry_no_body_or_cookie(
+    marker_server: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    # Every library at DEBUG: html5ever, cookie_store, reqwest, ours.
+    caplog.set_level(logging.DEBUG)
+    result = _native.fetch(marker_server, LOCAL)
+    assert result["body"] is not None
+    _native.classify(marker_server, 200, result["headers"], result["body"])
+    _native.plan(marker_server, 200, result["headers"], result["body"])
+    text = "\n".join(r.getMessage() for r in caplog.records)
+    for marker in (BODY_MARKER, COOKIE_MARKER, HIDDEN_MARKER):
+        assert marker not in text, f"{marker} reached a log record"
+    # Only marauders targets may log: nothing from third-party libraries.
+    assert all(r.name.startswith("marauders_map") for r in caplog.records)
+
+
+def test_classify_releases_gil() -> None:
+    # Two threads classify a large page at once. If classify held the GIL, the
+    # pair would take about twice as long as one call; with the GIL released
+    # the parsing overlaps (needs more than one CPU core).
+    row = "<div class='row'><span>item</span><a href='/x'>link</a></div>\n"
+    body = "<html><body>" + row * 20_000 + "</body></html>"
+    headers: list[tuple[str, str]] = [("content-type", "text/html")]
+    url = "https://example.com/big"
+
+    def run() -> None:
+        _native.classify(url, 200, headers, body)
+
+    started = time.monotonic()
+    run()
+    single = time.monotonic() - started
+
+    workers = [threading.Thread(target=run) for _ in range(2)]
+    started = time.monotonic()
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join()
+    pair = time.monotonic() - started
+    assert single > 0.05, "the page must be large enough to measure"
+    assert pair < 1.7 * single, f"pair {pair:.3f}s vs single {single:.3f}s: GIL held"
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork (Unix)")
+def test_fork_child_gets_maraudererror_not_panic(server: ServerHandle) -> None:
+    # Warm the runtime in the parent, then fetch in a forked child.
+    _native.fetch(f"{server.base}/f/static/", LOCAL)
+    pid = os.fork()
+    if pid == 0:  # child: report through the exit code only, never return
+        code = 3
+        try:
+            _native.fetch(f"{server.base}/f/static/", LOCAL)
+            code = 0
+        except MaraudersError:
+            code = 1
+        except BaseException:  # a panic or any other exception is a failure
+            code = 2
+        finally:
+            os._exit(code)
+    deadline = time.monotonic() + 30
+    while True:
+        done, status = os.waitpid(pid, os.WNOHANG)
+        if done == pid:
+            break
+        if time.monotonic() > deadline:
+            os.kill(pid, 9)
+            os.waitpid(pid, 0)
+            pytest.fail("forked child hung")
+        time.sleep(0.05)
+    assert os.waitstatus_to_exitcode(status) in (0, 1), "child raised a non-Marauders error"

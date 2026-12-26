@@ -968,6 +968,7 @@ version = "0.1.0"
 name = "marauders-py"
 version = "0.1.0"
 dependencies = [
+ "log",
  "marauders-core",
  "pyo3",
  "pyo3-log",
