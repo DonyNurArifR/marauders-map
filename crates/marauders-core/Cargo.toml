@@ -7,12 +7,18 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+cssparser.workspace = true
 encoding_rs.workspace = true
 reqwest.workspace = true
 rustls.workspace = true
 scraper.workspace = true
+selectors.workspace = true
 html5ever.workspace = true
+phf_shared.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+serde_yaml_ng.workspace = true
+string_cache.workspace = true
 thiserror.workspace = true
 time.workspace = true
 tokio = { workspace = true, features = ["net", "sync", "time"] }
