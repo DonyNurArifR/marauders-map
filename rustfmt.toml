@@ -1,0 +1,2 @@
+# Defaults, with the workspace edition (Cargo.toml `[workspace.package]`).
+edition = "2024"

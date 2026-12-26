@@ -1,8 +1,8 @@
 //! Python bindings for marauders-core.
 //!
-//! The extension is built by maturin as `marauders_map._native`. The
-//! `pyo3/extension-module` feature is enabled in `pyproject.toml`
-//! (`[tool.maturin] features`), not here, so `cargo test` links libpython.
+//! The extension is built by maturin as `marauders_map._native`. maturin
+//! sets up the `PyO3` build for the extension; the crate has no
+//! `extension-module` feature, so `cargo test` links libpython as usual.
 
 use pyo3::prelude::*;
 
