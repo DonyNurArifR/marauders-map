@@ -87,3 +87,21 @@ def extract(
 def main_content(html: str) -> str:
     """Return the main content of `html` as plain text, with the GIL released."""
     ...
+
+
+class CrawlStream:
+    """A running crawl in the native layer. `api.CrawlIterator` wraps it.
+
+    `poll` waits at most `wait` seconds (0 to 60) with the GIL released and returns
+    `(state, payload)`: ("item", fetch-result dict), ("error", {url, error_class,
+    message}), ("pending", None) or ("ended", None). A second thread polling at
+    the same time raises MaraudersError. Raises ConfigError for a bad option or
+    seed-free misuse, FetchError for a seed that is not a clean URL, and
+    MaraudersError after a fork.
+    """
+
+    def __init__(self, seeds: list[str], options: dict[str, object]) -> None: ...
+    def poll(self, wait: float) -> tuple[str, dict[str, Any] | None]: ...
+    def enqueue(self, urls: list[str], depth: int) -> int: ...
+    def summary(self) -> dict[str, Any] | None: ...
+    def close(self) -> None: ...

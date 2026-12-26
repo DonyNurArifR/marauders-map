@@ -1,0 +1,196 @@
+//! Crawl bindings (PLAN 4.10, 4.16, 4.21).
+//!
+//! `CrawlStream` wraps the core stream. Python never blocks inside it for long:
+//! `poll` waits at most the given time with the GIL released and returns, so
+//! the Python iterator can check for Ctrl-C between polls. A second thread that
+//! calls `poll` while one is waiting gets `MaraudersError`, not a hang.
+//!
+//! Items come back as plain values: `("item", fetch-result dict)`,
+//! `("error", {url, error_class, message})`, `("pending", None)` or
+//! `("ended", None)`. `python/marauders_map/api.py` builds the dataclasses.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use marauders_core::crawl::{CrawlStream, CrawlSummary, Poll, crawl as core_crawl};
+use marauders_core::normalize::normalize;
+use marauders_core::{CrawlError, Error};
+use pyo3::prelude::*;
+use pyo3::types::{PyAny, PyDict};
+use url::Url;
+
+use crate::{convert, errors};
+
+/// Longest wait `poll` accepts, in seconds. Keeps Ctrl-C responsive.
+const MAX_POLL_SECS: f64 = 60.0;
+
+/// A running crawl. The Python `CrawlIterator` is the only caller.
+#[pyclass(name = "CrawlStream", module = "marauders_map._native")]
+pub(crate) struct NativeCrawl {
+    /// `None` only if the object was emptied; `close` cancels but keeps it.
+    inner: Mutex<Option<CrawlStream>>,
+    /// `true` while a `poll` is in progress; a second poll is refused.
+    polling: AtomicBool,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[pymethods]
+impl NativeCrawl {
+    /// Starts a crawl from `seeds` with the option dict of `Config` (4.4.1).
+    ///
+    /// # Errors
+    /// `ConfigError` for a bad option, `FetchError` naming the index of a seed
+    /// that is not a clean URL (the URL itself is not echoed), `MaraudersError`
+    /// when the runtime is unavailable (for example after a fork).
+    #[new]
+    fn new(
+        py: Python<'_>,
+        seeds: &Bound<'_, PyAny>,
+        options: &Bound<'_, PyDict>,
+    ) -> PyResult<Self> {
+        let seeds: Vec<String> = seeds.extract()?;
+        let cfg = convert::config_from_options(options).map_err(|e| errors::to_py(py, &e))?;
+        let mut urls: Vec<Url> = Vec::with_capacity(seeds.len());
+        for (index, raw) in seeds.iter().enumerate() {
+            let url = normalize(raw).map_err(|_| {
+                errors::to_py(
+                    py,
+                    &Error::InvalidUrl(format!("seed {index} is not a clean http or https URL")),
+                )
+            })?;
+            urls.push(url);
+        }
+        let stream = py
+            .detach(|| core_crawl(urls, &cfg))
+            .map_err(|e| errors::to_py(py, &e))?;
+        Ok(Self {
+            inner: Mutex::new(Some(stream)),
+            polling: AtomicBool::new(false),
+        })
+    }
+
+    /// Waits up to `wait` seconds (at most 60) for the next item, with the GIL
+    /// released. Returns `(state, payload)`; see the module comment.
+    ///
+    /// # Errors
+    /// `ConfigError` for a bad wait, `MaraudersError` when another thread is
+    /// already polling or the runtime is unavailable.
+    fn poll<'py>(
+        &self,
+        py: Python<'py>,
+        wait: f64,
+    ) -> PyResult<(&'static str, Option<Bound<'py, PyDict>>)> {
+        if !wait.is_finite() || !(0.0..=MAX_POLL_SECS).contains(&wait) {
+            return Err(errors::to_py(
+                py,
+                &Error::Config("poll wait must be between 0 and 60 seconds".to_owned()),
+            ));
+        }
+        if self
+            .polling
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Err(errors::to_py(
+                py,
+                &Error::Internal("crawl iterator is already in use by another thread".to_owned()),
+            ));
+        }
+        let wait = Duration::from_secs_f64(wait);
+        let polled = py.detach(|| {
+            let mut guard = lock(&self.inner);
+            match guard.as_mut() {
+                None => Ok(Poll::Ended),
+                Some(stream) => stream.poll_next(Some(wait)),
+            }
+        });
+        self.polling.store(false, Ordering::SeqCst);
+        match polled.map_err(|e| errors::to_py(py, &e))? {
+            Poll::Pending => Ok(("pending", None)),
+            Poll::Ended => Ok(("ended", None)),
+            Poll::Item(item) => match *item {
+                Ok(result) => Ok(("item", Some(convert::fetch_result_dict(py, &result)?))),
+                Err(CrawlError { url, error }) => {
+                    Ok(("error", Some(error_dict(py, &url, &error)?)))
+                }
+            },
+        }
+    }
+
+    /// Offers URLs to the running crawl (PLAN 4.10.4). Returns how many were
+    /// parsed and handed to the frontier; limits apply in the frontier.
+    ///
+    /// # Errors
+    /// `ConfigError` for too many inputs or when too many are already waiting,
+    /// `MaraudersError` when the crawl has ended.
+    fn enqueue(&self, py: Python<'_>, urls: &Bound<'_, PyAny>, depth: u16) -> PyResult<usize> {
+        let urls: Vec<String> = urls.extract()?;
+        let refs: Vec<&str> = urls.iter().map(String::as_str).collect();
+        let mut guard = lock(&self.inner);
+        let Some(stream) = guard.as_mut() else {
+            return Err(errors::to_py(
+                py,
+                &Error::Internal("crawl has ended".to_owned()),
+            ));
+        };
+        stream
+            .enqueue(&refs, depth)
+            .map_err(|e| errors::to_py(py, &e))
+    }
+
+    /// The summary as a dict, once the crawl has ended. `None` before then.
+    fn summary<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
+        let guard = lock(&self.inner);
+        match guard.as_ref().and_then(CrawlStream::summary) {
+            None => Ok(None),
+            Some(summary) => Ok(Some(summary_dict(py, summary)?)),
+        }
+    }
+
+    /// Cancels the crawl: no new request starts and in-flight tasks are aborted.
+    /// A crawl that already ended keeps its summary.
+    fn close(&self) {
+        if let Some(stream) = lock(&self.inner).as_mut() {
+            stream.cancel();
+        }
+    }
+}
+
+/// The error item as a dict. The message never carries a URL's userinfo or a body.
+fn error_dict<'py>(py: Python<'py>, url: &Url, error: &Error) -> PyResult<Bound<'py, PyDict>> {
+    let (class, message) = errors::class_and_message(error);
+    let d = PyDict::new(py);
+    d.set_item("url", url.as_str())?;
+    d.set_item("error_class", class)?;
+    d.set_item("message", message)?;
+    Ok(d)
+}
+
+/// The summary as a dict with the `CrawlSummary` field names (PLAN 4.10.6).
+fn summary_dict<'py>(py: Python<'py>, s: &CrawlSummary) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    let stopped = PyDict::new(py);
+    for (name, count) in &s.pages_stopped {
+        stopped.set_item(*name, *count)?;
+    }
+    d.set_item("pages_ok", s.pages_ok)?;
+    d.set_item("pages_stopped", stopped)?;
+    d.set_item("pages_skipped", s.pages_skipped)?;
+    d.set_item("pages_needs_browser", s.pages_needs_browser)?;
+    d.set_item("errors", s.errors)?;
+    d.set_item("from_cache", s.from_cache)?;
+    d.set_item("elapsed", s.elapsed.as_secs_f64())?;
+    d.set_item("urls_discovered", s.urls_discovered)?;
+    d.set_item("urls_dropped_by_scope", s.urls_dropped_by_scope)?;
+    d.set_item("urls_dropped_by_limit", s.urls_dropped_by_limit)?;
+    Ok(d)
+}
+
+/// Adds the `CrawlStream` class to the extension module.
+pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<NativeCrawl>()
+}

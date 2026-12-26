@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use url::Url;
 
-use super::{Pause, TokioPause, fetch, fetch_with};
+use super::{Pause, TokioPause, fetch, fetch_with, retry_after_delay};
 use crate::config::{Config, ConfigBuilder, RobotsMode, SsrfMode};
 use crate::error::Error;
 use crate::guard::pinning::{BoxFuture, Transport};
@@ -258,36 +258,26 @@ fn no_retry_on_429() {
 
 #[test]
 fn retry_after_honored_capped_at_60s() {
+    // The 60 s cap is checked on the parser (`retry_after_delay_is_capped_at_60s`).
+    // Here the budget is too short to wait, so the 503 comes back at once and
+    // the host is held for the capped 60 s, read back from the host registry
+    // instead of being waited out.
     let s = TestServer::start();
-    // A 60 s wait needs more than 60 s of budget to be taken (4.22).
-    let long = live()
-        .total_timeout(Duration::from_secs(120))
+    let short = live()
+        .total_timeout(Duration::from_secs(5))
         .build()
         .unwrap();
-    let guard = RunGuard::with_reqwest(long.clone()).unwrap();
+    let guard = RunGuard::with_reqwest(short).unwrap();
     let pause = RecordingPause::default();
-    let r = block_on(fetch_with(
-        &guard,
-        &pause,
-        &url(&s, "/flaky503/?retry_after=86400"),
-    ))
-    .unwrap()
-    .unwrap();
-    assert_eq!(r.status, 200);
-    assert_eq!(pause.calls(), vec![Duration::from_secs(60)]);
-
-    let s2 = TestServer::start();
-    let pause2 = RecordingPause::default();
-    let guard2 = RunGuard::with_reqwest(long).unwrap();
-    let r2 = block_on(fetch_with(
-        &guard2,
-        &pause2,
-        &url(&s2, "/flaky503/?retry_after=2"),
-    ))
-    .unwrap()
-    .unwrap();
-    assert_eq!(r2.status, 200);
-    assert_eq!(pause2.calls(), vec![Duration::from_secs(2)]);
+    let target = url(&s, "/flaky503/?retry_after=86400");
+    let started = Instant::now();
+    let r = block_on(fetch_with(&guard, &pause, &target))
+        .unwrap()
+        .unwrap();
+    assert_eq!(r.status, 503);
+    assert!(pause.calls().is_empty(), "no retry is taken without budget");
+    assert!(started.elapsed() < Duration::from_secs(4));
+    assert_held_for(&target, Duration::from_secs(60));
 }
 
 #[test]
@@ -572,7 +562,7 @@ fn run_fake(
 fn stop_429_text_plain_is_rate_limited() {
     let t = Arc::new(FakeTransport::default());
     t.reply(
-        "https://cprev.test/a",
+        "https://cprev-t1.test/a",
         429,
         &[("Content-Type", "text/plain")],
         b"slow down",
@@ -580,9 +570,9 @@ fn stop_429_text_plain_is_rate_limited() {
     let r = run_fake(
         fake_cfg().build().unwrap(),
         &t,
-        resolver_for("cprev.test", "93.184.216.50"),
+        resolver_for("cprev-t1.test", "93.184.216.50"),
         &TokioPause,
-        "https://cprev.test/a",
+        "https://cprev-t1.test/a",
     )
     .unwrap();
     assert!(
@@ -604,9 +594,9 @@ type Case<'a> = (&'a str, u16, &'a [(&'a str, &'a str)]);
 fn stop_empty_body_429_403_503_retry_after() {
     let t = Arc::new(FakeTransport::default());
     let cases: [Case; 3] = [
-        ("https://cprev.test/429", 429, &[]),
-        ("https://cprev.test/403", 403, &[]),
-        ("https://cprev.test/503", 503, &[("Retry-After", "120")]),
+        ("https://cprev-t2.test/429", 429, &[]),
+        ("https://cprev-t2.test/403", 403, &[]),
+        ("https://cprev-t2.test/503", 503, &[("Retry-After", "120")]),
     ];
     for (url, status, headers) in cases {
         t.reply(url, status, headers, b"");
@@ -614,7 +604,7 @@ fn stop_empty_body_429_403_503_retry_after() {
         let r = run_fake(
             cfg,
             &t,
-            resolver_for("cprev.test", "93.184.216.50"),
+            resolver_for("cprev-t2.test", "93.184.216.50"),
             &TokioPause,
             url,
         )
@@ -633,7 +623,7 @@ fn stop_empty_body_429_403_503_retry_after() {
 fn stop_over_cap_403_is_forbidden_not_too_large() {
     let t = Arc::new(FakeTransport::default());
     t.reply_with(
-        "https://cprev.test/big",
+        "https://cprev-t3.test/big",
         403,
         &[("Content-Type", "text/html")],
         FakeBody::Bytes(vec![b'x'; 128 * 1024]),
@@ -642,9 +632,9 @@ fn stop_over_cap_403_is_forbidden_not_too_large() {
     let r = run_fake(
         cfg,
         &t,
-        resolver_for("cprev.test", "93.184.216.50"),
+        resolver_for("cprev-t3.test", "93.184.216.50"),
         &TokioPause,
-        "https://cprev.test/big",
+        "https://cprev-t3.test/big",
     )
     .unwrap();
     assert!(
@@ -663,7 +653,7 @@ fn stop_over_cap_403_is_forbidden_not_too_large() {
 fn stop_cf_mitigated_text_plain_is_challenge() {
     let t = Arc::new(FakeTransport::default());
     t.reply(
-        "https://cprev.test/cf",
+        "https://cprev-t4.test/cf",
         403,
         &[
             ("Content-Type", "text/plain"),
@@ -674,9 +664,9 @@ fn stop_cf_mitigated_text_plain_is_challenge() {
     let r = run_fake(
         fake_cfg().build().unwrap(),
         &t,
-        resolver_for("cprev.test", "93.184.216.50"),
+        resolver_for("cprev-t4.test", "93.184.216.50"),
         &TokioPause,
-        "https://cprev.test/cf",
+        "https://cprev-t4.test/cf",
     )
     .unwrap();
     assert!(
@@ -695,12 +685,12 @@ fn stop_cf_mitigated_text_plain_is_challenge() {
 #[test]
 fn stop_body_reset_not_retried_or_propagated() {
     let t = Arc::new(FakeTransport::default());
-    let url = "https://cprev.test/reset";
+    let url = "https://cprev-t5.test/reset";
     t.reply_with(url, 429, &[("Content-Type", "text/html")], FakeBody::Error);
     let r = run_fake(
         fake_cfg().retries(2).build().unwrap(),
         &t,
-        resolver_for("cprev.test", "93.184.216.50"),
+        resolver_for("cprev-t5.test", "93.184.216.50"),
         &TokioPause,
         url,
     )
@@ -718,8 +708,8 @@ fn stop_body_reset_not_retried_or_propagated() {
 #[test]
 fn retry_after_http_date_parsed() {
     let t = Arc::new(FakeTransport::default());
-    let url = "https://cprev.test/date";
-    let when = (OffsetDateTime::now_utc() + time::Duration::seconds(30))
+    let url = "https://cprev-t6.test/date";
+    let when = (OffsetDateTime::now_utc() + time::Duration::seconds(2))
         .format(&Rfc2822)
         .unwrap()
         .replace("+0000", "GMT");
@@ -729,7 +719,7 @@ fn retry_after_http_date_parsed() {
     let r = run_fake(
         fake_cfg().build().unwrap(),
         &t,
-        resolver_for("cprev.test", "93.184.216.50"),
+        resolver_for("cprev-t6.test", "93.184.216.50"),
         &pause,
         url,
     )
@@ -737,8 +727,10 @@ fn retry_after_http_date_parsed() {
     assert_eq!(r.status, 200);
     let calls = pause.calls();
     assert_eq!(calls.len(), 1, "{calls:?}");
+    // The date has whole seconds, so the wait is 1 or 2 s; a parse error would
+    // give the 60 s cap instead.
     assert!(
-        calls[0] >= Duration::from_secs(20) && calls[0] <= Duration::from_secs(30),
+        calls[0] >= Duration::from_secs(1) && calls[0] <= Duration::from_secs(2),
         "http-date wait {:?}",
         calls[0]
     );
@@ -746,21 +738,49 @@ fn retry_after_http_date_parsed() {
 
 #[test]
 fn retry_after_unparseable_is_capped_at_60s() {
+    // Parsed value is the cap; the host hold is read back without waiting it out.
+    assert_eq!(retry_after_delay("soon"), Duration::from_secs(60));
     let t = Arc::new(FakeTransport::default());
-    let url = "https://cprev.test/soon";
+    let url = "https://cprev-t7.test/soon";
     t.reply(url, 503, &[("Retry-After", "soon")], b"");
     t.reply(url, 200, &[("Content-Type", "text/html")], HTML);
     let pause = RecordingPause::default();
+    let cfg = fake_cfg()
+        .total_timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
     let r = run_fake(
-        fake_cfg().build().unwrap(),
+        cfg,
         &t,
-        resolver_for("cprev.test", "93.184.216.50"),
+        resolver_for("cprev-t7.test", "93.184.216.50"),
         &pause,
         url,
     )
     .unwrap();
-    assert_eq!(r.status, 200);
-    assert_eq!(pause.calls(), vec![Duration::from_secs(60)]);
+    assert_eq!(r.status, 503);
+    assert!(pause.calls().is_empty());
+    assert_held_for(&Url::parse(url).unwrap(), Duration::from_secs(60));
+}
+
+#[test]
+fn retry_after_delay_is_capped_at_60s() {
+    assert_eq!(retry_after_delay("86400"), Duration::from_secs(60));
+    assert_eq!(retry_after_delay("60"), Duration::from_secs(60));
+    assert_eq!(retry_after_delay("2"), Duration::from_secs(2));
+    assert_eq!(retry_after_delay("0"), Duration::ZERO);
+    assert_eq!(retry_after_delay("soon"), Duration::from_secs(60));
+}
+
+/// Asserts the host of `url` is held for about `want` from now (the registry
+/// value, not a wait).
+fn assert_held_for(url: &Url, want: Duration) {
+    let held = crate::limits::next_start(url)
+        .expect("a Retry-After 503 defers the host")
+        .saturating_duration_since(tokio::time::Instant::now());
+    assert!(
+        held + Duration::from_secs(2) >= want && held <= want,
+        "host held for {held:?}, want about {want:?}"
+    );
 }
 
 #[test]
@@ -817,7 +837,7 @@ fn retry_respects_crawl_delay_after_retry_after() {
 #[test]
 fn body_hang_is_bounded_by_deadline() {
     let t = Arc::new(FakeTransport::default());
-    let url = "https://cprev.test/hang";
+    let url = "https://cprev-t8.test/hang";
     t.reply_with(url, 200, &[("Content-Type", "text/html")], FakeBody::Hang);
     let cfg = fake_cfg()
         .total_timeout(Duration::from_secs(1))
@@ -827,7 +847,7 @@ fn body_hang_is_bounded_by_deadline() {
     let err = run_fake(
         cfg,
         &t,
-        resolver_for("cprev.test", "93.184.216.50"),
+        resolver_for("cprev-t8.test", "93.184.216.50"),
         &TokioPause,
         url,
     )

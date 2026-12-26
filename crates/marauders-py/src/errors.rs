@@ -13,7 +13,17 @@ use pyo3::prelude::*;
 /// userinfo or a response body. If the Python classes cannot be loaded, the
 /// result is a `RuntimeError` carrying the same message.
 pub(crate) fn to_py(py: Python<'_>, err: &Error) -> PyErr {
-    let (class, message) = match err {
+    let (class, message) = class_and_message(err);
+    match build(py, class, &message) {
+        Ok(exc) => PyErr::from_value(exc),
+        Err(_) => PyRuntimeError::new_err(message),
+    }
+}
+
+/// The Python exception class name and message for a core error. The message
+/// is the core `Display` text, which never echoes a URL's userinfo or a body.
+pub(crate) fn class_and_message(err: &Error) -> (&'static str, String) {
+    match err {
         Error::Config(_) => ("ConfigError", err.to_string()),
         Error::InvalidUrl(_) | Error::Timeout(_) | Error::Network(_) | Error::BodyTooLarge(_) => {
             ("FetchError", err.to_string())
@@ -21,10 +31,6 @@ pub(crate) fn to_py(py: Python<'_>, err: &Error) -> PyErr {
         Error::Extraction(_) => ("ExtractionError", err.to_string()),
         Error::RequiredMissing(_) => ("RequiredFieldMissing", err.to_string()),
         Error::Cache(_) | Error::Internal(_) => ("MaraudersError", err.to_string()),
-    };
-    match build(py, class, &message) {
-        Ok(exc) => PyErr::from_value(exc),
-        Err(_) => PyRuntimeError::new_err(message),
     }
 }
 

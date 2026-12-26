@@ -1059,3 +1059,67 @@ fn sitemap_drops_reach_the_summary() {
     );
     assert_eq!(summary.urls_dropped_by_scope, 1);
 }
+
+#[test]
+fn enqueue_after_first_item_is_fetched_before_end() {
+    // The loop has no work left after the seed, so it goes idle. An enqueue made
+    // while the consumer holds the seed must still be fetched (PLAN 4.10.4).
+    let fake = Arc::new(FakeTransport::default());
+    page(&fake, "https://enqueue.test/", &[]);
+    page(&fake, "https://enqueue.test/late", &[]);
+    let cfg = cfg().max_pages(10).build().unwrap();
+    let guard = Arc::new(RunGuard::new(cfg, Arc::new(AnyPublic), fake.clone()));
+    let seed = vec![Url::parse("https://enqueue.test/").unwrap()];
+    let mut stream = crawl_with(
+        guard,
+        Arc::new(TokioPause),
+        Arc::new(HostGate::default()),
+        seed,
+    )
+    .unwrap();
+    let first = stream.next().unwrap();
+    assert!(first.is_ok());
+    assert_eq!(
+        stream.enqueue(&["https://enqueue.test/late"], 1).unwrap(),
+        1
+    );
+    let rest: Vec<CrawlItem> = stream.by_ref().collect();
+    assert_eq!(
+        urls_ok(&rest),
+        BTreeSet::from(["https://enqueue.test/late".to_owned()])
+    );
+    assert_eq!(stream.summary().unwrap().pages_ok, 2);
+    assert!(stream.enqueue(&["https://enqueue.test/late"], 1).is_err());
+}
+
+#[test]
+fn enqueue_respects_max_pages_and_skips_bad_input() {
+    let fake = Arc::new(FakeTransport::default());
+    page(&fake, "https://enqueue-limit.test/", &[]);
+    page(&fake, "https://enqueue-limit.test/a", &[]);
+    let cfg = cfg().max_pages(1).build().unwrap();
+    let guard = Arc::new(RunGuard::new(cfg, Arc::new(AnyPublic), fake.clone()));
+    let seed = vec![Url::parse("https://enqueue-limit.test/").unwrap()];
+    let mut stream = crawl_with(
+        guard,
+        Arc::new(TokioPause),
+        Arc::new(HostGate::default()),
+        seed,
+    )
+    .unwrap();
+    let _first = stream.next().unwrap();
+    // One valid, one unparseable, one over the length limit: two are parsed.
+    let long = format!("https://enqueue-limit.test/{}", "x".repeat(3_000));
+    let parsed = stream
+        .enqueue(
+            &["https://enqueue-limit.test/a", "not a url", long.as_str()],
+            1,
+        )
+        .unwrap();
+    assert_eq!(parsed, 1);
+    let rest: Vec<CrawlItem> = stream.by_ref().collect();
+    assert!(rest.is_empty(), "max_pages=1 leaves no room for /a");
+    assert_eq!(stream.summary().unwrap().urls_dropped_by_limit, 1);
+    let too_many: Vec<&str> = vec!["https://enqueue-limit.test/z"; 1_001];
+    assert!(stream.enqueue(&too_many, 1).is_err());
+}

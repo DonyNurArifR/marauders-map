@@ -8,8 +8,10 @@ import os
 from marauders_map import _native
 from marauders_map.api import (
     Config,
+    CrawlIterator,
     check_request,
     classify,
+    crawl,
     extract,
     fetch,
     main_content,
@@ -26,6 +28,8 @@ from marauders_map.errors import (
 )
 from marauders_map.schema import Schema
 from marauders_map.types import (
+    CrawlError,
+    CrawlSummary,
     Extracted,
     ExtractSource,
     FetchResult,
@@ -68,6 +72,9 @@ __all__ = [
     "BrowserError",
     "Config",
     "ConfigError",
+    "CrawlError",
+    "CrawlIterator",
+    "CrawlSummary",
     "ExtractSource",
     "Extracted",
     "ExtractionError",
@@ -87,6 +94,7 @@ __all__ = [
     "__version__",
     "check_request",
     "classify",
+    "crawl",
     "extract",
     "fetch",
     "main_content",

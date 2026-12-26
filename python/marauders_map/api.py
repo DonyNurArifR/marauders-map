@@ -10,17 +10,22 @@ import os
 import pathlib
 import re
 import sys
+from collections.abc import Sequence
 from typing import cast
 
 from marauders_map import _native
 from marauders_map.errors import BrowserError, ConfigError, ExtractionError, MaraudersError
 from marauders_map.schema import Schema
 from marauders_map.types import (
+    CrawlError,
+    CrawlSummary,
     Extracted,
     FetchResult,
     Plan,
     SiteKind,
     StopReason,
+    crawl_error_from_native,
+    crawl_summary_from_native,
     extracted_from_native,
     fetch_result_from_native,
     plan_from_native,
@@ -384,10 +389,132 @@ def main_content(result_or_html: FetchResult | str, *, url: str | None = None) -
     return _native.main_content(html)
 
 
+# Bounds on what a caller can hand to the crawl in one call (see `_enqueue`).
+_MAX_SEEDS = 10_000
+_MAX_ENQUEUE_URLS = 1_000
+_MAX_DEPTH = 65_535
+# How long `CrawlIterator.__next__` waits inside Rust before it returns to Python.
+# Ctrl-C is delivered between these waits, so this bounds the interrupt delay.
+_POLL_SECONDS = 0.1
+
+
+class CrawlIterator:
+    """Iterator over the results of a crawl (PLAN 4.10, 4.16).
+
+    Each item is a `FetchResult` or a `CrawlError`. Stops and skips are
+    `FetchResult` values, not errors. The order is completion order and is not
+    stable between runs. `summary` is `None` until the iterator is exhausted.
+
+    The crawl runs in the background while you iterate. Closing the iterator
+    (`close()`, leaving a `with` block, or garbage collection) cancels it: no new
+    request starts and the in-flight tasks are aborted. A second thread that
+    calls `next()` while another is waiting gets `MaraudersError`.
+
+    Ctrl-C interrupts a waiting `next()`. Iterators do not survive a fork: after
+    `os.fork()`, using one raises `MaraudersError`.
+
+    `_enqueue` is private. It offers URLs to the running crawl, which applies
+    scope, dedup, `max_depth`, `max_pages`, robots and SSRF exactly as for links
+    it found itself (PLAN 4.10.4). The browser fallback uses it in T4.10.
+    """
+
+    __slots__ = ("_native",)
+
+    def __init__(self, native: _native.CrawlStream) -> None:
+        self._native = native
+
+    def __iter__(self) -> CrawlIterator:
+        return self
+
+    def __next__(self) -> FetchResult | CrawlError:
+        while True:
+            state, payload = self._native.poll(_POLL_SECONDS)
+            if state == "item" and payload is not None:
+                return fetch_result_from_native(payload)
+            if state == "error" and payload is not None:
+                return crawl_error_from_native(payload)
+            if state == "ended":
+                raise StopIteration
+            # "pending": nothing yet. Returning to Python here lets Ctrl-C run.
+
+    @property
+    def summary(self) -> CrawlSummary | None:
+        """The counts of the crawl, once it has ended; `None` before then or after `close`."""
+        data = self._native.summary()
+        return None if data is None else crawl_summary_from_native(data)
+
+    def close(self) -> None:
+        """Cancel the crawl. Later calls to `next()` end the iteration."""
+        self._native.close()
+
+    def __enter__(self) -> CrawlIterator:
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.close()
+
+    def _enqueue(self, urls: Sequence[str], depth: int) -> int:
+        """Offer `urls` to the crawl at `depth` (private; used by the browser fallback).
+
+        Returns how many of `urls` parse as URLs and were handed to the frontier.
+        Limits (scope, `max_depth`, `max_pages`, dedup) apply when the frontier
+        takes them, so a URL can be returned here and still not be fetched.
+
+        Raises `TypeError` for a non-list of str or a non-int depth, `ConfigError`
+        for a depth outside 0..65535 or more than 1000 URLs, and `MaraudersError`
+        when the crawl has ended.
+        """
+        if isinstance(urls, (str, bytes)) or not isinstance(urls, (list, tuple)):
+            raise TypeError("urls must be a list or tuple of str")
+        if len(urls) > _MAX_ENQUEUE_URLS:
+            raise ConfigError(f"at most {_MAX_ENQUEUE_URLS} URLs per call")
+        for url in urls:
+            if not isinstance(url, str):
+                raise TypeError("every URL must be a str")
+        if isinstance(depth, bool) or not isinstance(depth, int):
+            raise TypeError("depth must be an int")
+        if not 0 <= depth <= _MAX_DEPTH:
+            raise ConfigError(f"depth must be between 0 and {_MAX_DEPTH}")
+        return self._native.enqueue(list(urls), depth)
+
+
+def crawl(
+    seeds: Sequence[str],
+    config: Config | None = None,
+    *,
+    browser: bool = False,
+) -> CrawlIterator:
+    """Start a crawl from `seeds` and return an iterator over its results.
+
+    Seeds are depth 0 and set the scope origin (the first seed). The crawl starts
+    when you first iterate, and it follows links within `config.follow_scope`,
+    `max_depth` and `max_pages`. Each URL goes through the same robots, SSRF and
+    per-host limits as `fetch`.
+
+    Raises `TypeError` when `seeds` is not a list or tuple of str, `ConfigError`
+    for a bad config or more than 10,000 seeds, `FetchError` naming the index of
+    a seed that is not a clean http or https URL, and `BrowserError` for
+    `browser=True`, which needs the browser adapter (T4.9).
+    """
+    if not isinstance(seeds, (list, tuple)):
+        raise TypeError(f"seeds must be a list or tuple of str, not {type(seeds).__name__}")
+    if len(seeds) > _MAX_SEEDS:
+        raise ConfigError(f"at most {_MAX_SEEDS} seeds")
+    for seed in seeds:
+        if not isinstance(seed, str):
+            raise TypeError("every seed must be a str")
+    if browser:
+        raise BrowserError("browser=True needs the browser adapter, which lands in T4.9")
+    options = _config_options(config)
+    return CrawlIterator(_native.CrawlStream(list(seeds), options))
+
+
 __all__ = [
     "Config",
+    "CrawlIterator",
     "check_request",
     "classify",
+    "crawl",
     "extract",
     "fetch",
     "main_content",
