@@ -4,12 +4,21 @@
 //! tag, so a tag with many attributes costs quadratic time inside the tokenizer,
 //! before any tree callback runs. [`Scanner`] follows the tokenizer states of
 //! html5ever 0.40.1 and counts attribute starts, on start and end tags, so the
-//! bytes are refused before the tokenizer sees them. It limits only counts, never
-//! the length of a tag or a value.
+//! bytes are refused before the tokenizer sees them.
+//!
+//! html5ever also interns tag and attribute names longer than seven bytes in one
+//! process-wide table with a fixed hash and 4096 chained buckets, so names chosen
+//! to collide cost quadratic time. The scanner limits how many distinct ones a
+//! document has. It never limits the length of a tag, a name or a value.
 //!
 //! The scanner does not guess what the tree builder decides. It stops after a
 //! start tag that can change the tokenizer state, and before a CDATA opener, and
 //! the caller reads the answer from the parser itself.
+
+#[cfg(test)]
+use std::collections::BTreeSet;
+use std::collections::HashSet;
+use std::hash::{BuildHasher, RandomState};
 
 /// The tokenizer state between two tags.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,10 +48,14 @@ pub(super) enum Stop {
 
 /// More attributes than allowed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum TooManyAttributes {
-    OnOneTag,
-    InTotal,
+pub(super) enum Refused {
+    TagAttributes,
+    TotalAttributes,
+    LongNames,
 }
+
+/// Longest name that `string_cache` keeps inline, outside its table.
+const INLINE_NAME_BYTES: usize = 7;
 
 /// Start tags after which the tree builder can leave the data state.
 const SWITCHING: [&[u8]; 10] = [
@@ -92,6 +105,16 @@ pub(super) struct Scanner<'a> {
     max_tag_attrs: usize,
     max_total_attrs: usize,
     total_attrs: usize,
+    max_long_names: usize,
+    /// Keyed hashes of the distinct interned names. A 64-bit collision only
+    /// makes the count one short.
+    long_names: HashSet<u64>,
+    hasher: RandomState,
+    /// The current name as html5ever interns it.
+    name: Vec<u8>,
+    /// The interned names themselves, when recording.
+    #[cfg(test)]
+    pub(super) names: BTreeSet<Vec<u8>>,
     /// `(is_end_tag, attribute starts)` of every complete tag, when recording.
     #[cfg(test)]
     pub(super) tags: Option<Vec<(bool, usize)>>,
@@ -106,7 +129,12 @@ fn ends_name(b: u8) -> bool {
 }
 
 impl<'a> Scanner<'a> {
-    pub(super) fn new(body: &'a str, max_tag_attrs: usize, max_total_attrs: usize) -> Self {
+    pub(super) fn new(
+        body: &'a str,
+        max_tag_attrs: usize,
+        max_total_attrs: usize,
+        max_long_names: usize,
+    ) -> Self {
         Self {
             bytes: body.as_bytes(),
             pos: 0,
@@ -115,6 +143,12 @@ impl<'a> Scanner<'a> {
             max_tag_attrs,
             max_total_attrs,
             total_attrs: 0,
+            max_long_names,
+            long_names: HashSet::new(),
+            hasher: RandomState::new(),
+            name: Vec::new(),
+            #[cfg(test)]
+            names: BTreeSet::new(),
             #[cfg(test)]
             tags: None,
         }
@@ -134,7 +168,7 @@ impl<'a> Scanner<'a> {
         }
     }
 
-    pub(super) fn next_stop(&mut self) -> Result<Stop, TooManyAttributes> {
+    pub(super) fn next_stop(&mut self) -> Result<Stop, Refused> {
         loop {
             let found = match self.mode {
                 Mode::Data => self.data()?,
@@ -176,7 +210,7 @@ impl<'a> Scanner<'a> {
         }
     }
 
-    fn data(&mut self) -> Result<Option<Stop>, TooManyAttributes> {
+    fn data(&mut self) -> Result<Option<Stop>, Refused> {
         if !self.seek_lt() {
             return Ok(None);
         }
@@ -250,17 +284,54 @@ impl<'a> Scanner<'a> {
 
     /// Scans one tag from the first letter of its name, through its `>`. Returns
     /// the name of a complete start tag that may switch the tokenizer state.
+    /// Counts the tag or attribute name at `from..to`, in the form html5ever
+    /// interns: ASCII lowercase, with NUL replaced by U+FFFD.
+    fn intern(&mut self, from: usize, to: usize) -> Result<(), Refused> {
+        let raw = self.bytes.get(from..to).unwrap_or_default();
+        // A NUL grows to three bytes, so it can push a short name over.
+        let nuls = raw.iter().fold(0, |n, &b| n + usize::from(b == 0));
+        if raw.len() + 2 * nuls <= INLINE_NAME_BYTES {
+            return Ok(());
+        }
+        self.name.clear();
+        for &b in raw {
+            if b == 0 {
+                self.name.extend_from_slice("\u{fffd}".as_bytes());
+            } else {
+                self.name.push(b.to_ascii_lowercase());
+            }
+        }
+        #[cfg(test)]
+        if self.tags.is_some() {
+            self.names.insert(self.name.clone());
+        }
+        // The set stays at most one over the limit.
+        if self.long_names.insert(self.hasher.hash_one(&self.name))
+            && self.long_names.len() > self.max_long_names
+        {
+            return Err(Refused::LongNames);
+        }
+        Ok(())
+    }
+
     // One arm per transition, as the tokenizer states are written.
     #[allow(clippy::match_same_arms)]
-    fn tag(&mut self, is_end: bool) -> Result<Option<&'static [u8]>, TooManyAttributes> {
+    fn tag(&mut self, is_end: bool) -> Result<Option<&'static [u8]>, Refused> {
         let name_start = self.pos;
         let mut name_end = None;
         let mut state = TagState::Name;
         let mut attrs = 0usize;
+        let mut attr_start = name_start;
         while let Some(b) = self.at(self.pos) {
             let i = self.pos;
             self.pos += 1;
             let mut new_attr = false;
+            // A name is interned once its end is seen.
+            if state == TagState::Name && ends_name(b) {
+                self.intern(name_start, i)?;
+            } else if state == TagState::AttrName && (ends_name(b) || b == b'=') {
+                self.intern(attr_start, i)?;
+            }
             state = match state {
                 TagState::Name if ends_name(b) => {
                     name_end = Some(i);
@@ -295,13 +366,14 @@ impl<'a> Scanner<'a> {
                 }
             };
             if new_attr {
+                attr_start = i;
                 attrs += 1;
                 self.total_attrs += 1;
                 if attrs > self.max_tag_attrs {
-                    return Err(TooManyAttributes::OnOneTag);
+                    return Err(Refused::TagAttributes);
                 }
                 if self.total_attrs > self.max_total_attrs {
-                    return Err(TooManyAttributes::InTotal);
+                    return Err(Refused::TotalAttributes);
                 }
             }
         }
@@ -339,14 +411,14 @@ impl<'a> Scanner<'a> {
     }
 
     /// Scans the end tag that leaves raw text.
-    fn close_raw(&mut self, open: usize) -> Result<(), TooManyAttributes> {
+    fn close_raw(&mut self, open: usize) -> Result<(), Refused> {
         self.pos = open + 2;
         self.mode = Mode::Data;
         self.tag(true)?;
         Ok(())
     }
 
-    fn rawtext(&mut self) -> Result<Option<Stop>, TooManyAttributes> {
+    fn rawtext(&mut self) -> Result<Option<Stop>, Refused> {
         while self.seek_lt() {
             if self.closes_raw(self.pos) {
                 self.close_raw(self.pos)?;
@@ -359,7 +431,7 @@ impl<'a> Scanner<'a> {
 
     /// The script data states, with the escaped and double escaped ones.
     #[allow(clippy::match_same_arms)]
-    fn script(&mut self) -> Result<Option<Stop>, TooManyAttributes> {
+    fn script(&mut self) -> Result<Option<Stop>, Refused> {
         let mut state = Script::Data;
         while let Some(b) = self.at(self.pos) {
             let i = self.pos;

@@ -27,13 +27,15 @@ use html5ever::tree_builder::{
 use html5ever::{Attribute, QualName, TokenizerResult};
 use scraper::{Html, HtmlTreeSink};
 
-use scan::{Mode, Scanner, Stop, TooManyAttributes};
+use scan::{Mode, Refused, Scanner, Stop};
 
 /// Why a parse was stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ParseError {
     /// One tag has more than `max_tag_attrs` attributes.
     TagLimit,
+    /// More than `max_long_names` distinct tag and attribute names over seven bytes.
+    TooManyNames,
     /// The open depth went above `max_depth`.
     TooDeep,
     /// The node count went above `max_nodes`.
@@ -57,6 +59,8 @@ pub(crate) struct Limits {
     pub max_total_attrs: usize,
     /// Attribute bytes on all elements built: this plus three times the body.
     pub attr_bytes_floor: usize,
+    /// Distinct tag and attribute names longer than seven bytes.
+    pub max_long_names: usize,
     /// Attributes html5ever may copy or compare for formatting tags.
     pub max_format_work: u64,
 }
@@ -69,6 +73,7 @@ impl Limits {
         max_tag_attrs: 1_000,
         max_total_attrs: 3_000_000,
         attr_bytes_floor: 4 << 20,
+        max_long_names: 2_000,
         max_format_work: 50_000_000,
     };
 }
@@ -109,6 +114,8 @@ struct Parse<'a> {
     /// What the scanner saw, when recording.
     #[cfg(test)]
     scanned: Option<Vec<(bool, usize)>>,
+    #[cfg(test)]
+    scanned_names: std::collections::BTreeSet<Vec<u8>>,
 }
 
 impl<'a> Parse<'a> {
@@ -132,21 +139,29 @@ impl<'a> Parse<'a> {
             chunk_bytes: limits.chunk_bytes,
             #[cfg(test)]
             scanned: None,
+            #[cfg(test)]
+            scanned_names: std::collections::BTreeSet::new(),
         }
     }
 
     /// Scans and parses the body. Only scanned bytes reach the tokenizer.
     fn run(&mut self, limits: &Limits) -> Result<(), ParseError> {
         let body = self.body;
-        let mut scanner = Scanner::new(body, limits.max_tag_attrs, limits.max_total_attrs);
+        let mut scanner = Scanner::new(
+            body,
+            limits.max_tag_attrs,
+            limits.max_total_attrs,
+            limits.max_long_names,
+        );
         #[cfg(test)]
         {
             scanner.tags.clone_from(&self.scanned);
         }
         loop {
             let stop = scanner.next_stop().map_err(|limit| match limit {
-                TooManyAttributes::OnOneTag => ParseError::TagLimit,
-                TooManyAttributes::InTotal => ParseError::AttributeBudget,
+                Refused::TagAttributes => ParseError::TagLimit,
+                Refused::TotalAttributes => ParseError::AttributeBudget,
+                Refused::LongNames => ParseError::TooManyNames,
             })?;
             match stop {
                 Stop::StartTag { upto } => {
@@ -167,6 +182,7 @@ impl<'a> Parse<'a> {
         #[cfg(test)]
         {
             self.scanned = scanner.tags.take();
+            self.scanned_names = std::mem::take(&mut scanner.names);
         }
         self.feed(body.len())?;
         self.tokenizer.end();
@@ -256,6 +272,9 @@ struct Gate {
     mode: Cell<Mode>,
     #[cfg(test)]
     tags: RefCell<Option<Vec<(bool, usize, bool)>>>,
+    /// Tag and attribute names over seven bytes, when recording.
+    #[cfg(test)]
+    names: RefCell<std::collections::BTreeSet<Vec<u8>>>,
 }
 
 impl Gate {
@@ -265,6 +284,8 @@ impl Gate {
             mode: Cell::new(Mode::Data),
             #[cfg(test)]
             tags: RefCell::new(None),
+            #[cfg(test)]
+            names: RefCell::default(),
         }
     }
 
@@ -307,6 +328,12 @@ impl TokenSink for Gate {
         if let TagToken(tag) = &token {
             #[cfg(test)]
             if let Some(tags) = self.tags.borrow_mut().as_mut() {
+                let attr_names = tag.attrs.iter().map(|a| &a.name.local);
+                let long = std::iter::once(&tag.name)
+                    .chain(attr_names)
+                    .filter(|n| n.len() > 7)
+                    .map(|n| n.as_bytes().to_vec());
+                self.names.borrow_mut().extend(long);
                 tags.push((
                     tag.kind != StartTag,
                     tag.attrs.len(),
@@ -867,6 +894,27 @@ mod tests {
     }
 
     #[test]
+    fn too_many_distinct_long_names_are_refused() {
+        for body in [
+            each(2_001, |i| format!("<br attribute{i}>")),
+            each(2_001, |i| format!("<element{i}>x</element{i}>")),
+            each(2_001, |i| format!("</element{i}>")),
+            each(2_001, |i| format!("</p attribute{i}=1>")),
+            // Six bytes here, eight once html5ever has replaced the NULs.
+            each(2_001, |i| format!("<br {i:04}\0\0>")),
+        ] {
+            assert!(parse_bounded(&body).is_err(), "{}", &body[..30]);
+        }
+    }
+
+    #[test]
+    fn repeated_and_short_names_are_accepted() {
+        assert_ok(&"<br data-testid DATA-REACTID aria-labelledby>".repeat(200_000));
+        assert_ok(&each(2_000, |i| format!("<br attribute{i}>")));
+        assert_ok(&each(20_000, |i| format!("<br a{i}>")));
+    }
+
+    #[test]
     fn unterminated_attribute_flood_aborts() {
         let body = format!("<a{}", names("a", 2_000, " "));
         assert_eq!(parse_bounded(&body).err(), Some(ParseError::TagLimit));
@@ -888,6 +936,30 @@ mod tests {
     fn bold(entries: usize, attrs: usize) -> String {
         let tags: String = each(entries, |i| format!("<b i{i}{}>", names("a", attrs, " ")));
         format!("<p>{tags}</p>")
+    }
+
+    /// `n` names over seven bytes that share one bucket of the `string_cache` table.
+    fn colliding(n: usize) -> Vec<String> {
+        (0u64..)
+            .map(|i| format!("z{i:08x}"))
+            .filter(|s| {
+                html5ever::LocalName::from(s.as_str())
+                    .get_hash()
+                    .trailing_zeros()
+                    >= 12
+            })
+            .take(n)
+            .collect()
+    }
+
+    /// Two live elements hold 1,999 colliding names, then `unit` repeats the
+    /// first interned one, which sits at the end of the chain.
+    fn collide(unit: impl Fn(&str) -> String) -> String {
+        let names = colliding(1_999);
+        let (first, second) = names.split_at(999);
+        let head = format!("<br {}><br {}>", first.join(" "), second.join(" "));
+        let unit = names.first().map(|n| unit(n)).unwrap_or_default();
+        fill(head, |_| unit.clone())
     }
 
     fn hostile(name: &str) -> String {
@@ -917,6 +989,16 @@ mod tests {
             }),
             "deep_then_end_tags" => fill("<span>".repeat(505), |_| "</x>".to_owned()),
             "deep_then_p" => fill("<span>".repeat(505), |_| "<p></p>".to_owned()),
+            "collide_end_tag" => collide(|n| format!("</{n}>")),
+            "collide_end_attr" => collide(|n| format!("</p {n}>")),
+            "collide_start_attr" => collide(|n| format!("<br {n}>")),
+            "collide_tags_999" => {
+                let tag = format!("<br {}>", colliding(999).join(" "));
+                fill(String::new(), |_| tag.clone())
+            }
+            "bold_end_flood" => fill(format!("<p><b></b></p>{}", "<span>".repeat(505)), |_| {
+                "</b>".to_owned()
+            }),
             "end_tag_clones" => fill(format!("<b{}><table>", names("a", 999, " ")), |_| {
                 "</b>".to_owned()
             }),
@@ -939,6 +1021,11 @@ mod tests {
     }
 
     const HOSTILE: &[&str] = &[
+        "collide_end_tag",
+        "collide_end_attr",
+        "collide_start_attr",
+        "collide_tags_999",
+        "bold_end_flood",
         "end_tag_attrs",
         "slash_attrs",
         "clone_bomb",
@@ -1003,6 +1090,7 @@ mod tests {
             max_tag_attrs: usize::MAX,
             max_total_attrs: usize::MAX,
             attr_bytes_floor: usize::MAX,
+            max_long_names: usize::MAX,
             max_format_work: u64::MAX,
         };
         let mut parse = Parse::new(body, &limits);
@@ -1017,6 +1105,13 @@ mod tests {
                     end == scanned_end && (scanned == attrs || (repeated && scanned > attrs))
                 },
             );
+        let names = parse.tokenizer.sink.names.borrow();
+        if !names.is_subset(&parse.scanned_names) {
+            return Err(format!(
+                "parser names {names:?} scanner {:?}",
+                parse.scanned_names
+            ));
+        }
         if same {
             Ok(())
         } else {
@@ -1102,6 +1197,9 @@ mod tests {
         " b=",
         " c='",
         " d=\"",
+        "abcdefgh",
+        "Data-LONG",
+        "\0\0\0",
     ];
 
     proptest::proptest! {
@@ -1137,6 +1235,12 @@ mod tests {
             parse_with("\u{feff}<p>a\u{feff}</p>", &split).unwrap_or_else(|e| panic!("{e:?}"));
         let text: String = doc.root_element().text().collect();
         assert_eq!(text, "a\u{feff}");
+    }
+
+    #[test]
+    fn scanner_interns_the_names_html5ever_interns() {
+        let body = "<Element-LONG DATA-Name=1 ab\0\0cd/another-name></Element-long x-attribute>";
+        assert_eq!(scanner_agrees(body, 3), Ok(()));
     }
 
     #[test]
