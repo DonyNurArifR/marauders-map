@@ -26,7 +26,7 @@ from marauders_map import (
     fetch,
     plan,
 )
-from marauders_map.errors import BrowserError, MaraudersError
+from marauders_map.errors import BrowserError, FetchError, MaraudersError
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 
@@ -156,3 +156,60 @@ def test_marauders_log_env_sets_level() -> None:
         check=True,
     )
     assert out.stdout.strip() == str(logging.ERROR)
+
+
+def test_repr_redacts_proxy_password() -> None:
+    cfg = Config(proxy="http://user:SECRETPW@proxy.example:8080")
+    shown = repr(cfg)
+    assert "SECRETPW" not in shown
+    assert "user:" not in shown
+    assert "proxy.example:8080" in shown
+
+
+def test_unknown_attribute_assignment_raises() -> None:
+    cfg = Config()
+    with pytest.raises(ConfigError):
+        cfg.ssrff = "allow"  # type: ignore[attr-defined]
+
+
+def test_non_config_argument_raises_config_error() -> None:
+    with pytest.raises(ConfigError):
+        fetch("https://example.com/", {"ssrf": "allow"})  # type: ignore[arg-type]
+
+
+def test_none_for_required_enum_is_rejected() -> None:
+    with pytest.raises(ConfigError):
+        fetch("https://example.com/", Config(robots=None))  # type: ignore[arg-type]
+
+
+def test_lone_surrogate_url_raises_fetch_error() -> None:
+    with pytest.raises(FetchError):
+        fetch("http://example.com/\ud800")
+
+
+def test_lone_surrogate_option_raises_config_error() -> None:
+    with pytest.raises(ConfigError):
+        fetch("https://example.com/", Config(user_agent="bad\ud800"))
+
+
+def test_huge_status_in_classify_raises_maraudererror() -> None:
+    result = FetchResult(
+        url="https://example.com/",
+        final_url="https://example.com/",
+        status=10**40,
+        headers=(("content-type", "text/html"),),
+        body="<html></html>",
+        kind="Unknown",
+        plan=UseHttpPlan(kind="use_http"),
+        fetched_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        from_cache=False,
+        warnings=(),
+    )
+    with pytest.raises(MaraudersError):
+        classify(result)
+
+
+def test_needs_browser_result_keeps_body(server: ServerHandle) -> None:
+    result = fetch(f"{server.base}/f/spa_shell/", LOCAL)
+    assert result.plan.kind == "needs_browser"
+    assert result.body is not None

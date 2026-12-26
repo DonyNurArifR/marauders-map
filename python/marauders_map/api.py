@@ -7,6 +7,7 @@ Stop outcomes are values: `fetch` returns a `FetchResult` whose plan is a
 from __future__ import annotations
 
 from typing import cast
+from urllib.parse import urlsplit
 
 from marauders_map import _native
 from marauders_map.errors import BrowserError, ConfigError
@@ -53,16 +54,23 @@ _FIELDS = (
 )
 
 
+# Fields where `None` means "use the core default". Every other field rejects
+# `None` with a ConfigError.
+_OPTIONAL = frozenset({"user_agent", "accept", "proxy", "browser_wait_selector"})
+
+
 class Config:
     """Settings for fetch and check_request (PLAN 4.4.1).
 
     Durations are float seconds. `None` for `user_agent`, `accept`, `proxy`
-    or `browser_wait_selector` means the core default. Unknown names raise `ConfigError`. Values are
-    checked by the native module, which raises `ConfigError` for a value out of
-    range, of the wrong type, or not a finite number.
+    or `browser_wait_selector` means the core default; `None` for any other
+    field is a `ConfigError`. Assigning an unknown attribute is a `ConfigError`.
 
-    `cache=True` and `signatures=True` raise `ConfigError` until their stores
-    exist (T4.7 and T3.5).
+    Raises `ConfigError` for an unknown name, a value of the wrong type, a value
+    out of range, a non-finite duration, or `cache=True` / `signatures=True`
+    (their stores land in T4.7 and T3.5).
+
+    `repr()` shows the proxy without its credentials.
     """
 
     def __init__(
@@ -132,30 +140,70 @@ class Config:
         self.browser_timeout = browser_timeout
         self.browser_wait_selector = browser_wait_selector
 
+    def __setattr__(self, name: str, value: object) -> None:
+        if name not in _FIELDS:
+            raise ConfigError(f"unknown option {name!r}")
+        object.__setattr__(self, name, value)
+
     def _options(self) -> dict[str, object]:
-        # `None` means "the core default", so it is left out of the dict.
-        values = {name: getattr(self, name) for name in _FIELDS}
-        return {name: value for name, value in values.items() if value is not None}
+        # Optional fields that are None are left out, so the core default applies.
+        options: dict[str, object] = {}
+        for name in _FIELDS:
+            value = getattr(self, name)
+            if value is None and name in _OPTIONAL:
+                continue
+            options[name] = value
+        return options
 
     def __repr__(self) -> str:
-        shown = ", ".join(f"{name}={getattr(self, name)!r}" for name in _FIELDS)
-        return f"Config({shown})"
+        shown: list[str] = []
+        for name in _FIELDS:
+            value = getattr(self, name)
+            if name == "proxy" and value is not None:
+                value = _redact_proxy(str(value))
+            shown.append(f"{name}={value!r}")
+        return f"Config({', '.join(shown)})"
+
+
+def _redact_proxy(proxy: str) -> str:
+    """The proxy as scheme://host[:port], without any userinfo."""
+    try:
+        parts = urlsplit(proxy)
+    except ValueError:
+        return "<unparseable proxy>"
+    host = parts.netloc.rpartition("@")[2]
+    return f"{parts.scheme}://{host}"
+
+
+def _config_options(config: Config | None) -> dict[str, object]:
+    if config is None:
+        return Config()._options()
+    if not isinstance(config, Config):
+        raise ConfigError(f"config must be a Config, not {type(config).__name__}")
+    return config._options()
 
 
 def fetch(url: str, config: Config | None = None, *, browser: bool = False) -> FetchResult:
     """Fetch one URL. Refusals come back as a `StopPlan`, not an exception.
 
-    Raises `ConfigError` for a bad config, `FetchError` for a failed request,
-    and `BrowserError` for `browser=True`, which needs the browser adapter (T4.9).
+    The result of a `NeedsBrowser` fetch keeps its HTTP body; test `plan.kind`
+    to decide what to do with it.
+
+    Raises `ConfigError` for a bad config, `FetchError` for a failed request or
+    a URL that is not a clean string, and `BrowserError` for `browser=True`,
+    which needs the browser adapter (T4.9).
     """
     if browser:
         raise BrowserError("browser=True needs the browser adapter, which lands in T4.9")
-    cfg = config if config is not None else Config()
-    return fetch_result_from_native(_native.fetch(url, cfg._options()))
+    return fetch_result_from_native(_native.fetch(url, _config_options(config)))
 
 
 def classify(result: FetchResult) -> SiteKind:
-    """Return the kind of a result. A result with no body returns its stored kind."""
+    """Return the kind of a result. A result with no body returns its stored kind.
+
+    Raises `ConfigError` for a status out of range or malformed headers, and
+    `FetchError` for a final URL that is not a clean string.
+    """
     if result.body is None:
         return result.kind
     kind = _native.classify(result.final_url, result.status, list(result.headers), result.body)
@@ -163,7 +211,10 @@ def classify(result: FetchResult) -> SiteKind:
 
 
 def plan(result: FetchResult) -> Plan:
-    """Return the plan of a result. A result with no body returns its stored plan."""
+    """Return the plan of a result. A result with no body returns its stored plan.
+
+    Raises the same exceptions as `classify`.
+    """
     if result.body is None:
         return result.plan
     return plan_from_native(
@@ -174,10 +225,11 @@ def plan(result: FetchResult) -> Plan:
 def check_request(url: str, config: Config | None = None) -> StopReason | None:
     """Return the stop for `url`, or `None` when it may be requested.
 
-    A refusal (SSRF, robots) is returned, not raised.
+    A refusal (SSRF, robots) is returned, not raised. Raises `ConfigError` for a
+    bad config and `FetchError` for a URL that is not a clean string or has no
+    host.
     """
-    cfg = config if config is not None else Config()
-    data = _native.check_request(url, cfg._options())
+    data = _native.check_request(url, _config_options(config))
     return None if data is None else stop_reason_from_native(data)
 
 

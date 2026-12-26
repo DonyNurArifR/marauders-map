@@ -84,7 +84,12 @@ Plan: TypeAlias = UseHttpPlan | NeedsBrowserPlan | SkipPlan | StopPlan
 
 @dataclass(frozen=True)
 class FetchResult:
-    """The outcome of one fetch. A stop, a skip or `NeedsBrowser` has `body = None`."""
+    """The outcome of one fetch.
+
+    `body` is `None` for a stop or a skip. A `NeedsBrowser` result keeps its
+    HTTP body, as the core returns it. Callers must test `plan.kind`, not
+    `body is None`, to decide what to do next.
+    """
 
     url: str
     final_url: str
