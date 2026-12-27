@@ -1,4 +1,4 @@
-//! DNS resolution seam (PLAN 4.9.2). The SSRF guard resolves through this
+//! DNS resolution seam. The SSRF guard resolves through this
 //! trait, so tests inject a map and need no network.
 
 use std::net::{IpAddr, ToSocketAddrs};

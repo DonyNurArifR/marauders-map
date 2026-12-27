@@ -1,9 +1,9 @@
-//! Transport seam (PLAN 4.9.5) and address pinning (4.9.3).
+//! Transport seam and address pinning.
 //!
 //! [`ReqwestTransport`] is the production sender. Its client resolves hosts
 //! only through [`PinnedResolver`], so a connection goes to the address the
 //! guard validated for that host (no DNS rebinding between check and connect).
-//! Trust roots are the bundled `webpki-roots` (PLAN 3, 4.4.4).
+//! Trust roots are the bundled `webpki-roots`.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -121,7 +121,7 @@ pub(crate) async fn read_capped(head: Head, max_bytes: u64) -> Result<RawRespons
 }
 
 /// Sends requests. Production uses [`ReqwestTransport`]; tests inject canned
-/// responses (4.9.5).
+/// responses.
 pub trait Transport: Send + Sync {
     /// Sends one GET without following redirects. Returns when the status and
     /// headers have arrived; the body is read separately.
@@ -142,7 +142,7 @@ pub(crate) fn host_key(host: &str) -> String {
 }
 
 /// `true` when pins are needed: the target is resolved locally. With an HTTP
-/// or HTTPS proxy the proxy resolves it, so pinning cannot apply (4.9.4). A
+/// or HTTPS proxy the proxy resolves it, so pinning cannot apply. A
 /// SOCKS5 proxy receives an address we resolved, so pinning still applies (I2).
 #[must_use]
 pub(crate) fn proxy_pins(cfg: &Config) -> bool {
@@ -167,7 +167,7 @@ impl PinTable {
     }
 }
 
-/// DNS resolver for the reqwest client (4.9.3).
+/// DNS resolver for the reqwest client.
 ///
 /// A pinned host gets its validated list. An unpinned host is refused, except:
 /// with `ssrf = allow`, which uses system resolution, and the configured proxy
@@ -223,7 +223,7 @@ impl Resolve for PinnedResolver {
     }
 }
 
-/// Trust roots: the bundled `webpki-roots` only (PLAN 3, 4.4.4).
+/// Trust roots: the bundled `webpki-roots` only.
 pub(crate) fn root_store() -> rustls::RootCertStore {
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
@@ -247,7 +247,7 @@ pub(crate) fn tls_config() -> Result<rustls::ClientConfig, Error> {
     Ok(config)
 }
 
-/// Production transport: one reqwest client per run (4.9.3, Section 3).
+/// Production transport: one reqwest client per run .
 pub struct ReqwestTransport {
     client: reqwest::Client,
     table: Arc<PinTable>,

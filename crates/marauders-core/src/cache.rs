@@ -1,10 +1,10 @@
-//! Response cache (PLAN 4.15, 4.5 steps 2 and 10).
+//! Response cache (steps 2 10).
 //!
 //! Two stores implement [`Cache`]: [`MemoryCache`] (LRU, bounded by entries
 //! and bytes) and [`DiskCache`] (one file per key, atomic writes, user-only
 //! permissions on Unix, size cap). The fetch pipeline reads through [`lookup`]
 //! and writes through [`store`]. Every cache error is a warning and a miss;
-//! none reaches the caller (G46).
+//! none reaches the caller.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
@@ -29,7 +29,7 @@ mod tests;
 
 /// Fixed bytes charged per entry on top of its body and headers.
 const OVERHEAD: u64 = 64;
-/// Version of the on-disk layout (4.15).
+/// Version of the on-disk layout.
 const FILE_VERSION: u32 = 1;
 /// Extra bytes allowed for the header line when a file is read back.
 const HEADER_ALLOWANCE: u64 = 1024 * 1024;
@@ -40,7 +40,7 @@ const ENTRY_EXT: &str = "entry";
 const TEMP_PREFIX: &str = ".tmp-";
 const STALE_TEMP: Duration = Duration::from_secs(600);
 
-/// Cache key for a request (4.15). SHA-256 over the method, the normalized URL
+/// Cache key for a request. SHA-256 over the method, the normalized URL
 /// and every setting that changes the stored result: `Accept`, `User-Agent`,
 /// body and DOM caps, cookies and proxy. Fields are joined with newlines;
 /// none can contain one, since the URL is normalized and the header values
@@ -102,7 +102,7 @@ pub(crate) async fn lookup(cfg: &Config, url: &Url) -> Option<CacheEntry> {
     }
 }
 
-/// Writes `entry` for `url` (4.15). A failure is a warning; the fetch goes on.
+/// Writes `entry` for `url`. A failure is a warning; the fetch goes on.
 pub(crate) async fn store(cfg: &Config, url: &Url, entry: CacheEntry) {
     if cfg.cache_ttl.is_zero() {
         return;
@@ -131,7 +131,7 @@ fn entry_size(entry: &CacheEntry) -> u64 {
         .saturating_add(OVERHEAD)
 }
 
-/// In-memory LRU cache, bounded by entry count and by bytes (4.15).
+/// In-memory LRU cache, bounded by entry count and by bytes.
 /// Least recently used entries go first. An entry larger than the byte cap
 /// is not stored.
 pub struct MemoryCache {
@@ -226,7 +226,7 @@ impl Cache for MemoryCache {
     }
 }
 
-/// On-disk store (4.15): one file per key under a configured directory.
+/// On-disk store: one file per key under a configured directory.
 ///
 /// File layout: a JSON header line (`version`, `key`, `stored_at`, `status`,
 /// `headers`), then the body. Files are written to a temp file and renamed.

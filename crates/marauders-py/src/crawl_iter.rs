@@ -1,4 +1,4 @@
-//! Crawl bindings (PLAN 4.10, 4.16, 4.21).
+//! Crawl bindings.
 //!
 //! `CrawlStream` wraps the core stream. Python never blocks inside it for long:
 //! `poll` waits at most the given time with the GIL released and returns, so
@@ -76,7 +76,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 #[pymethods]
 impl NativeCrawl {
-    /// Starts a crawl from `seeds` with the option dict of `Config` (4.4.1).
+    /// Starts a crawl from `seeds` with the option dict of `Config`.
     ///
     /// # Errors
     /// `ConfigError` for a bad option, `FetchError` naming the index of a seed
@@ -161,7 +161,7 @@ impl NativeCrawl {
         }
     }
 
-    /// Offers URLs to the running crawl (PLAN 4.10.4). Returns how many were
+    /// Offers URLs to the running crawl. Returns how many were
     /// parsed and handed to the frontier; limits apply in the frontier.
     ///
     /// # Errors
@@ -292,7 +292,7 @@ fn error_dict<'py>(py: Python<'py>, url: &Url, error: &Error) -> PyResult<Bound<
     Ok(d)
 }
 
-/// The summary as a dict with the `CrawlSummary` field names (PLAN 4.10.6).
+/// The summary as a dict with the `CrawlSummary` field names.
 fn summary_dict<'py>(py: Python<'py>, s: &CrawlSummary) -> PyResult<Bound<'py, PyDict>> {
     let d = PyDict::new(py);
     let stopped = PyDict::new(py);

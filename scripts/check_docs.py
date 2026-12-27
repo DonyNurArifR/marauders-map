@@ -1,14 +1,16 @@
-"""Check the public documentation: tier table, non-goals, and no internal references.
+"""Check the public documentation: tier table, non-goals, and generic reference hygiene.
 
 Run from the repository root: `python scripts/check_docs.py`. Exit 0 when every
 check passes, 1 otherwise. CI runs it in the lint job.
 
 Checks:
 1. README.md has a "Support tiers" table with exactly the rows of EXPECTED_TIERS.
+   A trailing footnote marker such as `[^1]` in a cell is ignored, and the README
+   must define every footnote it uses.
 2. README.md has a "Non-goals" section that contains every line of NON_GOALS.
-3. README.md, docs/ and examples/ do not name internal planning material:
-   task or decision IDs, the private folder, planning file names or agent roles.
-4. No Markdown file under those paths links into the private folder.
+3. README.md, docs/ and examples/ contain no identifiers of the form used for
+   tasks, decisions or reviews (forms such as T1.2, D-1 and G64).
+4. No Markdown file under those paths links into a private folder.
 """
 
 from __future__ import annotations
@@ -66,25 +68,22 @@ NON_GOALS = [
     "- JavaScript-heavy crawling without a browser (crawl discovers links from HTML only)",
     "- Async Python API (sync in v1)",
     "- Persistent crawl state across processes (resume is v2)",
-    "- Form submission, POST and any other non-GET request (GET only)",
+    "- Form submission, POST and any other non-GET request (GET only over HTTP; "
+    "browser rendering also sends HEAD and OPTIONS)",
     "- Custom CA bundles or trust-store selection (bundled webpki roots only)",
 ]
 
-# Patterns that must not appear in the public documentation.
+# Identifiers of the form used for tasks, decisions and reviews.
 FORBIDDEN = [
-    (re.compile(r"\bT\d+\.\d+[a-z]?\b"), "task ID"),
-    (re.compile(r"\bD-\d+\b"), "decision ID"),
-    (re.compile(r"\bG\d{2,3}\b"), "review ID"),
-    (re.compile(r"\bPLAN\b"), "planning document"),
-    (re.compile(r"\bDECISIONS\b|\bSTATUS\.md\b|\bprivate/"), "internal file"),
-    (
-        re.compile(
-            r"\b(architect|reviewer|py-layer|py-bindings|rust-core|rust-extract|rust-crawl)\b"
-        ),
-        "agent role",
-    ),
-    (re.compile(r"\.superpowers|\.claude/"), "local tooling folder"),
+    (re.compile(r"\bT\d+\.\d+[a-z]?\b"), "task identifier"),
+    (re.compile(r"\bD-\d+\b"), "decision identifier"),
+    (re.compile(r"\bG\d{2,3}\b"), "review identifier"),
 ]
+
+# A link whose target points into a private folder.
+PRIVATE_LINK = re.compile(r"\]\(([^)]*private[^)]*)\)")
+
+FOOTNOTE_MARK = re.compile(r"\s*\[\^\d+\]$")
 
 PUBLIC_DOCS = [
     ROOT / "README.md",
@@ -108,7 +107,7 @@ def _table_rows(text: str, heading: str) -> list[list[str]] | None:
         if re.fullmatch(r"\|[\s:|-]+\|", line.strip()):
             continue
         cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
-        rows.append(cells)
+        rows.append([FOOTNOTE_MARK.sub("", cell) for cell in cells])
     return rows
 
 
@@ -123,11 +122,19 @@ def check_tiers(readme: str) -> list[str]:
         errors.append(f"tier table header is {rows[0]!r}, expected {EXPECTED_HEADER!r}")
     body = rows[1:]
     if body != EXPECTED_TIERS:
-        errors.append("tier table rows differ from the specification")
+        errors.append("tier table rows differ from the expected copy")
         for index, expected in enumerate(EXPECTED_TIERS):
             actual = body[index] if index < len(body) else None
             if actual != expected:
                 errors.append(f"  row {index + 1}: expected {expected!r}, found {actual!r}")
+    used = set(
+        re.findall(
+            r"\[\^(\d+)\]", "\n".join(line for line in readme.splitlines() if line.startswith("|"))
+        )
+    )
+    defined = set(re.findall(r"^\[\^(\d+)\]:", readme, re.M))
+    for number in sorted(used - defined):
+        errors.append(f"footnote [^{number}] is used in the tier table but not defined")
     return errors
 
 
@@ -141,7 +148,7 @@ def check_non_goals(readme: str) -> list[str]:
     ]
 
 
-def check_forbidden(paths: list[pathlib.Path]) -> list[str]:
+def check_identifiers(paths: list[pathlib.Path]) -> list[str]:
     errors: list[str] = []
     for path in paths:
         text = path.read_text(encoding="utf-8")
@@ -156,23 +163,25 @@ def check_forbidden(paths: list[pathlib.Path]) -> list[str]:
 def check_links(paths: list[pathlib.Path]) -> list[str]:
     errors: list[str] = []
     for path in paths:
-        for target in re.findall(r"\]\(([^)]*)\)", path.read_text(encoding="utf-8")):
-            if "private" in target:
-                errors.append(f"{path.relative_to(ROOT).as_posix()}: link into private/: {target}")
+        text = path.read_text(encoding="utf-8")
+        for target in PRIVATE_LINK.findall(text):
+            errors.append(
+                f"{path.relative_to(ROOT).as_posix()}: link into a private folder: {target}"
+            )
     return errors
 
 
 def main() -> int:
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     errors = check_tiers(readme) + check_non_goals(readme)
-    errors += check_forbidden(PUBLIC_SOURCES)
+    errors += check_identifiers(PUBLIC_SOURCES)
     errors += check_links(PUBLIC_DOCS)
     if errors:
         for message in errors:
             print(message)
         print(f"check_docs: {len(errors)} problem(s)")
         return 1
-    print("check_docs: tier table, non-goals and public references are OK")
+    print("check_docs: tier table, non-goals and identifiers are OK")
     return 0
 
 

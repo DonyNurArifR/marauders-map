@@ -1,4 +1,4 @@
-//! Checks that the committed header matches what cbindgen generates now .
+//! Checks that the committed header matches what cbindgen generates now.
 //!
 //! To regenerate after an ABI change:
 //! `MARAUDERS_WRITE_HEADER=1 cargo test -p marauders-ffi --test header`.

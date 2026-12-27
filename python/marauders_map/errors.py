@@ -1,7 +1,7 @@
-"""Exceptions raised by marauders_map (PLAN 4.16).
+"""Exceptions raised by marauders_map.
 
 The native module raises these classes, so they are defined here in Python
-and nowhere else. A refusal (SSRF, robots, challenge, ...) is never raised:
+and nowhere else. A refusal (SSRF, robots, challenge,...) is never raised:
 it is a stop value on a result (see `types.StopReason`).
 """
 
@@ -24,7 +24,7 @@ class ExtractionError(MaraudersError):
     """Extraction from a page failed, or the result has no body to extract from."""
 
 
-# The name is fixed by PLAN 4.16, so the N818 suffix rule does not apply.
+# The name is fixed, so the N818 suffix rule does not apply.
 class RequiredFieldMissing(ExtractionError):  # noqa: N818
     """A required schema field was not found in the page."""
 

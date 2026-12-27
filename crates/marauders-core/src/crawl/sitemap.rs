@@ -1,4 +1,4 @@
-//! Sitemaps (PLAN 4.8.2). Reads sitemap indexes and URL sets through the
+//! Sitemaps. Reads sitemap indexes and URL sets through the
 //! fetch pipeline in raw mode. Every request passes the SSRF and robots
 //! checks, the size caps and the deadline. Hostile input: no DTD or entity
 //! expansion, bounded gzip output, capped URL count and length, fixed depth
@@ -48,13 +48,13 @@ pub struct SitemapReport {
     pub requests: u32,
     /// Warnings with no URL, query or page text in them.
     pub warnings: Vec<String>,
-    /// Stops from a host (SSRF, robots, rate limit, login, challenge, ...). A
+    /// Stops from a host (SSRF, robots, rate limit, login, challenge,...). A
     /// host that stops gets no further sitemap requests in this run.
     pub stops: Vec<StopReason>,
 }
 
 /// Reads the sitemaps at `seeds` and the children of any index among them
-/// (PLAN 4.8.2). `origin` is the crawl's start URL; `scope` applies to every
+///. `origin` is the crawl's start URL; `scope` applies to every
 /// URL read, including child sitemaps.
 pub async fn read_sitemaps(
     guard: &RunGuard,
@@ -199,7 +199,7 @@ impl<'a> Run<'a> {
         }
     }
 
-    /// Handles one `<loc>` of a sitemap at `depth` (PLAN 4.8.2, 4.10.3).
+    /// Handles one `<loc>` of a sitemap at `depth`.
     fn entry(&mut self, raw: &str, kind: Kind, depth: u8) {
         let trimmed = raw.trim();
         if trimmed.len() > MAX_URL_LEN {
@@ -313,7 +313,7 @@ fn error_message(error: &Error) -> &'static str {
 }
 
 /// Gunzips when the bytes start with the gzip magic, with the decoded size
-/// capped (PLAN 4.8.2). The URL name is not used; `Content-Encoding` is decoded
+/// capped. The URL name is not used; `Content-Encoding` is decoded
 /// by the client. Plain bodies get the same cap.
 fn decode(bytes: Vec<u8>) -> Result<Vec<u8>, &'static str> {
     let gzipped = bytes.starts_with(&[0x1f, 0x8b]);
@@ -350,7 +350,7 @@ struct Parsed {
     truncated: bool,
 }
 
-/// Parses one sitemap (PLAN 4.8.2). Linear: one pass over events with an
+/// Parses one sitemap. Linear: one pass over events with an
 /// element depth counter, no recursion, and no DTD or entity expansion. A
 /// DOCTYPE, an undefined entity or malformed XML rejects the whole document.
 /// Only a `loc` that is a direct child of `url` or `sitemap` counts, so

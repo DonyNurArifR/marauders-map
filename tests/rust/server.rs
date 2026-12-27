@@ -1,4 +1,4 @@
-//! Test helper for the Python test server (PLAN 9.5).
+//! Test helper for the Python test server.
 //!
 //! Runs `python -m tests.server` from the repository root as a child process,
 //! reads the port it prints, and kills the child when the handle drops.
@@ -9,11 +9,11 @@
 //! #[path = "../../../tests/rust/server.rs"]
 //! mod server;
 //!
-//! let s = server::TestServer::start();
+//! let s = server::TestServer::start;
 //! let r = s.get("/f/static/");
 //! ```
 //!
-//! Each test calls `TestServer::start()` for its own server, so counters and
+//! Each test calls `TestServer::start` for its own server, so counters and
 //! robots content never leak between tests. The Python used is `$MARAUDERS_TEST_PYTHON`
 //! if set, else `<repo>/.venv/bin/python` if it exists, else `python3`. It must
 //! be Python 3.9 or newer; the repo venv is 3.10.

@@ -1,4 +1,4 @@
-//! Extraction bindings (PLAN 4.12 to 4.14, 4.16).
+//! Extraction bindings.
 //!
 //! `NativeSchema` holds a validated core [`Schema`]; the Python `Schema` class
 //! wraps it. `extract` and `main_content` run with the GIL released. A
@@ -68,7 +68,7 @@ impl NativeSchema {
 
 /// Extracts the fields of `schema` from `html`, which was served at `url`.
 /// `signature_dir`, when given, is the directory of the signature store
-/// (PLAN 4.14). Returns a dict: `url`, `fields_json` (a JSON object text),
+///. Returns a dict: `url`, `fields_json` (a JSON object text),
 /// `missing_optional`, `source` (an `ExtractSource` name) and `fallback_used`.
 ///
 /// # Errors
@@ -110,7 +110,7 @@ fn extract<'py>(
     Ok(d)
 }
 
-/// The main content of `html` as plain text (PLAN 4.13), with the GIL released.
+/// The main content of `html` as plain text, with the GIL released.
 ///
 /// # Errors
 /// `ConfigError` for a bad `html` argument, `ExtractionError` past the parse
@@ -130,7 +130,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     Ok(())
 }
 
-/// The `ExtractSource` name in `PascalCase`, as the site kinds are (G73).
+/// The `ExtractSource` name in `PascalCase`, as the site kinds are.
 fn source_name(source: ExtractSource) -> &'static str {
     match source {
         ExtractSource::EmbeddedJson => "EmbeddedJson",
@@ -139,7 +139,7 @@ fn source_name(source: ExtractSource) -> &'static str {
     }
 }
 
-/// The URL a page is extracted under: normalized (PLAN 4.8.3), http or https,
+/// The URL a page is extracted under: normalized, http or https,
 /// and without userinfo, so no credential reaches `Extracted.url`. The query
 /// is kept as given. Errors never echo the URL.
 ///

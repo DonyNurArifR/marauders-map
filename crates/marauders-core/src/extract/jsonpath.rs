@@ -1,4 +1,4 @@
-//! JSON path subset (PLAN 4.12.3). Owner: rust-extract.
+//! JSON path subset.
 //!
 //! Supported: `$`, `.name`, `['name']`, `[n]`, `[*]`. Filters, recursive
 //! descent (`..`), slices and every other syntax are refused at schema load

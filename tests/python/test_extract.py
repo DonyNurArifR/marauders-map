@@ -1,7 +1,6 @@
-# owner: py-layer
-"""Extraction API (T3.6): extract, main_content, Schema and their errors.
+"""Extraction API: extract, main_content, Schema and their errors.
 
-PLAN 4.12, 4.13 and 4.16.
+, 4.13 and 4.16.
 """
 
 from __future__ import annotations
@@ -264,7 +263,7 @@ def test_default_signature_dir_uses_absolute_xdg_data_home(
 
 
 def test_needs_browser_result_raises_extraction_error(server: ServerHandle) -> None:
-    # spa_shell is client-rendered: its HTTP body is not a complete page (PLAN 4.16, G101).
+    # spa_shell is client-rendered: its HTTP body is not a complete page.
     result = fetch(f"{server.base}/f/spa_shell/", Config(ssrf="allow", robots="ignore"))
     assert result.plan.kind == "needs_browser"
     with pytest.raises(ExtractionError) as info:

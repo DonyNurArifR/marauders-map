@@ -25,7 +25,7 @@ ROUTES = {
 
 if __name__ == "__main__":
     with LocalSite(ROUTES) as site:
-        config = Config(ssrf="allow", robots="ignore")
+        config = Config(ssrf="allow")
         for path in ("/forbidden", "/limited", "/challenge", "/login"):
             result = fetch(site.base + path, config=config)
             print(

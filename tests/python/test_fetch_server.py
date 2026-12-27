@@ -1,5 +1,4 @@
-# owner: qa
-"""Checks the fetch test server against the fixture catalog (PLAN 9.3, 9.5)."""
+"""Checks the fetch test server against the fixture catalog."""
 
 from __future__ import annotations
 
@@ -85,7 +84,7 @@ def _expected_body(meta: dict[str, Any], raw: bytes, base: str) -> bytes:
 def test_server_serves_every_fixture(server: ServerHandle) -> None:
     names = _fixture_names()
     assert set(names) == FIXTURE_NAMES, "fixture set changed; update FIXTURE_NAMES"
-    assert len(names) >= 18, "PLAN 9.3 requires at least 18 fixtures"
+    assert len(names) >= 18, "the fixture set must have at least 18 cases"
     for name in names:
         folder = FIXTURES_DIR / name
         meta = json.loads((folder / "response.json").read_text(encoding="utf-8"))
@@ -215,7 +214,7 @@ def test_each_server_has_its_own_state() -> None:
 
 
 def test_server_binds_loopback_only() -> None:
-    # PLAN 9.5 name. The module's own factory must bind 127.0.0.1 only.
+    # name. The module's own factory must bind 127.0.0.1 only.
     code = (
         "import sys; sys.path.insert(0, '.');"
         "from tests.server.app import make_server;"

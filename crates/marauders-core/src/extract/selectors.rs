@@ -1,6 +1,6 @@
-//! CSS selectors (PLAN 4.12.1, 4.12.2). Owner: rust-extract.
+//! CSS selectors.
 //!
-//! Only CSS runs in v1 (`XPath` is removed, see DECISIONS D-82). A field
+//! Only CSS runs in v1 (`XPath` is not supported). A field
 //! selector is accepted only if a strict grammar parses all of it (an allow
 //! list, not a deny list). Anything else is a schema error. The text handed to
 //! scraper is the canonical form written from the parsed value, never the
@@ -24,7 +24,7 @@
 //!
 //! The `::attr(name)` suffix is recognised only at the very end.
 //!
-//! Time (D-87): matching tests one element at a time in document order and
+//! Time: matching tests one element at a time in document order and
 //! checks the extraction [`Budget`] between tests. The grammar caps the work of
 //! one test: identical simple selectors in a compound are kept once, at most
 //! [`MAX_COMPOUND_SIMPLES`] distinct ones per compound, [`MAX_SIMPLES`] per
@@ -475,7 +475,7 @@ fn check_non_subject(c: &Complex) -> Result<(), Error> {
 /// `:first-of-type`, `:last-of-type`, `:nth-of-type` need a type name. Without
 /// one (`*:nth-of-type(2)`, bare `:last-of-type`) scraper evaluates every
 /// element against its sibling run, which was quadratic over distinct tag
-/// names (measured 0.43 s for 20,000 siblings).
+/// names (measured s for 20 000 siblings).
 fn check_of_type(c: &Complex) -> Result<(), Error> {
     for (_, compound) in &c.parts {
         let typed = matches!(compound.tag.as_deref(), Some(tag) if tag != "*");

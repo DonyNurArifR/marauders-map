@@ -1,5 +1,4 @@
-# owner: py-layer
-"""The `marauders` command line (PLAN 4.17, T5.1). Run in-process through `cli.main`."""
+"""The `marauders` command line. Run in-process through `cli.main`."""
 
 from __future__ import annotations
 
@@ -37,7 +36,7 @@ def server() -> Iterator[ServerHandle]:
 
 @pytest.fixture
 def local_config(monkeypatch: pytest.MonkeyPatch) -> None:
-    """`crawl`, `extract` and `main` take no SSRF or robots flags (PLAN 4.17.1).
+    """`crawl`, `extract` and `main` take no SSRF or robots flags.
 
     These tests point the server at loopback, so the CLI's Config is built
     with `ssrf="allow"` and `robots="ignore"`. Flags on `fetch` do the same.

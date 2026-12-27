@@ -38,7 +38,7 @@ ROUTES = {
 }
 
 if __name__ == "__main__":
-    config = Config(ssrf="allow", robots="ignore")
+    config = Config(ssrf="allow")
     with LocalSite(ROUTES) as site:
         result = fetch(site.base + "/p/1", config=config)
         data = extract(result, SCHEMA)

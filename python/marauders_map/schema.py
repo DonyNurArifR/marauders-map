@@ -1,4 +1,4 @@
-"""Extraction schemas (PLAN 4.12.4, 4.16).
+"""Extraction schemas.
 
 A `Schema` is validated by the Rust core when it is created, so an invalid
 schema fails at load time with `SchemaError`, never later during extraction.
@@ -20,7 +20,7 @@ _NATIVE_SCHEMA = _native.Schema
 class Schema:
     """A validated extraction schema. Create one with `Schema.load`.
 
-    `name` keys the signature store (PLAN 4.14). Instances are immutable.
+    `name` keys the signature store. Instances are immutable.
     """
 
     __slots__ = ("_native",)

@@ -1,5 +1,4 @@
-# owner: py-layer
-"""Public API and types (T2.8): result fields, stop values, Config checks."""
+"""Public API and types: result fields, stop values, Config checks."""
 
 from __future__ import annotations
 
@@ -111,7 +110,7 @@ def test_config_rejects_unknown_names() -> None:
 
 
 def test_cache_option_is_a_bool() -> None:
-    # `cache=True` attaches the in-memory store (T4.8); the fetch tests use it.
+    # `cache=True` attaches the in-memory store; the fetch tests use it.
     assert Config(cache=True).cache is True
     with pytest.raises(ConfigError):
         Config(cache="yes")  # type: ignore[arg-type]

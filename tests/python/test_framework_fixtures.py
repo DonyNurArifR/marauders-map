@@ -1,5 +1,4 @@
-# owner: qa
-"""Framework fixtures: fetch each synthetic page and extract the shared product schema (T3.7).
+"""Framework fixtures: fetch each synthetic page and extract the shared product schema.
 
 Each fixture folder has an `expected.json` with the classification (`kind`,
 `plan`) and the extraction (`extract`). `{base}` in an expected URL stands for
@@ -36,7 +35,7 @@ FRAMEWORK_FIXTURES = (
 PLAN_KINDS = {"UseHttp": "use_http", "NeedsBrowser": "needs_browser"}
 ERRORS = {"ExtractionError": ExtractionError}
 
-# Embedded JSON fixtures and the schema that reads each one with json_path (T3.7, fix round 1).
+# Embedded JSON fixtures and the schema that reads each one with json_path (fix round 1).
 EMBEDDED_FIXTURES = (
     ("nextjs_pages", "product_nextjs.yaml"),
     ("nuxt", "product_nuxt.yaml"),

@@ -1,4 +1,4 @@
-//! Measured signals (PLAN 4.6.1). Computed once per body. Owner: rust-extract.
+//! Measured signals. Computed once per body.
 //!
 //! The DOM is walked iteratively (ego-tree's `traverse` and `children`), so
 //! deep nesting does not recurse. Nothing here panics on hostile input.
@@ -9,10 +9,10 @@ use crate::dom::parse_bounded;
 
 use crate::types::{ResponseParts, Signals};
 
-/// Element ids and tag names that mark a client-side mount point (4.6.1).
+/// Element ids and tag names that mark a client-side mount point.
 const MOUNT_IDS: &[&str] = &["root", "app", "__next", "__nuxt", "svelte"];
 
-/// Elements whose text is not visible (4.6.1).
+/// Elements whose text is not visible.
 fn is_hidden_text_element(name: &str) -> bool {
     matches!(name, "script" | "style" | "noscript" | "template")
 }
@@ -46,7 +46,7 @@ pub fn measure(parts: &ResponseParts) -> Signals {
             }
             Node::Element(_) => {
                 if let Some(el) = ElementRef::wrap(node) {
-                    // A template's content is inert (4.7): skip the subtree.
+                    // A template's content is inert: skip the subtree.
                     if el.value().name() == "template" {
                         continue;
                     }
@@ -79,7 +79,7 @@ pub fn measure(parts: &ResponseParts) -> Signals {
 }
 
 /// Signals for a body that breached a parse limit (fix round 1). Only
-/// `dom_nodes` is set, to `usize::MAX`, so the fetch step (4.5 step 8) returns
+/// `dom_nodes` is set, to `usize::MAX`, so the fetch step returns
 /// `Error::Extraction`.
 fn over_limit_signals() -> Signals {
     Signals {
@@ -218,7 +218,7 @@ fn is_empty_element(el: &ElementRef<'_>) -> bool {
     })
 }
 
-/// `__NEXT_DATA__` text parses as JSON with a `props` key (4.6.1).
+/// `__NEXT_DATA__` text parses as JSON with a `props` key.
 fn next_data_has_props(text: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(text).is_ok_and(|v| v.get("props").is_some())
 }

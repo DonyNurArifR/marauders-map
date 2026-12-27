@@ -1,5 +1,4 @@
-# owner: qa
-"""Spawns `python -m tests.server` (PLAN 9.5) for the Python tests."""
+"""Spawns `python -m tests.server` for the Python tests."""
 
 from __future__ import annotations
 

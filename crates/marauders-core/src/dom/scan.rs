@@ -1,4 +1,4 @@
-//! Attribute counting ahead of the tokenizer (PLAN 4.5 step 8). Owner: rust-extract.
+//! Attribute counting ahead of the tokenizer.
 //!
 //! html5ever compares each new attribute name with every earlier one of the same
 //! tag, so a tag with many attributes costs quadratic time inside the tokenizer,

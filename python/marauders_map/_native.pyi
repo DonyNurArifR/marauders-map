@@ -2,7 +2,7 @@
 
 The functions take and return plain values only. `marauders_map.api` and
 `marauders_map.types` build the public types from them. Option dicts use the
-`Config` field names of PLAN 4.4.1, with durations in float seconds.
+`Config` field names, with durations in float seconds.
 """
 
 from collections.abc import Sequence
@@ -49,7 +49,7 @@ def plan(
     ...
 
 def extract_links(html: str, url: str, follow_nofollow: bool) -> list[str]:
-    """Return the URLs a crawl would follow from `html` (PLAN 4.10.2)."""
+    """Return the URLs a crawl would follow from `html`."""
     ...
 
 class HostTurn:
@@ -59,7 +59,7 @@ class HostTurn:
     def release(self) -> None: ...
 
 class Guard:
-    """SSRF and robots rules for one browser run (PLAN 4.11).
+    """SSRF and robots rules for one browser run.
 
     `check` and `admit` return a dict: `stop` (stop dict or None), `warnings`
     (list of str), `crawl_delay` (seconds or None) and `addresses` (the
@@ -74,9 +74,8 @@ class Guard:
     def admit(self, url: str) -> dict[str, Any]: ...
     def turn(self, url: str, crawl_delay: float | None) -> HostTurn: ...
 
-
 class Schema:
-    """A validated extraction schema (PLAN 4.12.4). Built by the static methods only.
+    """A validated extraction schema. Built by the static methods only.
 
     Raises SchemaError (from marauders_map.errors) for an invalid schema.
     """
@@ -88,7 +87,7 @@ class Schema:
 
     @staticmethod
     def from_file(path: str) -> Schema:
-        """Read and validate a .json, .yaml or .yml schema file (at most 256 KiB)."""
+        """Read and validate a.json,.yaml or.yml schema file (at most 256 KiB)."""
         ...
 
     @property
@@ -122,7 +121,6 @@ def extract(
 def main_content(html: str) -> str:
     """Return the main content of `html` as plain text, with the GIL released."""
     ...
-
 
 class CrawlStream:
     """A running crawl in the native layer. `api.CrawlIterator` wraps it.

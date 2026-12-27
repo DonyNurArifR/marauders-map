@@ -1,4 +1,4 @@
-//! Embedded JSON payloads (PLAN 4.6.1, 4.12.1 step 1). Owner: rust-extract.
+//! Embedded JSON payloads.
 //!
 //! Three sources are read: the `__NEXT_DATA__` script (Next.js), the
 //! `window.__NUXT__` assignment (Nuxt), and `SvelteKit` fetched-data scripts.
@@ -67,7 +67,7 @@ impl Embedded {
                     Err(message) => out.broken.push(message),
                 }
             } else if sveltekit {
-                // data-b64 bodies are base64 and are not decoded in v1 (PLAN 4.12).
+                // data-b64 bodies are base64 and are not decoded in v1.
                 if el.value().attr("data-b64").is_none() {
                     match sveltekit_document(&text) {
                         Ok(value) => out.docs.push(EmbeddedDoc {

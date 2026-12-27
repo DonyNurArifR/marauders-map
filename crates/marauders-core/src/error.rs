@@ -1,4 +1,4 @@
-//! Error model (PLAN 4.3).
+//! Error model.
 
 /// Failures of core operations. Stop outcomes are not errors; they are
 /// [`crate::FetchPlan::StopAndReport`] on an `Ok` result.

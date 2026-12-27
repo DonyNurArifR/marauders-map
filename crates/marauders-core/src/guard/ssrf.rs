@@ -1,4 +1,4 @@
-//! SSRF guard: refused address classes (PLAN 4.9.1) and resolution (4.9.2).
+//! SSRF guard: refused address classes and resolution.
 
 use std::net::{IpAddr, Ipv4Addr};
 
@@ -16,7 +16,7 @@ pub(crate) enum Verdict {
     Refused(IpAddr),
 }
 
-/// Checks the host of `url` (4.9.2). IP literals are checked directly; names
+/// Checks the host of `url`. IP literals are checked directly; names
 /// are resolved and every result must be allowed.
 ///
 /// # Errors
@@ -46,7 +46,7 @@ fn verdict_for(addrs: &[IpAddr]) -> Verdict {
     }
 }
 
-/// `true` if the address is in a refused class (4.9.1).
+/// `true` if the address is in a refused class.
 pub(crate) fn is_refused(addr: IpAddr) -> bool {
     match addr {
         IpAddr::V4(v4) => refused_v4(v4),
@@ -89,8 +89,8 @@ fn refused_v6(addr: std::net::Ipv6Addr) -> bool {
             (lo & 0xff) as u8,
         )
     };
-    // ::/96 (IPv4-compatible) and ::ffff:0:0/96 (IPv4-mapped). Refusing all of
-    // ::/96 is the conservative choice; ::/128 and ::1/128 fall
+    //::/96 (IPv4-compatible) and::ffff:0:0/96 (IPv4-mapped). Refusing all of
+    //::/96 is the conservative choice;::/128 and::1/128 fall
     // here too.
     if s[..5].iter().all(|&x| x == 0) && (s[5] == 0 || s[5] == 0xffff) {
         return refused_v4(embedded(s[6], s[7]));
@@ -103,7 +103,7 @@ fn refused_v6(addr: std::net::Ipv6Addr) -> bool {
     if s[0] == 0x2002 {
         return refused_v4(embedded(s[1], s[2]));
     }
-    // ::ffff:0:0:0/96 (SIIT translated form): IPv4 in the low 32 bits (fix round 1).
+    //::ffff:0:0:0/96 (SIIT translated form): IPv4 in the low 32 bits (fix round 1).
     if s[..4].iter().all(|&x| x == 0) && s[4] == 0xffff && s[5] == 0 {
         return refused_v4(embedded(s[6], s[7]));
     }

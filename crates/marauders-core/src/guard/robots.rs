@@ -1,4 +1,4 @@
-//! robots.txt fetch and rules (PLAN 4.8.1). Parsing and matching live in
+//! robots.txt fetch and rules. Parsing and matching live in
 //! `rfc9309`.
 
 use std::net::IpAddr;
@@ -13,12 +13,12 @@ use crate::error::Error;
 use crate::normalize::normalize;
 use crate::types::StopReason;
 
-/// Bytes of robots.txt read at most (4.8.1). RFC 9309 allows crawlers to stop
+/// Bytes of robots.txt read at most. RFC 9309 allows crawlers to stop
 /// at 500 KiB; the rest is ignored.
 pub(crate) const ROBOTS_MAX_BYTES: u64 = 500 * 1024;
-/// Redirects followed for robots.txt (4.8.1).
+/// Redirects followed for robots.txt.
 const MAX_REDIRECTS: u8 = 5;
-/// Wait before the single retry of an unavailable robots.txt (4.8.1).
+/// Wait before the single retry of an unavailable robots.txt.
 pub(crate) const ROBOTS_RETRY_DELAY: Duration = Duration::from_secs(5);
 const ROBOTS_ACCEPT: &str = "text/plain, */*;q=0.1";
 
@@ -116,7 +116,7 @@ enum Fetched {
 
 impl RunGuard {
     /// Fetches and parses robots.txt for the origin of `robots`, with one retry
-    /// for an unavailable file (4.8.1). Never fails: a file that stays
+    /// for an unavailable file. Never fails: a file that stays
     /// unavailable disallows the host for the run.
     pub(crate) async fn fetch_rules(&self, robots: Url) -> HostRules {
         let mut warnings = Vec::new();
@@ -146,7 +146,7 @@ impl RunGuard {
     }
 
     /// One fetch with its redirect hops. Each hop is normalized, validated and
-    /// pinned before it is sent (4.5 step 5, 4.9.3).
+    /// pinned before it is sent.
     async fn fetch_robots_once(&self, robots: &Url) -> Result<Fetched, Error> {
         let mut url = robots.clone();
         let mut redirects: u8 = 0;

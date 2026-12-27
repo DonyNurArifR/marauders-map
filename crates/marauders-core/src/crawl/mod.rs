@@ -1,4 +1,4 @@
-//! Crawl (PLAN 4.10, 4.21): the frontier loop on the shared runtime, per-host
+//! Crawl: the frontier loop on the shared runtime, per-host
 //! scheduling, and the stream of results. Link discovery, scope and sitemaps
 //! are in the submodules.
 
@@ -35,7 +35,7 @@ use crate::normalize::normalize;
 use crate::runtime;
 use crate::types::{CrawlError, FetchPlan, FetchResult, Link, LinkKind, StopReason};
 
-/// Items buffered between the crawl loop and the consumer (4.21).
+/// Items buffered between the crawl loop and the consumer.
 const CHANNEL_CAPACITY: usize = 64;
 /// URLs accepted in one [`CrawlStream::enqueue`] call.
 pub const MAX_ENQUEUE_URLS: usize = 1_000;
@@ -48,10 +48,10 @@ const MAX_IN_FLIGHT: usize = 32;
 /// How often a waiting frontier re-checks host spacing and Retry-After.
 const POLL: Duration = Duration::from_millis(5);
 
-/// One item of a crawl: a page result or a failure (4.10.5).
+/// One item of a crawl: a page result or a failure.
 pub type CrawlItem = Result<FetchResult, CrawlError>;
 
-/// Counts for a finished crawl (PLAN 4.10.6). Every item the stream yields is
+/// Counts for a finished crawl. Every item the stream yields is
 /// counted once: `pages_ok + pages_stopped + pages_skipped +
 /// pages_needs_browser + errors` equals the number of items.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -124,7 +124,7 @@ impl CrawlSummary {
     }
 }
 
-/// Hosts stopped in one run, with the reason (4.8.2, 4.10). Written by the
+/// Hosts stopped in one run, with the reason. Written by the
 /// fetch pipeline at the moment of the stop, while the host's slot is held.
 /// The first reason per host is kept.
 #[derive(Default)]
@@ -183,7 +183,7 @@ pub(crate) fn is_host_stop(reason: &StopReason) -> bool {
     )
 }
 
-/// A crawl in progress (PLAN 4.10). Iterate it for results, in completion
+/// A crawl in progress. Iterate it for results, in completion
 /// order. When it ends, [`summary`](Self::summary) is available. Dropping it
 /// cancels the crawl: no new request starts, and in-flight tasks are aborted.
 pub struct CrawlStream {
@@ -247,7 +247,7 @@ impl CrawlStream {
     }
 
     /// Ends `url`'s host for this run, as a stop seen by the crawl itself
-    /// would (4.10): the browser adapter reports a challenge, CAPTCHA, login
+    /// would: the browser adapter reports a challenge, CAPTCHA, login
     /// wall or rate limit it saw after rendering. Later requests to the host
     /// are refused with `reason` without being sent. A stop that applies to one
     /// path or chain (robots, redirect limit) changes nothing.
@@ -268,7 +268,7 @@ impl CrawlStream {
     }
 
     /// `true` if `url` is within `follow_scope` of the crawl's origin. The
-    /// links of a page whose final URL is not are never queued (4.10.3).
+    /// links of a page whose final URL is not are never queued.
     #[must_use]
     pub fn in_scope(&self, url: &Url) -> bool {
         self.anchor
@@ -276,7 +276,7 @@ impl CrawlStream {
             .is_some_and(|origin| in_scope(origin, url, self.scope))
     }
 
-    /// Offers URLs to the running crawl (PLAN 4.10.4). Each URL is parsed with
+    /// Offers URLs to the running crawl. Each URL is parsed with
     /// [`normalize`]; unparseable or over-long ones are skipped. The rest go
     /// through the frontier rules: scope, dedup, `max_depth` and `max_pages`.
     /// Robots, SSRF and host stops still apply when each URL is fetched.
@@ -448,7 +448,7 @@ impl Drop for CrawlStream {
     }
 }
 
-/// Crawls from `seeds` under `cfg` (PLAN 4.10). Validates the config and logs
+/// Crawls from `seeds` under `cfg`. Validates the config and logs
 /// the run's policy warnings once. Seeds are depth 0; the scope origin is the
 /// first seed.
 ///
@@ -512,7 +512,7 @@ const FORKED: &str = "crawl stream used in a forked child; start a new crawl";
 
 /// What the loop sends to the consumer.
 ///
-/// Idle protocol (PLAN 4.10.4). The loop sends `Idle` only when nothing is
+/// Idle protocol. The loop sends `Idle` only when nothing is
 /// queued or in flight, then waits for a command. The consumer sends `Resume`
 /// (it called `enqueue` since the last `Idle`) or `Finish` (it did not). So the
 /// loop cannot end while the consumer still holds an item: the consumer only
@@ -567,7 +567,7 @@ struct Done {
     links: Vec<Link>,
 }
 
-/// The crawl loop (PLAN 4.10.1, 4.21). Runs on the shared runtime.
+/// The crawl loop. Runs on the shared runtime.
 async fn run(shared: Shared, seeds: Vec<Url>, mut ports: Ports) -> CrawlSummary {
     let started = Instant::now();
     let mut summary = CrawlSummary::default();
@@ -649,7 +649,7 @@ async fn idle(ports: &mut Ports, frontier: &mut Frontier, until: Option<Instant>
 /// stopped host is refused at once, so it is always ready (fix round 2, C).
 /// Otherwise: fewer than `cap` requests of this crawl are in flight to the
 /// host, no dispatched request is still waiting for its spacing point, and the
-/// registry allows the host's next start (spacing and Retry-After, 4.22).
+/// registry allows the host's next start (spacing Retry-After).
 fn host_ready(
     url: &Url,
     in_flight: &HashMap<String, usize>,
@@ -829,7 +829,7 @@ fn release(in_flight: &mut HashMap<String, usize>, host: &str) {
     }
 }
 
-/// Reads `sitemap.xml` of the origin through the pipeline (4.8.2), under the
+/// Reads `sitemap.xml` of the origin through the pipeline, under the
 /// crawl time limit. Its URLs are offered to the frontier as depth 0; scope,
 /// `max_pages` and host stops apply as for any URL.
 async fn seed_from_sitemaps(
@@ -863,7 +863,7 @@ async fn seed_from_sitemaps(
         reading.await
     };
     // Candidates the sitemap reader dropped never reach the frontier, so their
-    // counts are added here (PLAN 4.8.2).
+    // counts are added here.
     summary.urls_dropped_by_scope += report.dropped_by_scope;
     summary.urls_dropped_by_limit += report.dropped_by_limit;
     for url in report.urls {
@@ -889,8 +889,8 @@ async fn process(
     }
 }
 
-/// Links of a page (4.10.2), only for a `UseHttp` page whose final URL is in
-/// scope (4.10.3). A page redirected out of scope yields no links. Frame links
+/// Links of a page, only for a `UseHttp` page whose final URL is in
+/// scope. A page redirected out of scope yields no links. Frame links
 /// are never followed.
 async fn links_of(guard: &RunGuard, origin: &Url, result: &FetchResult) -> Vec<Link> {
     if !matches!(result.plan, FetchPlan::UseHttp) {

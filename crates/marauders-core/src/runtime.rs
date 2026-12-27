@@ -1,4 +1,4 @@
-//! The one process-wide Tokio runtime (PLAN 4.21), created on first use.
+//! The one process-wide Tokio runtime, created on first use.
 
 use std::future::Future;
 use std::num::NonZeroUsize;
@@ -13,7 +13,7 @@ use crate::error::Error;
 static RUNTIME: OnceLock<Result<(u32, Runtime), String>> = OnceLock::new();
 
 /// Returns the shared runtime, creating it on the first call. Worker threads
-/// equal the CPU count, capped at 8 (4.21).
+/// equal the CPU count, capped at 8.
 ///
 /// # Errors
 /// [`Error::Internal`] if the runtime cannot be built.

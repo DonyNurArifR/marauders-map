@@ -1,13 +1,13 @@
-//! Body decoding (PLAN 4.4.2): charset from the `Content-Type` parameter,
+//! Body decoding: charset from the `Content-Type` parameter,
 //! then from `<meta>` in the first 1024 bytes, then UTF-8. Invalid bytes are
 //! replaced and reported.
 
 use encoding_rs::{Encoding, UTF_8, UTF_16BE, UTF_16LE};
 
-/// Warning when bytes were replaced with U+FFFD (4.4.2 step 4).
+/// Warning when bytes were replaced with U+FFFD.
 pub(crate) const LOSSY_WARNING: &str = "charset fell back to lossy UTF-8";
 
-/// Bytes searched for a `<meta>` charset (4.4.2 step 2).
+/// Bytes searched for a `<meta>` charset.
 const META_WINDOW: usize = 1024;
 
 /// Decoded text and any warnings it produced.

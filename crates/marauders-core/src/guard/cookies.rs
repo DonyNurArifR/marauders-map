@@ -1,4 +1,4 @@
-//! Cookie policy for the shared client (carried fix, T4.5).
+//! Cookie policy for the shared client (carried fix).
 //!
 //! reqwest's built-in jar has no public suffix list. A host under `evil.com`
 //! could set `Domain=com`, and the jar would then send that cookie to every
@@ -16,7 +16,7 @@ use crate::psl;
 
 /// Cookie store for the shared client. Wraps `cookie_store`, the store reqwest
 /// uses, constructed with the public suffix list, so the public suffix check
-/// runs on the domain that is stored (RFC 6265 section 5.3). Set-Cookie values
+/// runs on the domain that is stored. Set-Cookie values
 /// are parsed by that store only; a value that is not UTF-8 is dropped.
 pub(crate) struct PslCookieStore {
     store: RwLock<cookie_store::CookieStore>,

@@ -1,4 +1,4 @@
-//! What the browser adapter needs from the core (PLAN 4.11): the request guard
+//! What the browser adapter needs from the core: the request guard
 //! of one browser run, host turns, and link discovery on rendered HTML.
 //!
 //! The browser makes its own connections, so the SSRF and robots rules cannot
@@ -110,7 +110,7 @@ impl NativeGuard {
         &self.cfg.user_agent
     }
 
-    /// SSRF and robots check (4.9, 4.8.1). Returns a dict with `stop`,
+    /// SSRF and robots check. Returns a dict with `stop`,
     /// `warnings`, `crawl_delay` (seconds or None) and `addresses`.
     fn check<'py>(&self, py: Python<'py>, url: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyDict>> {
         self.decide(py, url, true)
@@ -121,7 +121,7 @@ impl NativeGuard {
         self.decide(py, url, false)
     }
 
-    /// Waits for the host's turn in the process-wide registry (4.21). The turn
+    /// Waits for the host's turn in the process-wide registry. The turn
     /// holds a host slot until `release`.
     fn turn(
         &self,
@@ -165,7 +165,7 @@ impl NativeTurn {
     }
 }
 
-/// The URLs a crawl would follow from a rendered page (4.10.2): frames are
+/// The URLs a crawl would follow from a rendered page: frames are
 /// left out, as the core's crawl does.
 #[pyfunction]
 fn extract_links(

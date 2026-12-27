@@ -1,8 +1,8 @@
-//! Request guard (PLAN 4.5 steps 3 and 4, 4.8.1, 4.9).
+//! Request guard (steps 3 4).
 //!
 //! [`RunGuard`] holds the run's config, resolver, transport, and robots cache.
 //! Call [`RunGuard::check`] immediately before each request: it validates the
-//! host, consults robots, and writes the pin for the host (4.9.3).
+//! host, consults robots, and writes the pin for the host.
 
 mod cookies;
 pub mod pinning;
@@ -29,7 +29,7 @@ pub use pinning::{
 };
 
 /// Warning on every result when an HTTP or HTTPS proxy is set and the guard is
-/// on: the proxy connects, so the address cannot be pinned (4.9.4).
+/// on: the proxy connects, so the address cannot be pinned.
 pub const PROXY_PINNING_WARNING: &str = "ssrf pinning unavailable with proxy";
 
 /// Result of guarding one URL. Warnings come with the decision, not as errors.
@@ -39,18 +39,18 @@ pub struct Decision {
     pub stop: Option<StopReason>,
     /// Policy warnings and robots warnings that apply to this URL's host.
     pub warnings: Vec<String>,
-    /// The host's Crawl-delay, capped at 60 s (4.8.1). `None` if none applies.
+    /// The host's Crawl-delay, capped at 60 s. `None` if none applies.
     pub crawl_delay: Option<Duration>,
 }
 
 /// The delay between requests to a host: the configured per-host delay, raised
-/// to the host's Crawl-delay when that is longer (4.8.1). Never lower.
+/// to the host's Crawl-delay when that is longer. Never lower.
 #[must_use]
 pub fn effective_delay(per_host_delay: Duration, crawl_delay: Option<Duration>) -> Duration {
     crawl_delay.map_or(per_host_delay, |c| c.max(per_host_delay))
 }
 
-/// SSRF and robots check for one URL (4.2: "4.9 and 4.8.1"), with the system
+/// SSRF and robots check for one URL, with the system
 /// resolver and the reqwest transport.
 ///
 /// This is blocking. It builds a client and a fresh robots cache per call, so
@@ -153,7 +153,7 @@ impl RunGuard {
     }
 
     /// Guards one URL right before it is sent. Steps: policy warnings, SSRF
-    /// check (4.9.2), robots (4.8.1), then the pin for the host (4.9.3).
+    /// check, robots, then the pin for the host.
     ///
     /// Needs a Tokio runtime with time and blocking-pool support (the
     /// `runtime` module provides one).
@@ -218,7 +218,7 @@ impl RunGuard {
         Ok((passed, addrs))
     }
 
-    /// The SSRF check alone (4.9.2), without robots: for a connection whose
+    /// The SSRF check alone, without robots: for a connection whose
     /// path is not visible (a TLS tunnel). The robots check for the URLs sent
     /// through it is the caller's job.
     ///
@@ -241,7 +241,7 @@ impl RunGuard {
         })
     }
 
-    /// SSRF check (4.9.2). With `ssrf = allow` nothing is resolved. The lookup
+    /// SSRF check. With `ssrf = allow` nothing is resolved. The lookup
     /// runs on the blocking pool and is bounded by `connect_timeout`.
     pub(crate) async fn admit(&self, url: &Url) -> Result<Admission, Error> {
         if self.cfg.ssrf == SsrfMode::Allow {
@@ -269,8 +269,8 @@ impl RunGuard {
         })
     }
 
-    /// Writes the pin for a domain host (4.9.3). Skipped for IP literals, with
-    /// no addresses (`ssrf = allow`), and with an HTTP or HTTPS proxy (4.9.4).
+    /// Writes the pin for a domain host. Skipped for IP literals, with
+    /// no addresses (`ssrf = allow`), and with an HTTP or HTTPS proxy.
     pub(crate) fn pin_for(&self, url: &Url, addrs: &[IpAddr]) {
         if addrs.is_empty() || !pinning::proxy_pins(&self.cfg) {
             return;

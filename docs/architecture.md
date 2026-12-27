@@ -1,8 +1,7 @@
 # Architecture
 
 This document describes how marauders-map is built: its layers, the fetch
-pipeline, the contracts between them, and where the built code differs from
-the original design. The user-facing guide is the [README](../README.md).
+pipeline, the contracts between them, and the behaviour notes at the end. The user-facing guide is the [README](../README.md).
 
 ## Layers
 
@@ -26,8 +25,8 @@ The dependency direction is strict:
 - `marauders-py` and `marauders-ffi` depend on `marauders-core`.
 - `python/` reaches the native module only through `marauders_map._native`.
 
-The Rust core is published for other bindings to use. Only Python is bound in
-this release. The C ABI is built and tested, but has no binding in any language.
+The Rust core is built in this repository so other bindings can use it later. Only
+Python is bound in this release, and no crate is published. The C ABI is built and tested, but has no binding in any language.
 
 ## Core data model
 
@@ -97,8 +96,9 @@ and it accepts `http`, `https` or `socks5` URLs.
 `fetch` (`crates/marauders-core/src/fetch.rs`) runs these steps for each request:
 
 1. Normalize the URL. Reject schemes other than http and https.
-2. On a cache hit, run the robots check and then classify the stored body again.
-   A hit makes no outbound connection.
+2. On a cache hit, run the SSRF and robots checks, then classify the stored body
+   again. The robots check fetches `robots.txt` again, because that cache lasts only for
+   one call. No page request is made.
 3. SSRF check. A refused address returns `SsrfBlocked`.
 4. Robots check, once per host per run. A disallow returns `RobotsDisallowed`.
 5. Send a GET to the pinned address, retrying as described in [Retries](#retries).
@@ -156,7 +156,9 @@ The first matching rule wins.
 | 12 | Anything else | `Unknown` | `UseHttp` |
 
 Rules 4 and 4b see the response after retries. Other 4xx statuses, such as 404,
-are returned as data with their kind and are not stops.
+are returned as data with their kind and are not stops. Status 401 on a page request is
+checked before the table: it is a `login_wall` stop, and its kind is `Unknown`, because
+rule 5 needs a 200 response.
 
 Rule 11 sends very short pages to the browser. A page that is still short after
 rendering is kept as `Unknown` with a warning. Rules 7 and 11 do not apply to a
@@ -209,8 +211,9 @@ Refused address classes (the listed ranges, plus some extra ones):
   `192.0.0/24`, `192.168/16`, `198.18/15`, multicast, reserved and broadcast.
 - IPv6: unspecified, loopback, IPv4-mapped (checked as IPv4), `fc00::/7`,
   `fe80::/10`, multicast, `2001:db8::/32`, and the NAT64 and 6to4 prefixes
-  (checked against the embedded IPv4 address). Cloud metadata addresses
-  (`169.254.169.254`, `fd00:ec2::254`) are named explicitly.
+  (checked against the embedded IPv4 address). Cloud metadata addresses such as
+  `169.254.169.254` (in `169.254.0.0/16`) and `fd00:ec2::254` (in `fc00::/7`) are
+  refused by those ranges.
 
 Resolution: an IP literal is checked directly. A name is resolved, and the
 request is refused if any address is in a refused class. A resolution failure is
@@ -354,7 +357,8 @@ response cache.
 - `check_request(url, config)` returns a `StopReason` or `None`. It never raises for a refusal.
 - `extract(result_or_html, schema, *, url=None, config=None)` and
   `main_content(result_or_html, *, url=None)` raise `ExtractionError` when the
-  result has no body. They never return partial data.
+  plan is not `use_http`: a stop, a skip, or a `needs_browser` result, which keeps its
+  body but is not extracted. They never return partial data.
 - `crawl(seeds, config, *, browser=False)` returns a `CrawlIterator`. It can be
   used in a `with` block; its `summary` is set once the iterator is exhausted.
 - Results (`FetchResult`, `Extracted`, `CrawlSummary`) are frozen dataclasses. Errors
@@ -371,8 +375,8 @@ response cache.
 Exit codes: 0 when every requested URL gave a usable result; 1 for an error or a
 `server_error` stop; 2 for a usage error or a refused `--out`; 3 when a site
 stopped a request and nothing failed; 130 on Ctrl-C. When several apply, 2 wins,
-then 1, then 3, then 0. Ranges that the design left open are documented in the
-[README](../README.md#command-line).
+then 1, then 3, then 0. The [command line section](../README.md#command-line) of the README gives the
+exit code of each stop reason.
 
 ## Logging and observability
 
@@ -385,17 +389,16 @@ then 1, then 3, then 0. Ranges that the design left open are documented in the
 
 ## C ABI
 
-`crates/marauders-ffi` exposes fetch and extraction to C. It is not published to
-crates.io.
+`crates/marauders-ffi` exposes fetch and extraction to C. It is not published.
 
-- Opaque handles: a configuration, a result and an extraction result. Each
-  handle has one free function, and freeing NULL is safe.
+- Opaque handles: a configuration, a result and an extraction result. Each handle has one free function, which returns nothing. Freeing NULL is safe.
 - Every function returns an error code (`MM_OK` is 0). Results come back through
   out-parameters. Input strings are UTF-8, NUL-terminated and copied before the call returns.
 - A panic inside the library is caught and returned as `MM_ERR_PANIC`.
 - The header is generated by cbindgen and committed. A test fails when the
   committed header is out of date. The header has `MM_ABI_VERSION`, currently 1.
-- `mm_last_error` is per thread. A handle is used by one thread at a time.
+- `mm_last_error` returns a string that is per thread and valid until the next call on
+that thread. A handle is used by one thread at a time.
 - A process that forks after its first fetch gets `MM_ERR_INTERNAL`.
 - Crawling, browser rendering, the response cache and YAML schemas are not in the C ABI yet.
 
@@ -403,7 +406,7 @@ crates.io.
 
 The Python package and the `marauders-core` crate share one version, from the
 workspace `Cargo.toml`. Before 1.0, breaking changes come with a minor version
-bump and an entry in the changelog. Schema files have no version field in this release.
+bump. There is no changelog yet, and nothing is published to PyPI or crates.io. Schema files have no version field in this release.
 
 ## Runtime and concurrency
 
@@ -416,8 +419,9 @@ bump and an entry in the changelog. Schema files have no version field in this r
 - Per-host limits and crawl-delay live in one in-memory registry, keyed by scheme,
   host and port. `fetch` and `crawl` share it, so repeated `fetch` calls to one
   host are spaced out.
-- Browser rendering runs on Python worker threads, one per `browser_pages`, using
-  Playwright's sync API.
+- Each browser session runs headless Chromium through Playwright's sync API on its own
+  thread, rendering one URL at a time. `browser_pages` caps how many pages render at once
+  in the process.
 
 ## Retries
 
@@ -431,32 +435,30 @@ bump and an entry in the changelog. Schema files have no version field in this r
 - A 429 is never retried. The library does not press a rate-limited site.
 - The robots fetch has its own single retry.
 
-## Differences from the design
+## Behaviour notes
 
-The design this library was built from is more detailed than the code. These are
-the places where the code differs, or where a choice was made that the design
-did not settle.
+These are the places where behaviour differs from what the API or a reader might
+expect.
 
-| Area | Design said | Built |
-|---|---|---|
-| Support tier 2 result | `NeedsBrowser` with no body | The plan is `needs_browser` and the HTTP body is kept. Check `plan.kind`, not `body`. |
-| Support tier 4 result | `LoginRequired` or `Forbidden` | The stop reasons are `login_wall` and `forbidden`. `LoginRequired` is the site kind. |
-| Robots parser | An existing crate, or an in-house subset as fallback | In-house, bounded, and fail-closed on large files. |
-| XPath | Supported through an XPath crate | Not supported. `xpath` keys are rejected at load time. |
-| Selector attributes | Not specified | `::attr(name)` suffix on a CSS selector. |
-| Selector cost | Predicted from page shape | Measured with a 2-second time budget per extraction. |
-| Signatures in Python | Learned on every primary match | Learned only with `Config(signatures=True)`. The CLI `extract` turns this on. |
-| Stop kind in exit codes | Not listed for `ssrf_blocked` and `redirect_limit` | Both exit 3. |
-| Crawl summary keys | Snake case | `pages_stopped` keys are PascalCase, such as `RobotsDisallowed`. |
-| `follow_scope` values | `SameHost`, `SameDomain`, `Any` | `same_host`, `same_domain`, `any` in Python; `same-host`, `same-domain`, `any` in the CLI. |
-| Crawl enqueue channel | Bounded | Results are a bounded channel of 64; enqueue commands use an unbounded channel. |
-| Browser SSRF checks | Before navigation and on the final URL | Through a loopback proxy and per-request interception of every request and redirect hop. |
-| Browser sandbox | Not specified | On by default. Opt-out only through `MARAUDERS_BROWSER_NO_SANDBOX=1`. |
-| Disk cache | Used by the Python cache | Implemented in the core; Python uses the memory store only. |
-| Cache key | Method, URL, accept, user agent | Also `max_body_bytes`, `max_dom_nodes`, `cookies` and `proxy`. |
-| Cache stores | Plain successful results with a body and no cookies | Also limited to 2xx results that were not redirected. |
-| Python versions | 3.10 to 3.13 tested | CI runs 3.10 and 3.13. 3.11 and 3.12 are declared but not run in CI. |
-| Platforms | Linux x86_64 and arm64, musl, macOS x86_64 and arm64, Windows | Linux x86_64 and arm64 and Windows run in CI. macOS is tested locally only. Musl is not tested. |
-| CLI | `--no-robots` and `--ssrf-allow` on `fetch` only | Same; `crawl`, `extract` and `main` have no such flags. |
-| CLI crawl JSON | `--jsonl` and `--csv` | Also `--json`, which prints one object with `items` and `summary`. |
-| CLI `--version` | Not specified | Added. Prints the same text as `marauders version`. |
+| Topic | Behaviour |
+|---|---|
+| Tier 2 result | Without `browser=True`, the plan is `needs_browser` and the HTTP body is kept. Check `plan.kind`, not `body`. |
+| Tier 4 result | A 403 is a `forbidden` stop. A 401 is a `login_wall` stop with page kind `Unknown`. A login page served with status 200 has kind `LoginRequired`. |
+| Robots parser | In-house and bounded. A file with more than 1000 allow or disallow lines, or a pattern longer than 512 bytes, disallows the host. |
+| XPath | Not supported. `xpath` keys are rejected at schema load. |
+| Selector attributes | Written as a `::attr(name)` suffix on a CSS selector. |
+| Selector limits | Matching has a 2-second time budget per extraction. |
+| Signature learning (Python) | Off unless `Config(signatures=True)`. The CLI `extract` turns it on. |
+| Exit codes | The `ssrf_blocked` and `redirect_limit` stops exit 3. |
+| Crawl summary keys | `pages_stopped` keys are PascalCase, such as `RobotsDisallowed`. |
+| `follow_scope` values | `same_host`, `same_domain` and `any` in Python; `same-host`, `same-domain` and `any` in the CLI. |
+| Crawl channels | Results pass through a bounded channel of 64. Enqueue commands use an unbounded channel. |
+| Browser SSRF checks | Every browser connection goes through a loopback proxy, and every request and redirect hop is checked. |
+| Browser sandbox | On by default. Off only with `MARAUDERS_BROWSER_NO_SANDBOX=1`, which adds a warning to every result. |
+| Disk cache | Implemented in the Rust core. Python uses the memory store only. |
+| Cache key | Method, normalized URL, `accept`, `user_agent`, `max_body_bytes`, `max_dom_nodes`, `cookies` and `proxy`. |
+| Cache stores | Only 2xx results that were not redirected, with a body and no `Set-Cookie` header. |
+| Python versions | CI runs 3.10 and 3.13. 3.11 and 3.12 are declared but not run in CI. |
+| Platforms | CI runs Linux x86_64 and arm64 and Windows. macOS is tested locally only. Musl is not tested. |
+| CLI crawl JSON | `--json` prints one object with `items` and `summary`, in addition to `--jsonl` and `--csv`. |
+| CLI `--version` | Prints the same text as `marauders version`. |

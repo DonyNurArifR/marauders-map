@@ -1,4 +1,4 @@
-//! Link discovery (PLAN 4.10.2). Pure: no network, no I/O.
+//! Link discovery. Pure: no network, no I/O.
 
 use std::collections::HashSet;
 
@@ -15,7 +15,7 @@ pub const MAX_LINKS_PER_PAGE: usize = 5_000;
 /// Longest URL, in bytes, that is read from a page or a sitemap.
 pub const MAX_URL_LEN: usize = 2_048;
 
-/// Finds the links of one page (PLAN 4.10.2).
+/// Finds the links of one page.
 ///
 /// Candidates: `a[href]`, `area[href]`, `link[rel=next|prev]` and
 /// `iframe[src]`. Frames are returned with [`LinkKind::Frame`] and are never
@@ -71,7 +71,7 @@ fn base_url(doc: &Html, page_url: &Url) -> Url {
         .unwrap_or_else(|| page_url.clone())
 }
 
-/// One candidate element as a link, or `None` when it is skipped (4.10.2).
+/// One candidate element as a link, or `None` when it is skipped.
 fn candidate_link(element: &ElementRef<'_>, base: &Url, follow_nofollow: bool) -> Option<Link> {
     let value = element.value();
     let name = value.name();

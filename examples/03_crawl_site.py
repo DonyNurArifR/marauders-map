@@ -20,7 +20,7 @@ ROUTES = {
 if __name__ == "__main__":
     with LocalSite(ROUTES) as site:
         # per_host_delay=0 keeps the local demo fast; the default is 1 second per request.
-        config = Config(ssrf="allow", robots="ignore", per_host_delay=0.0, max_depth=3)
+        config = Config(ssrf="allow", per_host_delay=0.0, max_depth=3)
         urls: list[str] = []
         with crawl([site.base + "/"], config=config) as pages:
             for item in pages:

@@ -25,16 +25,20 @@ not try to get around the refusal.
 |---|---|---|---|
 | 1 | Static or server-rendered HTML | A blog, a PHP catalogue, a WordPress article | Extracted without a browser |
 | 1 | Public JSON data in HTML | Next.js `__NEXT_DATA__`, Nuxt `__NUXT__`, SvelteKit data script | Extracted from the embedded JSON |
-| 2 | Client-rendered SPA | A React or Vue app whose HTML is an empty mount point | Needs `browser=True` and the `browser` extra. Without them the result is `NeedsBrowser` with no body |
+| 2 | Client-rendered SPA | A React or Vue app whose HTML is an empty mount point | Needs `browser=True` and the `browser` extra. Without them the result is `NeedsBrowser` with no body [^1] |
 | 3 | Bot challenge, CAPTCHA, rate-limit wall | An interstitial challenge page, a CAPTCHA widget | Detected; returns a stop with reason; body is not returned |
 | 4 | Login-gated, paid, or terms-prohibited content | An account dashboard | Out of scope; returns `LoginRequired` or `Forbidden` |
 
-How the table reads in the Python API:
+### Notes on the table
 
 - Tier 2 without `browser=True`: `result.plan.kind` is `"needs_browser"`. The HTTP
   body is kept on the result, so test `plan.kind` rather than `body is None`.
-- Tier 4: the stop reason is `plan.reason == "login_wall"` or `"forbidden"`.
-  `LoginRequired` is the page kind (`result.kind`).
+- Tier 4: a 403 gives the stop reason `forbidden`. A 401 gives the stop reason
+  `login_wall`, and its page kind is `Unknown`, because the classification rules
+  need a 200 response. A login page served with status 200 has the page kind
+  `LoginRequired` and the stop reason `login_wall`.
+
+[^1]: See [Notes on the table](#notes-on-the-table).
 
 ## Non-goals
 
@@ -48,7 +52,7 @@ How the table reads in the Python API:
 - JavaScript-heavy crawling without a browser (crawl discovers links from HTML only)
 - Async Python API (sync in v1)
 - Persistent crawl state across processes (resume is v2)
-- Form submission, POST and any other non-GET request (GET only)
+- Form submission, POST and any other non-GET request (GET only over HTTP; browser rendering also sends HEAD and OPTIONS)
 - Custom CA bundles or trust-store selection (bundled webpki roots only)
 
 ## Install
@@ -60,12 +64,12 @@ The native module is built with maturin during the install.
 ```sh
 git clone <repository URL>
 cd marauders-map
-uv venv --python 3.12 .venv          # or: python3 -m venv .venv
+python3 -m venv .venv
 source .venv/bin/activate            # Windows: .venv\Scripts\activate
-uv pip install -e ".[cli]"           # the Python library and the marauders command
+python -m pip install -e ".[cli]"   # the Python library and the marauders command
 ```
 
-Contributors install every extra with `uv pip install -e ".[dev,browser,cli]"`.
+Contributors install every extra with `python -m pip install -e ".[dev,browser,cli]"`.
 
 Optional extras:
 
@@ -124,9 +128,9 @@ print(data.missing_optional)  # optional fields that were not found
 - A field takes one selector: `css`, or `json_path` for embedded JSON. XPath is not supported.
 - Attribute values: put `::attr(name)` at the end of a CSS selector, for example
   `{"css": "img.hero::attr(src)", "type": "url"}`.
-- `extract` raises `RequiredFieldMissing` when a required field is not found, and
-  `ExtractionError` when the result has no body (for example a stop or a
-  `needs_browser` page).
+- `extract` raises `RequiredFieldMissing` when a required field is not found. It raises
+  `ExtractionError` when the plan is not `use_http`: a stop, a skip, or a `needs_browser`
+  page, which keeps its body but is not extracted.
 - `main_content(result)` returns the main text of the page.
 - Learned selectors are off by default. Pass `Config(signatures=True)` to keep
   them between runs, in the platform data directory or in `signature_dir`.
@@ -257,6 +261,10 @@ Exit codes:
 
 When several apply, 2 wins over 1, 1 over 3, and 3 over 0. Ctrl-C exits 130.
 
+A `skip`, a `needs_browser` result (without `--browser`), and an HTTP error status such
+as 404 are usable results, so they exit 0. `fetch` prints a note on stderr for
+`needs_browser`. `extract` and `main` exit 1 for a `needs_browser` page, because they need its body.
+
 Logging: `MARAUDERS_LOG=info` also prints the one-line crawl summary to stderr.
 The default is `warn`.
 
@@ -268,7 +276,7 @@ These are facts about the current release.
 
 - No CAPTCHA solving, fingerprint spoofing or anti-bot evasion.
 - No login handling, and no access to private or paid content.
-- GET requests only.
+- Plain HTTP requests are GET only. Browser rendering also sends `HEAD` and `OPTIONS` requests; other methods are refused.
 - JavaScript runs only with `browser=True` and the `browser` extra. Only Chromium is supported.
 - Schema selectors are a restricted subset of CSS, to keep hostile pages from
   stalling extraction. XPath is not supported.
@@ -325,8 +333,9 @@ mypy --strict python
 python scripts/check_docs.py
 ```
 
-- CI runs the same checks on Linux and Windows. Browser tests run on Linux, where a
-  missing browser is a failure. Elsewhere they are skipped with the reason shown.
+- CI runs the test matrix on Linux and Windows. The lint job (`cargo fmt`, `clippy`,
+  `cargo deny`, `ruff`, `mypy`, and the docs check) runs on Linux only. Browser tests run on
+  Linux, where a missing browser is a failure. Elsewhere they are skipped with the reason shown.
   `MARAUDERS_REQUIRE_BROWSER=1` makes a missing browser fail locally too.
 - The Python coverage gate is 90% on Linux.
 - `scripts/check_docs.py` checks that the tier table and the non-goals above match the
@@ -335,7 +344,7 @@ python scripts/check_docs.py
 
 ### C ABI
 
-`crates/marauders-ffi` exposes fetch and extraction to C. It is not published to crates.io.
+`crates/marauders-ffi` exposes fetch and extraction to C. It is not published.
 
 - Build: `cargo build -p marauders-ffi --release` writes a shared library and a static library to `target/release/`.
 - Header: [`crates/marauders-ffi/include/marauders.h`](crates/marauders-ffi/include/marauders.h),
@@ -346,8 +355,8 @@ python scripts/check_docs.py
   `mm_result_free`, `mm_extract_json`, `mm_extracted_json`, `mm_extracted_free`,
   `mm_last_error` and `mm_error_code`.
 - Every function that can fail returns an error code (`MM_OK` is 0). Results come
-  back through out-parameters. Each handle has one free function, and freeing NULL is safe.
-- A handle is used by one thread at a time. `mm_last_error` is per thread.
+  back through out-parameters. Each handle has one free function, which returns nothing, and freeing NULL is safe.
+- A handle is used by one thread at a time. `mm_last_error` returns a string that is per thread and stays valid until the next call on that thread.
 - A process forked after its first `mm_fetch` gets `MM_ERR_INTERNAL` from `mm_fetch`.
   Start a new process instead.
 - Not in the C ABI yet: crawling, browser rendering, the response cache, and YAML schemas.
@@ -355,7 +364,7 @@ python scripts/check_docs.py
 ## More documentation
 
 - [`docs/architecture.md`](docs/architecture.md): layers, the fetch pipeline, the
-  classification rules, and where the build differs from the original design.
+  classification rules, and the notes on behaviour.
 - [`docs/adr/`](docs/adr/): short decision records for the layers, the escalation to a
   browser, stop-and-report, and the synchronous API.
 

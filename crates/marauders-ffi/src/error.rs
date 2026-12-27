@@ -82,7 +82,7 @@ impl From<Error> for Failure {
     }
 }
 
-/// Keeps the field name from "field `name`: ..." and drops the detail after it.
+/// Keeps the field name from "field `name`:..." and drops the detail after it.
 fn sanitize_extraction(raw: &str) -> String {
     if let Some(rest) = raw.strip_prefix("field `")
         && let Some(end) = rest.find('`')

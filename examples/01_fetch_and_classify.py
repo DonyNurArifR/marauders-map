@@ -32,7 +32,7 @@ ROUTES = {
 
 if __name__ == "__main__":
     # ssrf="allow" only because this server is on loopback; keep the default in real use.
-    config = Config(ssrf="allow", robots="ignore")
+    config = Config(ssrf="allow")
     with LocalSite(ROUTES) as site:
         for path in ("/article", "/data", "/app"):
             result = fetch(site.base + path, config=config)

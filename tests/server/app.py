@@ -1,5 +1,4 @@
-# owner: qa
-"""Loopback HTTP server that serves the synthetic fixtures (PLAN 9.3, 9.5).
+"""Loopback HTTP server that serves the synthetic fixtures.
 
 Stdlib only, Python 3.9 or newer. The server binds 127.0.0.1 and nothing else.
 Each test should start its own server, so counters and robots content never

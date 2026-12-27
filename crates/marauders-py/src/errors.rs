@@ -1,4 +1,4 @@
-//! Maps core [`Error`] values to the Python exception classes of PLAN 4.16.
+//! Maps core [`Error`] values to the Python exception classes.
 //!
 //! The classes live in `marauders_map.errors` (pure Python), so the native
 //! module never defines its own exception types.
@@ -35,7 +35,7 @@ pub(crate) fn class_and_message(err: &Error) -> (&'static str, String) {
 }
 
 /// Converts a schema error from core into `SchemaError`. Core reports schema
-/// problems as `Error::Config("schema: ...")`; the text names schema keys and
+/// problems as `Error::Config("schema:...")`; the text names schema keys and
 /// field names only, never page content.
 pub(crate) fn schema_to_py(py: Python<'_>, err: &Error) -> PyErr {
     let message = match err {
@@ -66,7 +66,7 @@ pub(crate) fn extraction_to_py(py: Python<'_>, err: &Error) -> PyErr {
     }
 }
 
-/// Keeps the field name from "field `name`: ..." and drops the detail after it.
+/// Keeps the field name from "field `name`:..." and drops the detail after it.
 fn sanitize_extraction(raw: &str) -> String {
     if let Some(rest) = raw.strip_prefix("field `")
         && let Some(end) = rest.find('`')

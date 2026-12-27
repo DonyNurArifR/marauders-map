@@ -26,7 +26,7 @@ fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
-/// Fetches one URL. `options` holds `Config` field names (4.4.1).
+/// Fetches one URL. `options` holds `Config` field names.
 #[pyfunction]
 fn fetch<'py>(
     py: Python<'py>,
@@ -43,7 +43,7 @@ fn fetch<'py>(
     convert::fetch_result_dict(py, &result)
 }
 
-/// Returns the stop for `url`, or `None` when it may be requested (4.9, 4.8.1).
+/// Returns the stop for `url`, or `None` when it may be requested.
 #[pyfunction]
 fn check_request<'py>(
     py: Python<'py>,
@@ -80,7 +80,7 @@ fn classify(
 
 /// Returns the plan for a response body as a dict (see `_native.pyi`). The GIL
 /// is released while the body is parsed. `rendered` marks a body the browser
-/// rendered, which is never sent back to the browser (G67).
+/// rendered, which is never sent back to the browser.
 #[pyfunction]
 #[pyo3(signature = (final_url, status, headers, body, rendered = false))]
 fn plan<'py>(
