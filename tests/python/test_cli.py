@@ -233,6 +233,21 @@ def test_version_prints_package_version(capsys: pytest.CaptureFixture[str]) -> N
     assert out.strip() == __version__
 
 
+def test_version_flag_matches_version_command(capsys: pytest.CaptureFixture[str]) -> None:
+    code_cmd, out_cmd, _ = run(["version"], capsys)
+    code_flag, out_flag, err_flag = run(["--version"], capsys)
+    assert code_flag == 0 == code_cmd
+    assert out_flag == out_cmd == f"{__version__}\n"
+    assert err_flag == ""
+
+
+def test_version_flag_is_eager(capsys: pytest.CaptureFixture[str]) -> None:
+    # The flag prints and exits before the command after it runs.
+    code, out, _ = run(["--version", "doctor"], capsys)
+    assert code == 0
+    assert out.strip() == __version__
+
+
 def test_ctrl_c_exits_130(
     server: ServerHandle, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

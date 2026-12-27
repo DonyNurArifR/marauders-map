@@ -1,42 +1,85 @@
 # marauders-map
 
-A Python web scraping library with a Rust core. It fetches public web pages, classifies them, and stops with a clear reason when a site refuses or challenges access.
+A Python library for collecting public web pages, with a Rust core. It fetches
+pages, works out which method each one needs, extracts fields, and crawls within
+a site. When a site refuses or challenges access, it stops and says why. It does
+not try to get around the refusal.
 
-**Status: early development.** Not on PyPI yet, and the API may change.
+**Status: pre-release.** The package is not on PyPI yet. Install it from source
+(see [Install](#install)). The API may still change before 1.0.
 
-## What it does
+## Contents
 
-- Uses the cheapest method that works: plain HTTP first.
-- Respects `robots.txt` by default, and limits concurrency and request rate per host.
-- Blocks requests to private, loopback and metadata addresses by default (SSRF protection).
-- Detects bot challenges, CAPTCHAs, login walls and rate limits. It reports them and does **not** try to get around them.
+- [Support tiers](#support-tiers)
+- [Non-goals](#non-goals)
+- [Install](#install)
+- [Quickstart](#quickstart)
+- [Command line](#command-line)
+- [Limits](#limits)
+- [Development](#development)
+- [More documentation](#more-documentation)
 
-## What works today
+## Support tiers
 
-| Feature | Rust core | Python |
-|---|---|---|
-| Fetch, redirects, retries, size and time limits | yes | yes |
-| Page classification and stop reasons | yes | yes |
-| `robots.txt` and SSRF checks | yes | yes |
-| Field extraction (CSS, embedded JSON) | yes | yes |
-| Crawling (scope, depth and page limits, sitemaps) | yes | yes |
-| Response cache (in memory, per process) | yes | yes |
-| Browser rendering (headless Chromium, optional) | – | yes |
-| Command line tool (`marauders`, `cli` extra) | – | yes |
+| Tier | Site type | Example | v1 outcome |
+|---|---|---|---|
+| 1 | Static or server-rendered HTML | A blog, a PHP catalogue, a WordPress article | Extracted without a browser |
+| 1 | Public JSON data in HTML | Next.js `__NEXT_DATA__`, Nuxt `__NUXT__`, SvelteKit data script | Extracted from the embedded JSON |
+| 2 | Client-rendered SPA | A React or Vue app whose HTML is an empty mount point | Needs `browser=True` and the `browser` extra. Without them the result is `NeedsBrowser` with no body |
+| 3 | Bot challenge, CAPTCHA, rate-limit wall | An interstitial challenge page, a CAPTCHA widget | Detected; returns a stop with reason; body is not returned |
+| 4 | Login-gated, paid, or terms-prohibited content | An account dashboard | Out of scope; returns `LoginRequired` or `Forbidden` |
 
-## Build from source
+How the table reads in the Python API:
 
-You need Rust (the version in `rust-toolchain.toml`), Python 3.10 or newer, and [uv](https://docs.astral.sh/uv/) or another virtualenv tool.
+- Tier 2 without `browser=True`: `result.plan.kind` is `"needs_browser"`. The HTTP
+  body is kept on the result, so test `plan.kind` rather than `body is None`.
+- Tier 4: the stop reason is `plan.reason == "login_wall"` or `"forbidden"`.
+  `LoginRequired` is the page kind (`result.kind`).
+
+## Non-goals
+
+- Evasion aimed at specific anti-bot vendors, including fingerprint spoofing
+- Automated CAPTCHA solving, including third-party solving services
+- Login bypass, credential storage, or reading cookies from a user's browser profile
+- LLM-based extraction (a v2 plugin)
+- Bindings for any language other than Python (the C ABI is built, not bound)
+- Access to loopback, private, link-local or metadata addresses (blocked by default)
+- Proxy rotation or proxy services (users may pass one proxy URL)
+- JavaScript-heavy crawling without a browser (crawl discovers links from HTML only)
+- Async Python API (sync in v1)
+- Persistent crawl state across processes (resume is v2)
+- Form submission, POST and any other non-GET request (GET only)
+- Custom CA bundles or trust-store selection (bundled webpki roots only)
+
+## Install
+
+You need Python 3.10 or newer and a Rust toolchain. The version in
+`rust-toolchain.toml` is installed automatically by `rustup` when you build.
+The native module is built with maturin during the install.
 
 ```sh
-uv venv --python 3.12 .venv
-source .venv/bin/activate
-uv pip install -e ".[dev,browser,cli]"
+git clone <repository URL>
+cd marauders-map
+uv venv --python 3.12 .venv          # or: python3 -m venv .venv
+source .venv/bin/activate            # Windows: .venv\Scripts\activate
+uv pip install -e ".[cli]"           # the Python library and the marauders command
 ```
 
-The editable install builds the Rust extension with maturin, so the commands under Develop work straight after it.
+Contributors install every extra with `uv pip install -e ".[dev,browser,cli]"`.
 
-## Use
+Optional extras:
+
+- `browser`: Playwright, for pages that need JavaScript. After installing it, run
+  `playwright install chromium` once, then `marauders doctor` to check that Chromium starts.
+- `cli`: typer, for the `marauders` command. Without it, the command prints the
+  install command and exits with 1.
+
+Works on Linux and Windows in CI (x86_64 and, on Linux, arm64). macOS is tested
+on developer machines only.
+
+## Quickstart
+
+### Fetch one page
 
 ```python
 from marauders_map import Config, fetch
@@ -44,16 +87,20 @@ from marauders_map import Config, fetch
 result = fetch("https://example.com/", config=Config(per_host_delay=1.0))
 
 if result.plan.kind == "stop":
-    print("stopped:", result.plan.reason)   # e.g. robots_disallowed
+    print("stopped:", result.plan.reason)         # e.g. robots_disallowed
 elif result.plan.kind == "use_http":
     print(result.kind, result.status, len(result.body))
 else:
-    print(result.plan.kind)                 # needs_browser or skip
+    print(result.plan.kind)                       # needs_browser or skip
 ```
+
+`fetch` returns a `FetchResult` for every outcome. A refusal from a site is a
+stop in `plan`, not an exception. Errors such as a bad config or a network
+failure raise an exception that derives from `MaraudersError`.
 
 ### Extract fields
 
-A schema names the fields to pull out. It can be a dict or a `.yaml` or `.json` file:
+A schema names the fields to pull out. It can be a dict, or a `.json`, `.yaml` or `.yml` file:
 
 ```python
 from marauders_map import Config, Schema, extract, fetch
@@ -63,22 +110,31 @@ schema = Schema.load({
     "fields": {
         "title": {"css": "h1", "type": "str", "required": True},
         "price": {"css": ".price", "type": "float", "default": None},
+        "tags": {"css": ".tag", "type": "list[str]"},
     },
 })
 
 result = fetch("https://example.com/p/1", config=Config(per_host_delay=1.0))
 data = extract(result, schema)
-print(data.fields)            # {"title": "...", "price": 19.99}
+print(data.fields)            # {"title": "...", "price": 19.99, "tags": [...]}
 print(data.missing_optional)  # optional fields that were not found
 ```
 
-`extract` raises `RequiredFieldMissing` when a required field is not found. Pass `Config(signatures=True)` to `extract(..., config=...)` to keep learned selectors between runs, in the platform data directory or in `signature_dir`. Without that config, `extract` learns nothing. `main_content(result)` returns the page's main text.
-
-A refusal by a site is a normal result, not an exception. Errors (bad config, network failure) raise subclasses of `MaraudersError`.
+- Field types: `str`, `int`, `float`, `bool`, `url`, and `list[T]` for one of those.
+- A field takes one selector: `css`, or `json_path` for embedded JSON. XPath is not supported.
+- Attribute values: put `::attr(name)` at the end of a CSS selector, for example
+  `{"css": "img.hero::attr(src)", "type": "url"}`.
+- `extract` raises `RequiredFieldMissing` when a required field is not found, and
+  `ExtractionError` when the result has no body (for example a stop or a
+  `needs_browser` page).
+- `main_content(result)` returns the main text of the page.
+- Learned selectors are off by default. Pass `Config(signatures=True)` to keep
+  them between runs, in the platform data directory or in `signature_dir`.
 
 ### Crawl a site
 
-`crawl` follows links from one or more seed URLs and yields each page as it finishes. Pages come back in completion order.
+`crawl` follows links from one or more seed URLs and yields each page as it
+finishes. Pages come back in completion order, which can change between runs.
 
 ```python
 from marauders_map import Config, CrawlError, crawl
@@ -93,22 +149,19 @@ with crawl(["https://example.com/"], config=cfg) as pages:
         else:
             print(item.url, item.plan.kind)   # a stop, a skip, or needs_browser
 
-print(pages.summary)  # counts, once the crawl has ended
+print(pages.summary)   # counts, available once the crawl has ended
 ```
 
-Links are followed within `follow_scope` (the same host by default), up to `max_depth` and `max_pages`. Each URL goes through the same `robots.txt`, SSRF and per-host checks as `fetch`. A stop is an item, not an exception. Leaving the `with` block (or calling `close()`) cancels the crawl.
+- Links are followed within `follow_scope` (`same_host` by default), up to
+  `max_depth` and `max_pages`. Each URL gets the same robots, SSRF and per-host checks as `fetch`.
+- A stop is an item, not an exception. Leaving the `with` block cancels the crawl.
+- `cache=True` in `Config` keeps successful pages in memory for `cache_ttl` seconds (one hour by default).
+  Pages that set cookies, stops and skips are not cached. The cache is not on disk.
 
-Pass `cache=True` to `Config` to keep successful pages in memory for `cache_ttl` seconds (one hour by default). Calls with the same `cache_max_bytes` share the cache. Responses that set cookies, stops and skips are never cached. The cache is not on disk yet.
+### Pages that need a browser
 
-By default pages are fetched without JavaScript. A page that needs a browser is returned with its plan (`needs_browser`) and its links are not followed. Pass `browser=True` to render such pages.
-
-### Render pages that need a browser
-
-```sh
-uv pip install -e ".[dev,browser]"
-playwright install chromium        # once
-python -m marauders_map.doctor     # checks that Chromium starts
-```
+Pages whose HTML is an empty shell need JavaScript. Install the `browser` extra
+and pass `browser=True`:
 
 ```python
 result = fetch("https://example.com/app", browser=True)
@@ -118,29 +171,37 @@ with crawl(["https://example.com/"], browser=True) as pages:
         ...
 ```
 
-Plain HTTP is still tried first; only a `needs_browser` page is rendered, one fresh browser context per URL. A crawl renders one page at a time and follows the links it finds in the rendered page. Links that appear only after a click or scroll are not found. A challenge, CAPTCHA, login wall or blocked response after rendering is a stop: the page is not interacted with, and no fingerprint is changed and no script added to hide the browser.
+- Plain HTTP is still tried first. Only a page with plan `needs_browser` is
+  rendered, in a fresh browser context per URL.
+- A crawl renders one page at a time and follows the links the rendered page
+  contains. Links that appear only after a click or a scroll are not found.
+- The browser stops at a challenge, CAPTCHA, login wall, rate limit or refusal.
+  It does not click through, change the fingerprint, or add a script to hide itself.
+- Every request the page makes, including redirects, goes through the same SSRF and
+  robots checks. See [Limits](#limits) for the gaps.
+- Chromium runs with its sandbox. On Ubuntu, allow it with
+  `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`. Setting
+  `MARAUDERS_BROWSER_NO_SANDBOX=1` turns the sandbox off, and every result then carries a warning.
+  Use that only if you accept the risk.
 
-#### What a rendered page may reach
+### Examples
 
-All HTTP and TCP traffic of the browser goes through a filtering proxy on loopback that runs inside your process. It resolves names with the same SSRF rules as `fetch` and connects only to the addresses it checked. On top of that, each request and redirect hop is checked against SSRF and `robots.txt` before it is sent. WebSockets are refused: those of the page and its frames by Playwright, and `ws`/`wss` from web workers by a `Content-Security-Policy: connect-src http: https: data: blob:` added to documents and worker scripts (it only tightens the site's own policy). Popups are closed, service workers are blocked, downloads are refused, and only `GET`, `HEAD` and `OPTIONS` are sent, so a page that loads its data with `POST` renders incompletely.
+The scripts in [`examples/`](examples/) run offline. Each one starts a server on
+127.0.0.1 and reads from it, so they do not contact public hosts. They run in CI on Linux and Windows.
 
-A host that answers 401, 403, 429, a challenge or a server error, to a page or to anything the page loads, gets nothing more from that browser session or crawl. This memory is not shared between separate `fetch()` calls.
+```sh
+python examples/01_fetch_and_classify.py   # plan for plain, embedded-JSON and client-rendered pages
+python examples/02_extract_fields.py       # typed fields and a missing required field
+python examples/03_crawl_site.py           # crawl a small site and read the summary
+python examples/04_stop_reasons.py         # challenge, rate limit and login stops
+```
 
-Chromium runs with its sandbox. If the system does not allow that, rendering fails with a `BrowserError` that says so; it is never retried without the sandbox. On Ubuntu, allow it with `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`. If you accept that a page exploiting a browser bug would then run on your machine, set `MARAUDERS_BROWSER_NO_SANDBOX=1`; every result then carries a warning.
-
-Known gaps and limits:
-
-- Chromium's speculation-rules prefetch and prerender requests are not visible to request interception. Over `https` they pass the SSRF check but **not** the `robots.txt` check.
-- A rendered page loads its scripts, images and other resources like a browser does: `per_host_delay` and Crawl-delay space the page visits, not each resource. One page is limited to 500 requests and to five times `max_body_bytes` downloaded.
-- WebRTC and QUIC (UDP, which a proxy cannot carry) are switched off with Chromium flags. The protection depends on Chromium honouring them.
-- With `ssrf="allow"` the proxy connects by name, with no address check.
-- `Config.proxy` cannot be combined with `browser=True`. `accept`, `cookies`, the response cache, `retries`, `retry_backoff` and `total_timeout` do not apply to rendering: a page load is tried once, within `browser_timeout` plus a fixed wait of at most 10 seconds.
-- `max_redirects` counts, for one rendered page, each HTTP redirect of the page and each further navigation its scripts start. One more is a `redirect_limit` stop. Redirects already followed by the plain HTTP request are not counted again. A rendered page with more than `max_dom_nodes` elements raises `ExtractionError`.
-- For what a page loads, stops are judged from the status and headers only, not the body.
+The examples pass `ssrf="allow"` because their server is on loopback. The default
+(`"block"`) refuses loopback addresses. Keep the default for real crawling.
 
 ## Command line
 
-The `marauders` command needs the `cli` extra: `uv pip install -e ".[cli]"` or `pip install "marauders-map[cli]"`. Without it, the command prints how to install the extra and exits 1.
+The `marauders` command needs the `cli` extra.
 
 ```sh
 marauders fetch https://example.com/ --json
@@ -150,57 +211,155 @@ marauders main https://example.com/article
 marauders doctor
 marauders signatures list
 marauders signatures clear --schema product
+marauders version        # or: marauders --version
 ```
 
 Run `marauders COMMAND --help` for every option.
 
-- `fetch --no-robots` and `fetch --ssrf-allow` turn a check off for that run and print a warning on every run. `crawl`, `extract` and `main` have no such flags.
-- `--json` prints one JSON object. `crawl --jsonl` prints one line per result or error, and the last line is the summary. `crawl --json` prints one object with `items` and `summary`.
-- `--csv` prints a header row and one row per result (`crawl`) or one row (`extract`). Nested values are JSON text in their cell. A cell that starts with `=`, `+`, `-`, `@`, a tab, a carriage return or a line feed (ignoring leading spaces and line feeds) gets a leading `'`, so a spreadsheet does not run it as a formula.
-- Human-readable output escapes control characters from the page, so a page cannot write terminal escape sequences.
-- `--out FILE` never overwrites a file: the command exits 2 when the file exists. `--force` replaces it. The file is published only when the run finishes; an error or Ctrl-C leaves no partial file.
-- Exit codes: 0, every requested URL gave a usable result; 1, an error (network, extraction, schema file or internal) or a `server_error` stop; 2, a usage error (bad flag or a refused `--out`); 3, a site stopped a request (challenge, CAPTCHA, login, forbidden, rate limit, robots, SSRF block or redirect limit) and nothing failed. When several apply, 2 wins over 1, 1 over 3 and 3 over 0. Ctrl-C exits 130.
-- `MARAUDERS_LOG=info` also prints the one-line crawl summary to stderr. `warn` is the default.
-- `marauders doctor` checks that Chromium starts and that the data directory is usable. It exits 1 when either check fails.
-- `marauders signatures clear` deletes only the signature files the store wrote. Other files in the directory are left alone.
+| Command | Purpose |
+|---|---|
+| `fetch URL` | Fetch one page and report its kind, plan and status. `--body` includes the body. |
+| `extract URL --schema FILE` | Extract the fields of a schema from one page. |
+| `crawl URL [URL ...]` | Crawl from one or more seeds. `--scope`, `--sitemaps`, `--delay` and `--out` are available. |
+| `main URL` | Print the main text of one page. |
+| `doctor` | Check that Chromium starts and that the data directory is usable. |
+| `signatures list\|clear` | Show or delete learned selectors. `clear` removes only the files the store wrote. |
+| `version`, `--version` | Print the version. |
 
-## C ABI
+Output:
 
-The `marauders-ffi` crate exposes fetch and extraction to C. It is not published to crates.io (`publish = false`). It has no bindings for other languages.
+- `--json` prints one JSON object. `crawl --jsonl` prints one line per result or
+  error, and a final line with the summary. `crawl --json` prints one object with
+  `items` and `summary`.
+- `--csv` prints a header row and one row per result (`crawl`) or one row
+  (`extract`). Nested values are JSON text in their cell. A cell that starts with
+  `=`, `+`, `-`, `@`, a tab or a line break gets a leading `'`, so a spreadsheet
+  does not run it as a formula.
+- Human-readable output escapes control characters from the page, so a page cannot
+  write terminal escape sequences.
+- `--out FILE` never overwrites. It exits 2 if the file exists, unless `--force` is
+  given. The file appears only when the run finishes, so an error or Ctrl-C leaves none.
 
-- Build: `cargo build -p marauders-ffi --release` writes a shared library and a static library to `target/release/`. The static library needs the system libraries it depends on. List them with `cargo rustc -p marauders-ffi --release --lib --crate-type staticlib -- --print native-static-libs` (on macOS this includes frameworks such as Security).
-- Header: [`crates/marauders-ffi/include/marauders.h`](crates/marauders-ffi/include/marauders.h). It is generated by cbindgen 0.29.4 and committed. `cargo test -p marauders-ffi --test header` fails when it is stale. Regenerate it with `MARAUDERS_WRITE_HEADER=1 cargo test -p marauders-ffi --test header`.
-- Functions: `mm_config_new`, `mm_config_set_u64`, `mm_config_set_bool`, `mm_config_set_str`, `mm_config_free`, `mm_fetch`, `mm_result_status`, `mm_result_body`, `mm_result_kind`, `mm_result_free`, `mm_extract_json`, `mm_extracted_json`, `mm_extracted_free`, `mm_last_error` and `mm_error_code`.
-- Functions that can fail return an error code (`MM_OK` is 0). Results come back through out-parameters. Each handle has one free function, and freeing NULL is safe. A string borrowed from a handle is valid until that handle is freed.
-- Strings passed in are UTF-8 and NUL-terminated, and are copied before the call returns.
-- A panic inside the library is caught and returned as `MM_ERR_PANIC`. Invalid UTF-8, NULL pointers and invalid configuration are error codes.
-- A handle is used by one thread at a time. `mm_last_error` is per thread.
-- A process forked after its first `mm_fetch` gets `MM_ERR_INTERNAL` from `mm_fetch`. Start a new process instead.
-- Not in the C ABI yet: crawling, browser rendering, the response cache, and schemas in YAML.
-- Leak check: `tests/rust/ffi_smoke.c` runs under valgrind in Linux CI and under `leaks` on macOS. The test skips with the reason printed on Windows, or where no C compiler or leak tool is installed.
+Options that turn a protection off:
 
-## Develop
+- `fetch --no-robots` and `fetch --ssrf-allow` turn that check off for the run, and
+  print a warning to stderr on every run.
+- `crawl`, `extract` and `main` have no such flags.
 
-```sh
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
-pytest -q
-ruff check python tests
-mypy --strict python
-```
+Exit codes:
 
-CI runs on Linux and Windows; the browser tests run on Linux. macOS is tested locally. Browser tests are skipped when Playwright or Chromium is missing, unless `MARAUDERS_REQUIRE_BROWSER=1`.
+| Code | Meaning |
+|---|---|
+| 0 | Every requested URL produced a usable result |
+| 1 | At least one error (network, extraction, schema file, internal), or a `server_error` stop |
+| 2 | Usage error (bad flag, or a refused `--out`) |
+| 3 | A site stopped at least one request (challenge, CAPTCHA, login, forbidden, rate limit, robots, SSRF block, redirect limit), and nothing failed |
 
-Design notes are in [`docs/adr/`](docs/adr/).
+When several apply, 2 wins over 1, 1 over 3, and 3 over 0. Ctrl-C exits 130.
+
+Logging: `MARAUDERS_LOG=info` also prints the one-line crawl summary to stderr.
+The default is `warn`.
 
 ## Limits
 
+These are facts about the current release.
+
+**What the library refuses or does not do**
+
 - No CAPTCHA solving, fingerprint spoofing or anti-bot evasion.
-- No login handling and no access to private or paid content.
+- No login handling, and no access to private or paid content.
 - GET requests only.
-- JavaScript runs only with `browser=True` (optional `browser` extra, Chromium only).
-- Schema selectors are a restricted subset of CSS, to keep hostile pages from stalling extraction. XPath is not supported.
+- JavaScript runs only with `browser=True` and the `browser` extra. Only Chromium is supported.
+- Schema selectors are a restricted subset of CSS, to keep hostile pages from
+  stalling extraction. XPath is not supported.
+- Crawl discovers links from HTML only, so links that appear after JavaScript runs are missed unless `browser=True` renders the page.
+
+**Browser mode**
+
+- Chromium's speculation-rules prefetch and prerender requests are not visible to
+  request interception. Over `https` they pass the SSRF check but **not** the
+  `robots.txt` check. Over plain `http` the robots check applies.
+- Scripts, images and other resources load like a browser loads them. `per_host_delay`
+  and Crawl-delay space the page visits, not each resource. One page is limited to
+  500 requests and to five times `max_body_bytes` of downloads.
+- WebRTC and QUIC (UDP, which the proxy cannot carry) are switched off with Chromium
+  flags. This protection depends on Chromium honouring those flags.
+- With `ssrf="allow"` the proxy connects by name, with no address check.
+- `Config.proxy` cannot be combined with `browser=True`.
+- `accept`, `cookies`, the response cache, `retries`, `retry_backoff` and
+  `total_timeout` do not apply to rendering. A page load is tried once, within
+  `browser_timeout` plus a fixed wait of at most 10 seconds.
+- A host that answers 401, 403, 429, with a challenge or CAPTCHA, or with a 5xx
+  stops that host for the rest of the browser session or crawl. This memory is not shared between separate
+  `fetch()` calls.
+- A rendered page with more than `max_dom_nodes` elements raises `ExtractionError`.
+
+**Plain HTTP**
+
+- `fetch()` does not remember a 429 across calls. Each call makes its own request.
+  Per-host spacing (`per_host_delay`) is shared by `fetch` and `crawl` in one
+  process, but a rate-limit answer is not.
+- Trust roots are the bundled `webpki-roots`. A private CA or a custom trust store is not supported.
+- A proxy is trusted to enforce the same address rules: with a proxy, the library
+  cannot pin the address of the target.
+
+**Release and platforms**
+
+- Not on PyPI yet. Install from source.
+- CI runs Python 3.10 and 3.13 on Linux (x86_64 and arm64) and Windows. Python 3.11
+  and 3.12 are declared as supported but are not run in CI.
+- macOS is tested on developer machines only; there are no macOS runners in CI.
+- The C ABI is built and tested, and has no bindings in any language.
+
+## Development
+
+```sh
+cargo test --workspace --locked
+cargo fmt --all -- --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo deny check
+pytest -q
+ruff check python tests examples scripts
+ruff format --check python tests examples scripts
+mypy --strict python
+python scripts/check_docs.py
+```
+
+- CI runs the same checks on Linux and Windows. Browser tests run on Linux, where a
+  missing browser is a failure. Elsewhere they are skipped with the reason shown.
+  `MARAUDERS_REQUIRE_BROWSER=1` makes a missing browser fail locally too.
+- The Python coverage gate is 90% on Linux.
+- `scripts/check_docs.py` checks that the tier table and the non-goals above match the
+  copies kept in the script, and that the public documentation names no internal material.
+- The examples are run by `tests/python/test_examples.py` and by CI.
+
+### C ABI
+
+`crates/marauders-ffi` exposes fetch and extraction to C. It is not published to crates.io.
+
+- Build: `cargo build -p marauders-ffi --release` writes a shared library and a static library to `target/release/`.
+- Header: [`crates/marauders-ffi/include/marauders.h`](crates/marauders-ffi/include/marauders.h),
+  generated by cbindgen and committed. `cargo test -p marauders-ffi --test header`
+  fails when it is stale. Regenerate it with `MARAUDERS_WRITE_HEADER=1 cargo test -p marauders-ffi --test header`.
+- Functions: `mm_config_new`, `mm_config_set_u64`, `mm_config_set_bool`, `mm_config_set_str`,
+  `mm_config_free`, `mm_fetch`, `mm_result_status`, `mm_result_body`, `mm_result_kind`,
+  `mm_result_free`, `mm_extract_json`, `mm_extracted_json`, `mm_extracted_free`,
+  `mm_last_error` and `mm_error_code`.
+- Every function that can fail returns an error code (`MM_OK` is 0). Results come
+  back through out-parameters. Each handle has one free function, and freeing NULL is safe.
+- A handle is used by one thread at a time. `mm_last_error` is per thread.
+- A process forked after its first `mm_fetch` gets `MM_ERR_INTERNAL` from `mm_fetch`.
+  Start a new process instead.
+- Not in the C ABI yet: crawling, browser rendering, the response cache, and YAML schemas.
+
+## More documentation
+
+- [`docs/architecture.md`](docs/architecture.md): layers, the fetch pipeline, the
+  classification rules, and where the build differs from the original design.
+- [`docs/adr/`](docs/adr/): short decision records for the layers, the escalation to a
+  browser, stop-and-report, and the synchronous API.
 
 ## License
 
-MIT OR Apache-2.0.
+Dual-licensed under MIT OR Apache-2.0. The bundled Public Suffix List is MPL-2.0;
+see the notices in `crates/marauders-core/data/`.

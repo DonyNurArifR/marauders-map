@@ -75,13 +75,17 @@ jobs:
         run: cargo llvm-cov --locked --workspace --summary-only
 
       - name: Python lint
-        run: ruff check python tests
+        run: ruff check python tests examples scripts
 
       - name: Python format
-        run: ruff format --check python tests
+        run: ruff format --check python tests examples scripts
 
       - name: Python types
         run: mypy --strict python
+
+      # README tier table and non-goals match the copies in the script; no internal references.
+      - name: Public documentation check
+        run: python scripts/check_docs.py
 
       - name: Python dependency audit
         run: pip-audit --skip-editable
