@@ -1,4 +1,4 @@
-# CI for marauders-map: lint, audit and tests on Linux (x86_64, arm64) and Windows.
+# CI for marauders-scrape: lint, audit and tests on Linux (x86_64, arm64) and Windows.
 # No macOS runners: macOS is tested locally.
 #
 # Every action is pinned to a full commit SHA. The tag is kept in a comment.

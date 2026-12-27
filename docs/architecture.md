@@ -1,6 +1,6 @@
 # Architecture
 
-This document describes how marauders-map is built: its layers, the fetch
+This document describes how marauders-scrape is built: its layers, the fetch
 pipeline, the contracts between them, and the behaviour notes at the end. The user-facing guide is the [README](../README.md).
 
 ## Layers
@@ -75,7 +75,7 @@ shown; each field is validated on entry to `fetch`.
 | `total_timeout` | 30 s | Covers all attempts and backoff for one request. Per-host spacing waits do not count |
 | `max_body_bytes` | 10 MiB | Counts decoded bytes |
 | `max_redirects` | 5 | Followed by hand |
-| `user_agent` | `marauders-map/<version> (+https://pypi.org/project/marauders-scrape/)` | |
+| `user_agent` | `marauders-scrape/<version> (+https://pypi.org/project/marauders-scrape/)` | |
 | `robots` | `respect` | `ignore` warns on every result |
 | `ssrf` | `block` | `allow` warns on every result |
 | `cookies` | on | One in-memory jar per client; never written to disk |

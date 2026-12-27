@@ -1,4 +1,4 @@
-# Wheels and sdist for marauders-map. Each artifact is installed in a clean
+# Wheels and sdist for marauders-scrape. Each artifact is installed in a clean
 # environment and smoke-tested. This workflow publishes nothing and reads no
 # secrets; the release workflow calls it and uses the uploaded artifacts
 # (dist-*). No macOS runners or targets: macOS installs build from the sdist.

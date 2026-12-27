@@ -1,4 +1,4 @@
-"""Benchmark driver for marauders-map against BeautifulSoup and httpx.
+"""Benchmark driver for marauders-scrape against BeautifulSoup and httpx.
 
 Usage (from the repository root, with the `bench` extra installed and the
 extension built with `maturin develop --release`):

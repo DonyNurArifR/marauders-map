@@ -316,7 +316,7 @@ def _default_signature_dir() -> pathlib.Path:
     else:
         xdg = os.environ.get("XDG_DATA_HOME", "")
         base = pathlib.Path(xdg) if os.path.isabs(xdg) else pathlib.Path.home() / ".local" / "share"
-    return base / "marauders-map" / "signatures"
+    return base / "marauders-scrape" / "signatures"
 
 
 def _check_signature_dir(value: object) -> None:

@@ -246,7 +246,7 @@ def test_default_signature_dir_is_under_platform_base(
         base = home / "AppData" / "Roaming"
     else:
         base = home / ".local" / "share"
-    assert api._default_signature_dir() == base / "marauders-map" / "signatures"
+    assert api._default_signature_dir() == base / "marauders-scrape" / "signatures"
 
 
 def test_default_signature_dir_uses_absolute_xdg_data_home(
@@ -256,7 +256,7 @@ def test_default_signature_dir_uses_absolute_xdg_data_home(
 
     monkeypatch.setattr(api.sys, "platform", "linux")
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg"))
-    assert api._default_signature_dir() == tmp_path / "xdg" / "marauders-map" / "signatures"
+    assert api._default_signature_dir() == tmp_path / "xdg" / "marauders-scrape" / "signatures"
 
 
 # --- Fix round 1 -----------------------------------------------------------

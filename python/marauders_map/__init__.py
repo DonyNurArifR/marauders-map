@@ -1,4 +1,4 @@
-"""marauders-map: web scraping library with a Rust core."""
+"""marauders-scrape: web scraping library with a Rust core."""
 
 from __future__ import annotations
 

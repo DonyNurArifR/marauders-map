@@ -1,4 +1,4 @@
-//! Core of marauders-map: data model and errors.
+//! Core of marauders-scrape: data model and errors.
 //!
 //! Result types and enums are `#[non_exhaustive]`: new fields and variants are
 //! not breaking changes, so a match needs a wildcard arm.
