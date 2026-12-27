@@ -363,3 +363,23 @@ fn last_error_is_per_thread() {
     // SAFETY: `cfg` is freed once.
     unsafe { mm_config_free(cfg) };
 }
+
+#[test]
+fn unknown_key_does_not_echo_the_key() {
+    // A swapped argument puts a value where a key belongs. The value may hold
+    // a proxy password, so the error must not repeat it.
+    let cfg = local_config();
+    let secret_key = cstr("http://user:hunter2@proxy.example:8080");
+    // SAFETY: `cfg` is live; `secret_key` is NUL-terminated.
+    let rc = unsafe { mm_config_set_u64(cfg, secret_key.as_ptr(), 1) };
+    assert_eq!(rc, MM_ERR_UNKNOWN_KEY);
+    let msg = last_error();
+    assert!(!msg.is_empty());
+    assert!(!msg.contains("hunter2"), "key echoed into error: {msg}");
+    assert!(
+        !msg.contains("proxy.example"),
+        "key echoed into error: {msg}"
+    );
+    // SAFETY: `cfg` is freed once.
+    unsafe { mm_config_free(cfg) };
+}

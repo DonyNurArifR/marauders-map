@@ -100,11 +100,20 @@ thread_local! {
     static LAST: RefCell<(c_int, CString)> = RefCell::new((MM_OK, CString::default()));
 }
 
+/// Records the last error. If the thread-local is already being destroyed
+/// (thread exit), the record is dropped rather than panicking.
 fn record(code: c_int, message: &str) {
     // NUL bytes are replaced first, so the conversion cannot fail.
     let message = CString::new(message.replace('\0', " ")).unwrap_or_default();
-    LAST.with(|last| *last.borrow_mut() = (code, message));
+    let _ = LAST.try_with(|last| {
+        if let Ok(mut slot) = last.try_borrow_mut() {
+            *slot = (code, message);
+        }
+    });
 }
+
+/// A static empty C string, returned when the thread-local is unavailable.
+static EMPTY: &[u8] = b"\0";
 
 /// Runs one entry point: clears the last error, calls `body`, records any
 /// failure, and converts a panic into `MM_ERR_PANIC`. Output pointers are
@@ -170,7 +179,11 @@ pub(crate) fn to_c_string(value: String) -> Option<CString> {
 /// call on this thread, or until the thread exits.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mm_last_error() -> *const c_char {
-    LAST.with(|last| last.borrow().1.as_ptr())
+    LAST.try_with(|last| {
+        last.try_borrow()
+            .map_or(EMPTY.as_ptr().cast(), |slot| slot.1.as_ptr())
+    })
+    .unwrap_or_else(|_| EMPTY.as_ptr().cast())
 }
 
 /// The status code of the last call on this thread (`MM_OK` after success).
@@ -179,7 +192,8 @@ pub unsafe extern "C" fn mm_last_error() -> *const c_char {
 /// Takes no arguments. Reads thread-local state only.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mm_error_code() -> c_int {
-    LAST.with(|last| last.borrow().0)
+    LAST.try_with(|last| last.try_borrow().map_or(MM_ERR_INTERNAL, |slot| slot.0))
+        .unwrap_or(MM_ERR_INTERNAL)
 }
 
 #[cfg(test)]

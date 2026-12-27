@@ -153,11 +153,10 @@ fn config_mut<'a>(cfg: *mut MmConfig) -> Result<&'a mut MmConfig, Failure> {
     Ok(unsafe { &mut *cfg })
 }
 
-fn unknown_key(key: &str) -> Failure {
-    Failure::new(
-        MM_ERR_UNKNOWN_KEY,
-        format!("unknown config key `{key}` for this setter"),
-    )
+fn unknown_key(_key: &str) -> Failure {
+    // The key is not repeated: a swapped argument can carry a secret (such as
+    // a proxy password), and the message must not echo it.
+    Failure::new(MM_ERR_UNKNOWN_KEY, "unknown config key for this setter")
 }
 
 fn set_u64(cfg: &mut Config, key: &str, value: u64) -> Result<(), Failure> {
