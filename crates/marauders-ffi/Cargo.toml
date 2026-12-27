@@ -7,7 +7,18 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
+[lib]
+# cdylib and staticlib for C callers; rlib so `cargo test` can link the crate.
+crate-type = ["cdylib", "staticlib", "rlib"]
+
 [dependencies]
+marauders-core.workspace = true
+serde_json.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+cbindgen.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true
