@@ -9,6 +9,11 @@ name: Wheels
 
 on:
   workflow_call:
+    inputs:
+      dev-build:
+        description: Build a development version with this number (release dry runs only)
+        type: string
+        default: ""
   workflow_dispatch:
   pull_request:
     paths: &packaging
@@ -19,6 +24,8 @@ on:
       - pyproject.toml
       - README.md
       - THIRD-PARTY-NOTICES.txt
+      - LICENSE-APACHE
+      - scripts/release_version.py
       - crates/**
       - python/**
       - scripts/smoke_wheel.py
@@ -73,6 +80,13 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.10"
+
+      - name: Stamp a development version
+        if: inputs.dev-build != ''
+        shell: bash
+        env:
+          DEV_BUILD: ${{ inputs.dev-build }}
+        run: python scripts/release_version.py stamp "$DEV_BUILD"
 
       - name: Build the wheel
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
@@ -130,6 +144,13 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.10"
+
+      - name: Stamp a development version
+        if: inputs.dev-build != ''
+        shell: bash
+        env:
+          DEV_BUILD: ${{ inputs.dev-build }}
+        run: python scripts/release_version.py stamp "$DEV_BUILD"
 
       - name: Third-party notices match Cargo.lock
         run: python scripts/third_party_notices.py --check

@@ -5,6 +5,13 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository = "https://github.com/DonyNurArifR/marauders-map"
+homepage = "https://github.com/DonyNurArifR/marauders-map"
+readme = "README.md"
+keywords = ["web-scraping", "crawler", "html", "robots-txt", "extraction"]
+categories = ["web-programming::http-client"]
+# The tests read fixtures from the repository root, which the package cannot carry.
+exclude = ["tests/", "proptest-regressions/"]
 
 [dependencies]
 cssparser.workspace = true

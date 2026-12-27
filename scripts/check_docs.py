@@ -8,7 +8,7 @@ Checks:
    A trailing footnote marker such as `[^1]` in a cell is ignored, and the README
    must define every footnote it uses.
 2. README.md has a "Non-goals" section that contains every line of NON_GOALS.
-3. README.md, docs/ and examples/ contain no identifiers of the form used for
+3. README.md, CHANGELOG.md, docs/ and examples/ contain no identifiers of the form used for
    tasks, decisions or reviews (forms such as T1.2, D-1 and G64).
 4. No Markdown file under those paths links into a private folder.
 """
@@ -87,6 +87,7 @@ FOOTNOTE_MARK = re.compile(r"\s*\[\^\d+\]$")
 
 PUBLIC_DOCS = [
     ROOT / "README.md",
+    ROOT / "CHANGELOG.md",
     *sorted((ROOT / "docs").rglob("*.md")),
     *sorted((ROOT / "examples").rglob("*.md")),
 ]

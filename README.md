@@ -372,9 +372,11 @@ python scripts/check_docs.py
   classification rules, and the notes on behaviour.
 - [`docs/adr/`](https://github.com/DonyNurArifR/marauders-map/tree/main/docs/adr/): short decision records for the layers, the escalation to a
   browser, stop-and-report, and the synchronous API.
+- [`CHANGELOG.md`](https://github.com/DonyNurArifR/marauders-map/blob/main/CHANGELOG.md): changes in each version.
+- [`docs/releasing.md`](https://github.com/DonyNurArifR/marauders-map/blob/main/docs/releasing.md): how a release is made.
 
 ## License
 
-Dual-licensed under MIT OR Apache-2.0. The bundled Public Suffix List is MPL-2.0;
+Dual-licensed under MIT OR Apache-2.0 (the Apache text is in `LICENSE-APACHE`). The bundled Public Suffix List is MPL-2.0;
 see the notices in `crates/marauders-core/data/`. The licences of the Rust crates
 linked into the wheels are in `THIRD-PARTY-NOTICES.txt`.
