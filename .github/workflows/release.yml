@@ -1,4 +1,4 @@
-# Release of marauders-map. See docs/releasing.md.
+# Release of marauders-scrape. See docs/releasing.md.
 #
 # A tag v* builds the wheels and sdist, uploads them to TestPyPI, installs them
 # from there, and only then publishes marauders-core to crates.io and the Python

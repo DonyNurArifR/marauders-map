@@ -1,6 +1,6 @@
 [package]
 name = "marauders-core"
-description = "Rust core of the marauders-map scraping library"
+description = "Rust core of the marauders-scrape scraping library"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

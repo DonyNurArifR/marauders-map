@@ -3,6 +3,16 @@
 Notable changes to this project are listed here. Versions follow
 [Semantic Versioning](https://semver.org/); before 1.0 the API may change.
 
+## [Unreleased]
+
+### Changed
+
+- The default user agent is now `marauders-scrape/<version>`, so `robots.txt`
+  rules are matched against the `marauders-scrape` product token. The import name
+  `marauders_map`, the `marauders` command and the crate names are unchanged.
+- Saved selector signatures are stored under a `marauders-scrape` data folder.
+  Signatures saved by 0.1.0 are not moved.
+
 ## [0.1.0] - 2026-12-27
 
 First version.

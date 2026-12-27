@@ -29,7 +29,7 @@ def release(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> ModuleTy
         "".join(f'[[package]]\nname = "{name}"\nversion = "1.2.3"\n\n' for name in module.CRATES)
     )
     (tmp_path / "CHANGELOG.md").write_text("# Changelog\n\n## [1.2.3] - 2030-01-02\n")
-    (tmp_path / "README.md").write_text("# marauders-map\n")
+    (tmp_path / "README.md").write_text("# marauders-scrape\n")
     (tmp_path / "LICENSE-MIT").write_text("licence\n")
     return module
 

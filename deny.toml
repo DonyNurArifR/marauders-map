@@ -56,7 +56,7 @@ allow = ["CDLA-Permissive-2.0"]
 
 # `scraper` (HTML parsing) pulls four crates from the Servo CSS stack
 # under MPL-2.0, a file-level copyleft license. They are allowed for these
-# crates only. Marauders-map does not modify their files.
+# crates only. Marauders-scrape does not modify their files.
 [[licenses.exceptions]]
 crate = "cssparser"
 allow = ["MPL-2.0"]

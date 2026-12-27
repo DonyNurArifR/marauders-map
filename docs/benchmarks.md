@@ -1,22 +1,22 @@
 # Benchmarks
 
-This page records how `marauders-map` compares with two common baselines on
+This page records how `marauders-scrape` compares with two common baselines on
 synthetic workloads, and the hardware and software the numbers came from.
 The harness lives in `benches/`. Every number in the tables comes from one run
 of `python benches/run.py --runs 5`.
 
 ## Result summary
 
-| Operation | Baseline | Metric | `marauders-map` | Baseline | Ratio | Target | Status |
+| Operation | Baseline | Metric | `marauders-scrape` | Baseline | Ratio | Target | Status |
 |---|---|---|---|---|---|---|---|
 | A. Parse and extract, in memory | BeautifulSoup 4 + lxml | median per page | 0.419 ms | 2.989 ms | 0.14 | ratio ≤ 1.0 | Met |
 | A. Parse and extract, in memory | BeautifulSoup 4 + lxml | p95 per page | 0.682 ms | 5.049 ms | 0.14 | (reported) | |
 | B. Fetch and classify, 500 URLs | httpx `AsyncClient`, 8 tasks | throughput | 2580 URLs/s | 1435 URLs/s | 1.80 | ratio ≥ 0.8 | Met |
 
-Operation A: `marauders-map` takes about 14% of the baseline's median time per
+Operation A: `marauders-scrape` takes about 14% of the baseline's median time per
 page, so it meets the target that its median is no slower than the baseline's.
 
-Operation B: `marauders-map` reaches about 1.8 times the baseline's throughput,
+Operation B: `marauders-scrape` reaches about 1.8 times the baseline's throughput,
 so it meets the target of at least 0.8. This result depends on a change to the
 benchmark server, described under [Server backlog](#server-backlog).
 
@@ -28,7 +28,7 @@ benchmark server, described under [Server backlog](#server-backlog).
 | OS | macOS 27.3.1 (build 26C91), arm64 |
 | Python | 3.10.17 |
 | Rust | 1.98.0 (`rust-toolchain.toml`) |
-| marauders-map | commit `a1a20ba`, built with `maturin develop --release` |
+| marauders-scrape | commit `a1a20ba`, built with `maturin develop --release` |
 | Baselines | beautifulsoup4 4.15.0, lxml 6.2.1, httpx 0.29.0 (the `bench` extra) |
 | Load average before and after the run | 1.81 and 1.80 (1-minute), on 12 cores |
 
@@ -60,7 +60,7 @@ and crawl runs to within about 1.5%.
   call, including parsing. The per-page times are the operation's samples.
 - **Operation B (fetch and classify).** The first 500 corpus pages are served by
   the test server at distinct paths (`/f/p0000/` to `/f/p0499/`).
-  - `marauders-map` runs one `crawl` over the 500 seeds with `per_host_delay=0`,
+  - `marauders-scrape` runs one `crawl` over the 500 seeds with `per_host_delay=0`,
     `per_host_concurrency=8`, `max_depth=0`, `ssrf="allow"`, `robots="ignore"`
     and `cache=False`. `max_pages` is set to 500, because the default of 100
     would stop the crawl early. Nothing else is changed from the defaults.
@@ -105,7 +105,7 @@ The driver checks the results on every run:
 
 ### Operation A: parse and extract (1000 pages)
 
-| Metric | `marauders-map` | BeautifulSoup 4 + lxml | Ratio (marauders ÷ baseline) |
+| Metric | `marauders-scrape` | BeautifulSoup 4 + lxml | Ratio (marauders ÷ baseline) |
 |---|---|---|---|
 | Median per page (median of 5 runs) | 0.419 ms | 2.989 ms | 0.14 |
 | p95 per page (median of 5 runs) | 0.682 ms | 5.049 ms | 0.14 |
@@ -117,12 +117,12 @@ baseline 2.989, 2.947, 2.971, 2.999, 2.996.
 
 The RSS figures include the corpus that both implementations hold in memory.
 Measured after the corpus is loaded, the processes were at 143.8 MiB
-(`marauders-map`) and 149.7 MiB (baseline). The extraction itself added about
+(`marauders-scrape`) and 149.7 MiB (baseline). The extraction itself added about
 2 MiB and about 10 MiB respectively.
 
 ### Operation B: fetch and classify (500 URLs, 8 concurrent)
 
-| Metric | `marauders-map` `crawl` | httpx `AsyncClient`, 8 tasks |
+| Metric | `marauders-scrape` `crawl` | httpx `AsyncClient`, 8 tasks |
 |---|---|---|
 | Throughput (median of 5 runs) | 2580 URLs/s | 1435 URLs/s |
 | Ratio (marauders ÷ httpx) | 1.80 | |
@@ -131,18 +131,18 @@ Measured after the corpus is loaded, the processes were at 143.8 MiB
 | Per-URL p95 latency | not available | 6.23 ms |
 | Peak RSS (median of 5 runs) | 38.7 MiB | 52.3 MiB |
 
-Per-run throughput, in URLs/s: `marauders-map` 2553.4, 2586.7, 2575.3, 2614.3,
+Per-run throughput, in URLs/s: `marauders-scrape` 2553.4, 2586.7, 2575.3, 2614.3,
 2579.7; httpx 1422.6, 1422.4, 1435.2, 1436.5, 1436.0.
 
 The crawl API does not expose when each request started, so per-URL latency is
 reported only for the baseline: median and p95 per operation are missing for
-`marauders-map` in Operation B. The comparison for Operation B is throughput.
+`marauders-scrape` in Operation B. The comparison for Operation B is throughput.
 
 ## What the baseline does and does not include
 
 Operation B compares transport cost only, as the target defines it. The httpx
 baseline does no parsing, no classification, no robots or SSRF checks, and no
-per-host limit beyond its 8 connections. `marauders-map` does the work its
+per-host limit beyond its 8 connections. `marauders-scrape` does the work its
 crawl performs for each page: it classifies the response and applies its
 per-URL checks, even with robots and SSRF turned off. The result therefore
 includes that work. It is not a like-for-like measure of HTTP client speed.
@@ -164,7 +164,7 @@ timed resets and backoff. The harness, which requires every path to be requested
 exactly once, also rejected most attempts.
 
 The result with a backlog of 5, at commit `da30240`, was 1098 URLs/s
-for `marauders-map` and 1434 URLs/s for httpx, a ratio of 0.77, below the
+for `marauders-scrape` and 1434 URLs/s for httpx, a ratio of 0.77, below the
 target. It came from the one run of five attempts that the harness accepted.
 The workload, the client settings and the target are the same in both results.
 

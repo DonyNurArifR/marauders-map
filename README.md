@@ -1,4 +1,4 @@
-# marauders-map
+# marauders-scrape
 
 A Python library for collecting public web pages, with a Rust core. It fetches
 pages, works out which method each one needs, extracts fields, and crawls within

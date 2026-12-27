@@ -1,4 +1,4 @@
-"""Smoke-test an installed marauders-map package.
+"""Smoke-test an installed marauders-scrape package.
 
 Run with the Python of a clean environment that has the package and its `cli`
 extra installed: `python -I scripts/smoke_wheel.py`. It starts its own server on
@@ -64,4 +64,5 @@ def check_fetch() -> None:
 if __name__ == "__main__":
     check_command()
     check_fetch()
-    print(f"smoke_wheel: marauders-map {marauders_map.__version__} OK on {sys.version.split()[0]}")
+    version = marauders_map.__version__
+    print(f"smoke_wheel: marauders-scrape {version} OK on {sys.version.split()[0]}")

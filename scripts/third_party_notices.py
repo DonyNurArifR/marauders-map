@@ -34,7 +34,7 @@ LICENCE_FILE = re.compile(r"^(licen[sc]e|copying|copyright|notice|unlicense)", r
 HEADER = """\
 Third-party notices
 
-The compiled module in the marauders-map wheels links the Rust crates listed
+The compiled module in the marauders-scrape wheels links the Rust crates listed
 below. Each entry gives the crate, its version, its licence expression, where
 its source is published, and the licence files that come with it. A text that
 is the same for several crates is printed once and referred to by number.

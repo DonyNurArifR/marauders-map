@@ -422,7 +422,7 @@ mod tests {
         }
     }
 
-    const UA: &str = "marauders-map";
+    const UA: &str = "marauders-scrape";
 
     #[test]
     fn bom_is_stripped() {
@@ -492,16 +492,19 @@ mod tests {
     #[test]
     fn bot2_token_cut_the_same_way_as_configured_agent() {
         assert_eq!(product_token("bot2/1.0"), "bot2");
-        assert_eq!(product_token("marauders-map/1.0 (+x)"), "marauders-map");
+        assert_eq!(
+            product_token("marauders-scrape/1.0 (+x)"),
+            "marauders-scrape"
+        );
         let r = rules("User-agent: bot2\nDisallow: /x\n");
         assert!(!r.allows(b"/x", &product_token("bot2/1.0")));
-        let r = rules("User-agent: marauders-map/1.0\nDisallow: /x\n");
-        assert!(!r.allows(b"/x", &product_token("marauders-map/2.0")));
+        let r = rules("User-agent: marauders-scrape/1.0\nDisallow: /x\n");
+        assert!(!r.allows(b"/x", &product_token("marauders-scrape/2.0")));
     }
 
     #[test]
     fn split_groups_for_one_agent_are_merged() {
-        let body = "User-agent: bot2\nUser-agent: marauders-map\nDisallow: /x\n\nUser-agent: bot2\nDisallow: /y\n";
+        let body = "User-agent: bot2\nUser-agent: marauders-scrape\nDisallow: /x\n\nUser-agent: bot2\nDisallow: /y\n";
         let r = rules(body);
         assert!(!r.allows(b"/x", "bot2"));
         assert!(!r.allows(b"/y", "bot2"));
@@ -511,7 +514,7 @@ mod tests {
 
     #[test]
     fn unknown_line_does_not_split_a_group() {
-        let body = "User-agent: other\nSitemap: https://x.test/s.xml\nUser-agent: marauders-map\nFoo: bar\nDisallow: /z\n";
+        let body = "User-agent: other\nSitemap: https://x.test/s.xml\nUser-agent: marauders-scrape\nFoo: bar\nDisallow: /z\n";
         let r = rules(body);
         assert!(!r.allows(b"/z", UA));
     }
@@ -550,12 +553,12 @@ mod tests {
     #[test]
     fn crawl_delay_uses_group_selection() {
         // A Disallow ends the first group; Crawl-delay alone would not (N3).
-        let body = "User-agent: marauders-map\nCrawl-delay: 7\nDisallow: /m\n\nUser-agent: *\nCrawl-delay: 3\n";
+        let body = "User-agent: marauders-scrape\nCrawl-delay: 7\nDisallow: /m\n\nUser-agent: *\nCrawl-delay: 3\n";
         let r = rules(body);
         assert_eq!(r.crawl_delay(UA), Some(Duration::from_secs(7)));
         assert_eq!(r.crawl_delay("other"), Some(Duration::from_secs(3)));
         let named_without =
-            rules("User-agent: marauders-map\nDisallow: /x\n\nUser-agent: *\nCrawl-delay: 3\n");
+            rules("User-agent: marauders-scrape\nDisallow: /x\n\nUser-agent: *\nCrawl-delay: 3\n");
         assert_eq!(named_without.crawl_delay(UA), None);
         assert_eq!(
             rules("User-agent: *\nCrawl-delay: nan\n").crawl_delay("x"),
@@ -624,8 +627,9 @@ mod tests {
 
     #[test]
     fn crawl_delay_does_not_end_agent_list() {
-        let r =
-            rules("User-agent: marauders-map\nCrawl-delay: 7\nUser-agent: other\nDisallow: /x\n");
+        let r = rules(
+            "User-agent: marauders-scrape\nCrawl-delay: 7\nUser-agent: other\nDisallow: /x\n",
+        );
         assert!(!r.allows(b"/x", UA));
         assert!(!r.allows(b"/x", "other"));
     }
@@ -642,7 +646,10 @@ mod tests {
 
     #[test]
     fn product_token_stops_at_first_invalid_char() {
-        assert_eq!(product_token("marauders-map (+https://x)"), "marauders-map");
+        assert_eq!(
+            product_token("marauders-scrape (+https://x)"),
+            "marauders-scrape"
+        );
         assert_eq!(product_token("bot2/1.0"), "bot2");
         assert_eq!(product_token("bot 2"), "bot");
         let r = rules("User-agent: bot2 (contact)\nDisallow: /x\n");
@@ -654,7 +661,7 @@ mod tests {
         let long = format!("/{}", "a".repeat(3000));
         let other_only = rules("User-agent: other\nDisallow: /x\n");
         assert!(other_only.allows(long.as_bytes(), UA));
-        let with_rules = rules("User-agent: marauders-map\nDisallow: /x\n");
+        let with_rules = rules("User-agent: marauders-scrape\nDisallow: /x\n");
         assert!(!with_rules.allows(long.as_bytes(), UA));
     }
 
@@ -791,8 +798,8 @@ mod tests {
         fn arbitrary_bytes_never_panic(bytes in proptest::collection::vec(any::<u8>(), 0..4096), path in proptest::collection::vec(any::<u8>(), 0..512)) {
             let text = String::from_utf8_lossy(&bytes);
             if let Parsed::Rules(r) = RobotsTxt::parse(&text) {
-                let _ = r.allows(&path, "marauders-map");
-                let _ = r.crawl_delay("marauders-map");
+                let _ = r.allows(&path, "marauders-scrape");
+                let _ = r.crawl_delay("marauders-scrape");
             }
         }
     }
