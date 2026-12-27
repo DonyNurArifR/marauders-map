@@ -56,8 +56,8 @@ Public core functions: `fetch`, `measure`, `classify`, `check_request`, `plan`,
 ## Errors
 
 The core error type has these variants: `Config`, `InvalidUrl`, `Timeout`,
-`Network`, `BodyTooLarge`, `Extraction`, `RequiredMissing`, `Cache` and
-`Internal`.
+`SpacingLimit`, `Network`, `BodyTooLarge`, `Extraction`, `RequiredMissing`,
+`Cache` and `Internal`.
 
 Refusals and stops are not errors. A site's refusal, a robots disallow and an
 SSRF block all come back as `FetchPlan::StopAndReport` on a successful result.
