@@ -136,7 +136,7 @@ impl Default for Config {
             max_body_bytes: 10 * 1024 * 1024,
             max_redirects: 5,
             user_agent: format!(
-                "marauders-map/{} (+https://pypi.org/project/marauders-map/)",
+                "marauders-map/{} (+https://pypi.org/project/marauders-scrape/)",
                 env!("CARGO_PKG_VERSION")
             ),
             accept: DEFAULT_ACCEPT.to_owned(),

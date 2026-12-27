@@ -75,7 +75,7 @@ shown; each field is validated on entry to `fetch`.
 | `total_timeout` | 30 s | Covers all attempts and backoff for one request. Per-host spacing waits do not count |
 | `max_body_bytes` | 10 MiB | Counts decoded bytes |
 | `max_redirects` | 5 | Followed by hand |
-| `user_agent` | `marauders-map/<version> (+https://pypi.org/project/marauders-map/)` | |
+| `user_agent` | `marauders-map/<version> (+https://pypi.org/project/marauders-scrape/)` | |
 | `robots` | `respect` | `ignore` warns on every result |
 | `ssrf` | `block` | `allow` warns on every result |
 | `cookies` | on | One in-memory jar per client; never written to disk |
@@ -433,7 +433,7 @@ are hidden from the docs: they serve the bindings and are not part of the API.
 
 The Python package and the `marauders-core` crate share one version, from the
 workspace `Cargo.toml`. Before 1.0, breaking changes come with a minor version
-bump. There is no changelog yet, and nothing is published to PyPI or crates.io. Schema files have no version field in this release.
+bump. Changes are listed in `CHANGELOG.md`. Schema files have no version field in this release.
 
 ## Runtime and concurrency
 

@@ -156,7 +156,7 @@ jobs:
             if python -m pip download --no-cache-dir --no-deps --only-binary=:all: \
               --index-url https://test.pypi.org/simple/ \
               --platform "$TAG" --python-version 3.10 --implementation cp --abi abi3 \
-              --dest fetched "marauders-map==$VERSION"; then
+              --dest fetched "marauders-scrape==$VERSION"; then
               break
             fi
             [ "$attempt" -lt 10 ] || exit 1
@@ -180,7 +180,7 @@ jobs:
           sdist=$(basename built-sdist/*.tar.gz)
           for attempt in 1 2 3 4 5 6 7 8 9 10; do
             if curl -fsS -H 'Cache-Control: no-cache' -o release.json \
-              "https://test.pypi.org/pypi/marauders-map/$VERSION/json" &&
+              "https://test.pypi.org/pypi/marauders-scrape/$VERSION/json" &&
               url=$(python scripts/release_version.py url "$sdist" < release.json); then
               break
             fi

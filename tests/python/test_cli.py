@@ -222,7 +222,7 @@ def test_missing_typer_prints_install_hint(
     monkeypatch.setitem(sys.modules, "typer", None)
     code, out, err = run(["version"], capsys)
     assert code == 1
-    assert "marauders-map[cli]" in err
+    assert "marauders-scrape[cli]" in err
     assert "Traceback" not in err and "Traceback" not in out
 
 
