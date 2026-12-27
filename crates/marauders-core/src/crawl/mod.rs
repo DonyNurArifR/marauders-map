@@ -646,7 +646,7 @@ fn host_ready(
     }
     let busy = in_flight.get(&host_key(url)).copied().unwrap_or(0);
     let waiting = url.host_str().is_some_and(|host| gate.has_unstarted(host));
-    busy < cap && !waiting && limits::next_start(url).is_none_or(|next| next <= now)
+    busy < cap && !waiting && limits::ready(url, now)
 }
 
 /// Seeds the frontier (seeds, then sitemap URLs when `sitemaps` is set), then

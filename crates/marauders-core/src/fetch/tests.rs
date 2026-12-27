@@ -1222,3 +1222,199 @@ fn header_challenge_on_200_and_202_stops_without_body_read() {
         assert!(t.body_reads().is_empty(), "status {status}: body read");
     }
 }
+
+/// Holds the first page request back before it "reaches the server", as a
+/// cold connection does, and records when each page request arrives.
+struct SlowFirstSend {
+    inner: Arc<FakeTransport>,
+    lag: Duration,
+    lagged: Mutex<bool>,
+    arrivals: Mutex<Vec<Instant>>,
+}
+
+impl SlowFirstSend {
+    fn new(inner: Arc<FakeTransport>, lag: Duration) -> Self {
+        Self {
+            inner,
+            lag,
+            lagged: Mutex::new(false),
+            arrivals: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn gap(&self) -> Duration {
+        let mut at = self.arrivals.lock().unwrap().clone();
+        at.sort();
+        assert_eq!(at.len(), 2, "two page requests");
+        at[1] - at[0]
+    }
+}
+
+impl Transport for SlowFirstSend {
+    fn get(
+        &self,
+        req: crate::guard::pinning::GetRequest,
+    ) -> BoxFuture<'_, Result<crate::guard::pinning::Head, Error>> {
+        Box::pin(async move {
+            if req.url.path() != "/robots.txt" {
+                let first = !std::mem::replace(&mut *self.lagged.lock().unwrap(), true);
+                if first {
+                    tokio::time::sleep(self.lag).await;
+                }
+                self.arrivals.lock().unwrap().push(Instant::now());
+            }
+            self.inner.get(req).await
+        })
+    }
+
+    fn pin(&self, host: &str, addrs: &[std::net::IpAddr]) {
+        self.inner.pin(host, addrs);
+    }
+}
+
+/// Two fetches of one host, the first one slow to leave. Returns the gap
+/// between their arrivals. The first fetch also fetches robots.txt.
+fn arrival_gap(host: &str, robots: &str, delay: Duration, concurrent: bool) -> Duration {
+    let fake = Arc::new(FakeTransport::default());
+    fake.reply(
+        &format!("https://{host}/robots.txt"),
+        200,
+        &[("content-type", "text/plain")],
+        robots.as_bytes(),
+    );
+    let page = format!("https://{host}/p");
+    for _ in 0..2 {
+        fake.reply(
+            &page,
+            200,
+            &[("content-type", "text/html")],
+            b"<p>hello</p>",
+        );
+    }
+    let slow = Arc::new(SlowFirstSend::new(fake, Duration::from_millis(500)));
+    let guard = RunGuard::new(
+        Config::builder().per_host_delay(delay).build().unwrap(),
+        Arc::new(MapResolver::default().with(host, &["93.184.216.34"])),
+        Arc::clone(&slow) as Arc<dyn Transport>,
+    );
+    let url = Url::parse(&page).unwrap();
+    let run = || {
+        block_on(fetch_with(&guard, &TokioPause, &url))
+            .unwrap()
+            .unwrap()
+    };
+    if concurrent {
+        std::thread::scope(|scope| {
+            scope.spawn(run);
+            scope.spawn(run);
+        });
+    } else {
+        run();
+        run();
+    }
+    slow.gap()
+}
+
+#[test]
+fn slow_first_send_does_not_shrink_the_gap() {
+    let delay = Duration::from_millis(400);
+    let gap = arrival_gap("slow-send.test", "", delay, false);
+    assert!(gap >= delay, "arrived {gap:?} apart");
+}
+
+#[test]
+fn slow_first_send_does_not_shrink_the_crawl_delay() {
+    let robots = "User-agent: *\nCrawl-delay: 1\n";
+    let gap = arrival_gap("slow-crawl-delay.test", robots, Duration::ZERO, false);
+    assert!(gap >= Duration::from_secs(1), "arrived {gap:?} apart");
+}
+
+#[test]
+fn request_on_its_way_holds_back_the_next_one() {
+    // The first send takes longer than the delay, with a free second slot.
+    let delay = Duration::from_millis(400);
+    let gap = arrival_gap("slow-concurrent.test", "", delay, true);
+    assert!(gap >= delay, "arrived {gap:?} apart");
+}
+
+/// Never answers the first page request; answers the others from `inner`.
+struct FirstSendHangs {
+    inner: Arc<FakeTransport>,
+    sends: Mutex<Vec<Instant>>,
+}
+
+impl Transport for FirstSendHangs {
+    fn get(
+        &self,
+        req: crate::guard::pinning::GetRequest,
+    ) -> BoxFuture<'_, Result<crate::guard::pinning::Head, Error>> {
+        Box::pin(async move {
+            let first = {
+                let mut sends = self.sends.lock().unwrap();
+                sends.push(Instant::now());
+                sends.len() == 1
+            };
+            if first {
+                std::future::pending::<()>().await;
+            }
+            self.inner.get(req).await
+        })
+    }
+
+    fn pin(&self, host: &str, addrs: &[std::net::IpAddr]) {
+        self.inner.pin(host, addrs);
+    }
+}
+
+/// A fetch queued behind one that is never answered. The wait for the host's
+/// turn is not part of its `total_timeout`, so it is still sent.
+fn queued_behind_a_hung_fetch(host: &str, concurrency: u16) {
+    let (delay, total) = (Duration::from_millis(500), Duration::from_secs(10));
+    let fake = Arc::new(FakeTransport::default());
+    let page = format!("https://{host}/p");
+    fake.reply(
+        &page,
+        200,
+        &[("content-type", "text/html")],
+        b"<p>hello</p>",
+    );
+    let hung = Arc::new(FirstSendHangs {
+        inner: fake,
+        sends: Mutex::new(Vec::new()),
+    });
+    let guard = RunGuard::new(
+        Config::builder()
+            .robots(RobotsMode::Ignore)
+            .per_host_delay(delay)
+            .per_host_concurrency(concurrency)
+            .total_timeout(total)
+            .retries(0)
+            .build()
+            .unwrap(),
+        Arc::new(MapResolver::default().with(host, &["93.184.216.34"])),
+        Arc::clone(&hung) as Arc<dyn Transport>,
+    );
+    let url = Url::parse(&page).unwrap();
+    let run = || block_on(fetch_with(&guard, &TokioPause, &url)).unwrap();
+    let (first, second) = std::thread::scope(|scope| {
+        let first = scope.spawn(run);
+        std::thread::sleep(Duration::from_millis(100));
+        let second = run();
+        (first.join().unwrap(), second)
+    });
+    assert!(matches!(first, Err(Error::Timeout(_))), "{first:?}");
+    assert_eq!(second.map(|r| r.status).ok(), Some(200), "queued fetch");
+    let sends = hung.sends.lock().unwrap();
+    let gap = sends[1] - sends[0];
+    assert!(gap + Duration::from_millis(50) >= total + delay, "{gap:?}");
+}
+
+#[test]
+fn waiting_for_an_unanswered_request_is_not_timed() {
+    queued_behind_a_hung_fetch("hung-head.test", 2);
+}
+
+#[test]
+fn waiting_for_a_host_slot_is_not_timed() {
+    queued_behind_a_hung_fetch("hung-slot.test", 1);
+}
