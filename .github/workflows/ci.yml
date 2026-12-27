@@ -60,6 +60,12 @@ jobs:
           PYO3_PYTHON: ${{ steps.py.outputs.python-path }}
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
+      # The committed C header must match what cbindgen generates (pinned in Cargo.lock).
+      - name: C header is up to date
+        env:
+          PYO3_PYTHON: ${{ steps.py.outputs.python-path }}
+        run: cargo test --locked -p marauders-ffi --test header
+
       - name: Dependency policy
         run: cargo deny check
 
@@ -101,10 +107,18 @@ jobs:
       - name: Rust toolchain from rust-toolchain.toml
         run: rustup show
 
+      # The C ABI leak check runs the C smoke program under valgrind on Linux.
+      # There a missing valgrind or C compiler fails the job; elsewhere the test
+      # skips with the reason printed.
+      - name: Valgrind for the C ABI leak check
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y valgrind
+
       - name: Rust tests
         env:
           PYO3_PYTHON: ${{ steps.py.outputs.python-path }}
           MARAUDERS_TEST_PYTHON: ${{ steps.py.outputs.python-path }}
+          MARAUDERS_REQUIRE_C_TESTS: ${{ startsWith(matrix.os, 'ubuntu') && '1' || '0' }}
         run: cargo test --locked --workspace
 
   python:
