@@ -146,6 +146,15 @@ pub(crate) struct NativeTurn {
 
 #[pymethods]
 impl NativeTurn {
+    /// The page's response head arrived: the host's delay counts from now.
+    fn answered(&self) {
+        if let Ok(mut turn) = self.turn.lock()
+            && let Some(turn) = turn.as_mut()
+        {
+            turn.answered();
+        }
+    }
+
     fn release(&self) {
         if let Ok(mut turn) = self.turn.lock() {
             turn.take();

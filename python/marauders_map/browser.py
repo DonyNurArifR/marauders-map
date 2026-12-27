@@ -227,6 +227,8 @@ class _Render:
         self.guard = guard
         self.stops = stops
         self.main_frame = ""
+        #: The host turn of the page's own request.
+        self.turn: Any = None
         #: A stop for the page itself: the render ends with it.
         self.stop: dict[str, Any] | None = None
         #: Set once the page is a stop: no further request leaves.
@@ -486,6 +488,17 @@ class _Worker:
         """A response that the page has not seen yet."""
         command: dict[str, Any] = {"requestId": event["requestId"]}
         status = int(event.get("responseStatusCode") or 0)
+        render = self.current
+        # The host's delay counts from the page's response head. 407 is the
+        # proxy asking for credentials: nothing has reached the host yet.
+        if (
+            render is not None
+            and render.turn is not None
+            and status not in (0, 407)
+            and event.get("resourceType") == "Document"
+            and event.get("frameId") == render.main_frame
+        ):
+            render.turn.answered()
         headers = list(event.get("responseHeaders") or [])
         try:
             url = str(event["request"]["url"])
@@ -554,6 +567,7 @@ class _Worker:
                     service_workers="block",
                     accept_downloads=False,
                 )
+                render.turn = turn
                 self.current = render
                 try:
                     result = self.visit(context, url, render)

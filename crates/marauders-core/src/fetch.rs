@@ -35,7 +35,7 @@ use crate::crawl::{HostGate, is_host_stop};
 use crate::error::Error;
 use crate::guard::pinning::{BoxFuture, GetRequest, Head, RawResponse, read_capped};
 use crate::guard::{Decision, RunGuard, effective_delay};
-use crate::limits::{self, HostSlot};
+use crate::limits::{self, HostSlot, Sending};
 use crate::measure::measure;
 use crate::normalize::normalize;
 use crate::plan::plan;
@@ -348,7 +348,7 @@ async fn fetch_inner(
         // The spacing point: the crawl may now dispatch the host's next request
         // (fix round 2, A). Nothing awaits between this and the reservation.
         gate.start(url);
-        slot.space(delay, deadline).await?;
+        let sending = slot.space(delay, deadline).await?;
         // The host may have stopped while this hop waited for its slot.
         if let Some(refused) = refusal(gate, &request_url, &current, &warnings) {
             return Ok(refused);
@@ -358,7 +358,8 @@ async fn fetch_inner(
             url: &current,
             spacing: delay,
         };
-        let head = match send_with_retries(guard, pause, hop, deadline, mode, gate).await? {
+        let head = match send_with_retries(guard, pause, hop, sending, deadline, mode, gate).await?
+        {
             Arrived::Body(resp) => {
                 if mode == Mode::Raw {
                     return raw_body(&request_url, &current, resp, warnings, cfg.max_body_bytes);
@@ -893,6 +894,7 @@ async fn send_with_retries(
     guard: &RunGuard,
     pause: &dyn Pause,
     hop: Slotted<'_>,
+    mut sending: Sending,
     deadline: Deadline,
     mode: Mode,
     gate: &HostGate,
@@ -906,7 +908,7 @@ async fn send_with_retries(
         if remaining.is_zero() {
             return Err(deadline.expired());
         }
-        let result = match guard
+        let sent = guard
             .transport
             .get(GetRequest {
                 url: url.clone(),
@@ -914,8 +916,10 @@ async fn send_with_retries(
                 timeout: remaining,
                 max_body_bytes: cfg.max_body_bytes,
             })
-            .await
-        {
+            .await;
+        // The head is here, or never will be: the host's delay counts from now.
+        drop(sending);
+        let result = match sent {
             Err(e) => Err(e),
             Ok(head) => arrive(url, head, cfg, mode).await,
         };
@@ -936,9 +940,10 @@ async fn send_with_retries(
         }
         tracing::debug!(attempt, delay_ms = delay.as_millis(), "retrying");
         pause.pause(delay).await;
-        if slot.space(spacing, deadline).await.is_err() {
+        let Ok(next) = slot.space(spacing, deadline).await else {
             return settle(result);
-        }
+        };
+        sending = next;
         // A retry is a request to the host: not sent once the host has stopped.
         if url.host_str().and_then(|host| gate.get(host)).is_some() {
             return settle(result);

@@ -427,17 +427,47 @@ def test_page_slots_limit(site: Site) -> None:
         assert site.max_active == expected
 
 
-def test_browser_respects_per_host_delay(site: Site) -> None:
-    site.routes["/"] = page(f"<main>{FILLER}</main>")
-    from marauders_map.browser import BrowserSession
+@pytest.mark.parametrize("slow_step", ["none", "start", "connect"])
+@pytest.mark.parametrize("crawl_delay", [False, True])
+def test_browser_respects_per_host_delay(
+    site: Site, monkeypatch: pytest.MonkeyPatch, slow_step: str, crawl_delay: bool
+) -> None:
+    """The gap between requests as the server sees them, also when the first
+    one is slow to leave: at browser start, or while connecting."""
+    from marauders_map import browser
 
-    with BrowserSession(local(per_host_delay=1.5)) as session:
+    if slow_step != "none":
+        owner, name = (
+            (browser._Worker, "start")
+            if slow_step == "start"
+            else (browser.FilterProxy, "_connect")
+        )
+        real = getattr(owner, name)
+        calls: list[int] = []
+
+        def slow(*args: Any) -> Any:
+            calls.append(1)
+            if len(calls) == 1:
+                time.sleep(1.0)
+            return real(*args)
+
+        monkeypatch.setattr(owner, name, slow)
+    site.routes["/"] = page(f"<main>{FILLER}</main>")
+    config = local(per_host_delay=1.5)
+    delay = 1.5
+    if crawl_delay:
+        site.routes["/robots.txt"] = Reply(
+            "User-agent: *\nCrawl-delay: 2\n", content_type="text/plain"
+        )
+        config = local(per_host_delay=0.5, robots="respect")
+        delay = 2.0
+    with browser.BrowserSession(config) as session:
         session.render(site.url("/"))
         session.render(site.url("/"))
     # The delay is between request starts, so measure where they arrive. Timing
     # from the end of the first render depends on how long that render took.
     first, second = [t for t, r in zip(site.arrivals, site.requests, strict=True) if r[1] == "/"]
-    assert second - first >= 1.2
+    assert second - first >= delay - 0.05
 
 
 def test_context_isolated_between_urls(site: Site) -> None:

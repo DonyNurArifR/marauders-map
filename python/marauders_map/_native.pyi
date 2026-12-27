@@ -55,6 +55,7 @@ def extract_links(html: str, url: str, follow_nofollow: bool) -> list[str]:
 class HostTurn:
     """A held host slot."""
 
+    def answered(self) -> None: ...
     def release(self) -> None: ...
 
 class Guard:
