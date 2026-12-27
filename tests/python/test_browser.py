@@ -433,9 +433,11 @@ def test_browser_respects_per_host_delay(site: Site) -> None:
 
     with BrowserSession(local(per_host_delay=1.5)) as session:
         session.render(site.url("/"))
-        started = time.monotonic()
         session.render(site.url("/"))
-        assert time.monotonic() - started >= 1.2
+    # The delay is between request starts, so measure where they arrive. Timing
+    # from the end of the first render depends on how long that render took.
+    first, second = [t for t, r in zip(site.arrivals, site.requests, strict=True) if r[1] == "/"]
+    assert second - first >= 1.2
 
 
 def test_context_isolated_between_urls(site: Site) -> None:
