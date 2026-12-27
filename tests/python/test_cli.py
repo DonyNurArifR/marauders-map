@@ -553,6 +553,8 @@ def test_stdout_that_cannot_encode_the_text_does_not_crash(tmp_path: pathlib.Pat
     )
     env = {
         "PATH": "",
+        # Windows Python cannot start without it.
+        "SYSTEMROOT": os.environ.get("SYSTEMROOT", ""),
         "PYTHONIOENCODING": "cp1252",
         "HOME": str(tmp_path),
         "USERPROFILE": str(tmp_path),
