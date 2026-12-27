@@ -16,6 +16,7 @@ use super::{Pause, TokioPause, fetch, fetch_with, retry_after_delay};
 use crate::config::{Config, ConfigBuilder, RobotsMode, SsrfMode};
 use crate::crawl::HostGate;
 use crate::error::Error;
+use crate::guard::check_request;
 use crate::guard::pinning::{BoxFuture, Transport};
 use crate::guard::{PROXY_PINNING_WARNING, RunGuard};
 use crate::resolver::Resolver;
@@ -775,7 +776,7 @@ fn retry_after_delay_is_capped_at_60s() {
 /// Asserts the host of `url` is held for about `want` from now (the registry
 /// value, not a wait).
 fn assert_held_for(url: &Url, want: Duration) {
-    let held = crate::limits::next_start(url)
+    let held = crate::limits::deferred(url)
         .expect("a Retry-After 503 defers the host")
         .saturating_duration_since(tokio::time::Instant::now());
     assert!(
@@ -858,11 +859,11 @@ fn body_hang_is_bounded_by_deadline() {
 }
 
 #[test]
-fn spacing_past_deadline_is_timeout_and_never_sent_with_zero_timeout() {
+fn spacing_longer_than_total_timeout_is_waited_out() {
     let t = Arc::new(FakeTransport::default());
     let r = resolver_for("spacing-deadline.test", "93.184.216.52");
     let cfg = fake_cfg()
-        .per_host_delay(Duration::from_secs(5))
+        .per_host_delay(Duration::from_secs(2))
         .total_timeout(Duration::from_millis(1500))
         .build()
         .unwrap();
@@ -876,15 +877,16 @@ fn spacing_past_deadline_is_timeout_and_never_sent_with_zero_timeout() {
             .unwrap()
             .is_ok()
     );
-    let err = block_on(fetch_with(
+    let started = Instant::now();
+    let r = block_on(fetch_with(
         &guard,
         &TokioPause,
         &Url::parse(second).unwrap(),
     ))
     .unwrap()
-    .unwrap_err();
-    assert!(matches!(err, Error::Timeout(_)), "got {err:?}");
-    assert_eq!(t.sent().len(), 1, "the second request must not be sent");
+    .unwrap();
+    assert_eq!(r.status, 200);
+    assert!(started.elapsed() >= Duration::from_millis(1500));
 }
 
 #[test]
@@ -1139,20 +1141,20 @@ fn challenge_503_is_not_retried() {
 }
 
 #[test]
-fn retry_spacing_past_deadline_returns_last_response() {
+fn retry_waits_for_spacing_outside_the_deadline() {
     let t = Arc::new(FakeTransport::default());
     t.reply(
         "https://crawl60.test/robots.txt",
         200,
         &[],
-        b"User-agent: *\nCrawl-delay: 60\n",
+        b"User-agent: *\nCrawl-delay: 2\n",
     );
     let url = "https://crawl60.test/page";
     t.reply(url, 503, &[("Retry-After", "0")], b"");
     t.reply(url, 200, &[("Content-Type", "text/html")], HTML);
     let cfg = Config::builder()
         .connect_timeout(Duration::from_secs(1))
-        .total_timeout(Duration::from_secs(30))
+        .total_timeout(Duration::from_millis(1500))
         .per_host_delay(Duration::ZERO)
         .build()
         .unwrap();
@@ -1164,15 +1166,10 @@ fn retry_spacing_past_deadline_returns_last_response() {
         &TokioPause,
         url,
     );
-    let r = r.expect("spacing past the deadline must return the last response, not Err");
-    assert_eq!(r.status, 503);
-    assert!(
-        matches!(r.plan, FetchPlan::StopAndReport { .. }),
-        "plan {:?}",
-        r.plan
-    );
-    assert_eq!(t.sent().iter().filter(|s| s.url == url).count(), 1);
-    assert!(started.elapsed() < Duration::from_secs(5));
+    let r = r.expect("a spacing wait is not part of the deadline");
+    assert_eq!(r.status, 200);
+    assert_eq!(t.sent().iter().filter(|s| s.url == url).count(), 2);
+    assert!(started.elapsed() >= Duration::from_secs(2));
 }
 
 #[test]
@@ -1763,5 +1760,313 @@ fn probe_searches_what_arrived_before_an_error_or_a_stall() {
         .unwrap();
         assert_interstitial(&r);
         assert_eq!(t.sent().len(), 1, "{host}");
+    }
+}
+
+// ---- The cache never crosses a session ----
+
+/// A loopback site: `/login` sets a session cookie and links to `/acct`, whose
+/// body names the cookie it was sent. `/vary?X` answers with `Vary: X`.
+fn session_site() -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let target = request.split(' ').nth(1).unwrap_or("/");
+                let filler = "Lorem ipsum dolor sit amet, consectetur. ".repeat(8);
+                let mut extra = String::new();
+                let mut body = format!("<p>{filler}</p>");
+                if target == "/login" {
+                    extra.push_str("Set-Cookie: sid=ONE; Path=/\r\n");
+                    body.push_str("<a href=\"/acct\">account</a>");
+                } else if let Some(vary) = target.strip_prefix("/vary?") {
+                    extra = format!("Vary: {vary}\r\n");
+                } else if request.to_ascii_lowercase().contains("sid=one") {
+                    body.push_str("<b>signed in</b>");
+                }
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            });
+        }
+    });
+    base
+}
+
+fn cached_cfg() -> Config {
+    live()
+        .per_host_delay(Duration::ZERO)
+        .cache(Some(Arc::new(crate::cache::MemoryCache::new(64, 1 << 20))))
+        .build()
+        .unwrap()
+}
+
+fn crawl_all(seed: &str, cfg: &Config) -> Vec<FetchResult> {
+    crate::crawl::crawl(vec![Url::parse(seed).unwrap()], cfg)
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+#[test]
+fn a_page_fetched_with_a_cookie_is_not_cached() {
+    let base = session_site();
+    let cfg = cached_cfg();
+    let first = crawl_all(&format!("{base}/login"), &cfg);
+    assert!(
+        first
+            .iter()
+            .any(|r| r.body.as_deref().unwrap().contains("signed in"))
+    );
+    let second = fetch(&Url::parse(&format!("{base}/acct")).unwrap(), &cfg).unwrap();
+    assert!(
+        !second.from_cache,
+        "a session's page was served to another run"
+    );
+    assert!(!second.body.unwrap().contains("signed in"));
+}
+
+#[test]
+fn a_cached_page_is_not_served_to_a_request_with_a_cookie() {
+    let base = session_site();
+    let cfg = cached_cfg();
+    fetch(&Url::parse(&format!("{base}/acct")).unwrap(), &cfg).unwrap();
+    let run = crawl_all(&format!("{base}/login"), &cfg);
+    let acct = run.iter().find(|r| r.url.path() == "/acct").unwrap();
+    assert!(!acct.from_cache);
+    assert!(acct.body.as_deref().unwrap().contains("signed in"));
+}
+
+#[test]
+fn a_response_that_varies_by_credentials_is_not_cached() {
+    let base = session_site();
+    let cfg = cached_cfg();
+    for vary in ["Cookie", "Accept-Encoding,%20authorization", "*"] {
+        let target = Url::parse(&format!("{base}/vary?{}", vary.replace("%20", ""))).unwrap();
+        fetch(&target, &cfg).unwrap();
+        assert!(!fetch(&target, &cfg).unwrap().from_cache, "Vary: {vary}");
+    }
+}
+
+// ---- Public check, deferred hosts and spacing waits ----
+
+/// A loopback site that records each path and the most requests in flight.
+/// `answer` gives the status line, extra headers and body for a path.
+struct Recorder {
+    base: String,
+    paths: Arc<Mutex<Vec<String>>>,
+    peak: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Recorder {
+    fn hits(&self) -> Vec<String> {
+        self.paths.lock().unwrap().clone()
+    }
+}
+
+fn recorder(delay: Duration, answer: fn(&str) -> (&'static str, &'static str)) -> Recorder {
+    use std::io::{Read, Write};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let paths = Arc::new(Mutex::new(Vec::new()));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let live = Arc::new(AtomicUsize::new(0));
+    let (seen, top) = (Arc::clone(&paths), Arc::clone(&peak));
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let (seen, top, live) = (Arc::clone(&seen), Arc::clone(&top), Arc::clone(&live));
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let target = request.split(' ').nth(1).unwrap_or("/").to_owned();
+                seen.lock().unwrap().push(target.clone());
+                top.fetch_max(live.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                std::thread::sleep(delay);
+                live.fetch_sub(1, Ordering::SeqCst);
+                let (status, extra) = answer(&target);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Type: text/html\r\n{extra}Content-Length: 2\r\nConnection: close\r\n\r\nok"
+                );
+            });
+        }
+    });
+    Recorder { base, paths, peak }
+}
+
+fn page_url(site: &Recorder, path: &str) -> Url {
+    Url::parse(&format!("{}{path}", site.base)).unwrap()
+}
+
+fn respect() -> ConfigBuilder {
+    live()
+        .robots(RobotsMode::Respect)
+        .per_host_delay(Duration::ZERO)
+}
+
+#[test]
+fn check_request_takes_the_host_slot_and_spacing() {
+    let site = recorder(Duration::from_millis(100), |_| ("404 Not Found", ""));
+    let cfg = respect()
+        .per_host_concurrency(1)
+        .per_host_delay(Duration::from_millis(200))
+        .build()
+        .unwrap();
+    let started = Instant::now();
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| check_request(&page_url(&site, "/a"), &cfg).unwrap());
+        }
+    });
+    assert_eq!(site.hits().len(), 4);
+    assert_eq!(site.peak.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(started.elapsed() >= Duration::from_millis(900));
+}
+
+#[test]
+fn check_request_waits_for_a_held_host() {
+    let site = recorder(Duration::ZERO, |_| ("404 Not Found", ""));
+    let target = page_url(&site, "/a");
+    let hold = crate::limits::try_hold_host(&target).unwrap();
+    let cfg = respect().build().unwrap();
+    std::thread::scope(|scope| {
+        scope.spawn(|| check_request(&target, &cfg).unwrap());
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(site.hits().len(), 0, "sent to a held host");
+        drop(hold);
+    });
+    assert_eq!(site.hits(), ["/robots.txt"]);
+}
+
+#[test]
+fn check_request_has_one_overall_deadline() {
+    let site = recorder(Duration::from_millis(800), |_| {
+        ("302 Found", "Location: /robots.txt\r\n")
+    });
+    let cfg = respect()
+        .connect_timeout(Duration::from_secs(1))
+        .total_timeout(Duration::from_secs(1))
+        .build()
+        .unwrap();
+    let started = Instant::now();
+    let got = check_request(&page_url(&site, "/"), &cfg);
+    assert!(matches!(got, Err(Error::Timeout(_))), "{got:?}");
+    assert!(started.elapsed() < Duration::from_secs(3));
+}
+
+#[test]
+fn a_deferred_host_gets_no_request_and_a_rate_limited_result() {
+    for robots in [RobotsMode::Ignore, RobotsMode::Respect] {
+        let site = recorder(Duration::ZERO, |path| {
+            if path == "/robots.txt" {
+                ("404 Not Found", "")
+            } else {
+                ("503 Service Unavailable", "Retry-After: 60\r\n")
+            }
+        });
+        let cfg = respect().robots(robots).build().unwrap();
+        fetch(&page_url(&site, "/"), &cfg).unwrap();
+        let sent = site.hits().len();
+        let next = fetch(&page_url(&site, "/other"), &cfg).unwrap();
+        assert!(
+            matches!(
+                next.plan,
+                FetchPlan::StopAndReport {
+                    reason: StopReason::RateLimited {
+                        retry_after_secs: Some(50..=60)
+                    }
+                }
+            ),
+            "{:?}",
+            next.plan
+        );
+        assert_eq!(next.status, 0);
+        assert!(matches!(
+            check_request(&page_url(&site, "/"), &cfg).unwrap(),
+            Some(StopReason::RateLimited { .. }) | None
+        ));
+        assert_eq!(site.hits().len(), sent, "sent to a deferred host");
+    }
+}
+
+#[test]
+fn robots_429_retry_after_is_not_retried_early() {
+    let site = recorder(Duration::ZERO, |_| {
+        ("429 Too Many Requests", "Retry-After: 60\r\n")
+    });
+    let cfg = respect().build().unwrap();
+    let got = check_request(&page_url(&site, "/"), &cfg).unwrap();
+    assert_eq!(got, Some(StopReason::RobotsDisallowed));
+    assert_eq!(site.hits(), ["/robots.txt"]);
+}
+
+#[test]
+fn robots_429_short_retry_after_is_waited_out() {
+    let site = recorder(Duration::ZERO, |_| {
+        ("429 Too Many Requests", "Retry-After: 6\r\n")
+    });
+    let cfg = respect().build().unwrap();
+    let started = Instant::now();
+    check_request(&page_url(&site, "/"), &cfg).unwrap();
+    assert!(started.elapsed() >= Duration::from_secs(6));
+    assert_eq!(site.hits().len(), 2);
+}
+
+#[test]
+fn crawl_delay_above_total_timeout_still_follows_a_redirect() {
+    let site = recorder(Duration::ZERO, |path| match path {
+        "/robots.txt" => ("404 Not Found", ""),
+        "/" => ("302 Found", "Location: /en\r\n"),
+        _ => ("200 OK", ""),
+    });
+    let cfg = respect()
+        .per_host_delay(Duration::from_secs(2))
+        .connect_timeout(Duration::from_secs(1))
+        .total_timeout(Duration::from_millis(1500))
+        .build()
+        .unwrap();
+    assert_eq!(fetch(&page_url(&site, "/"), &cfg).unwrap().status, 200);
+}
+
+#[test]
+fn a_public_guard_check_waits_for_a_held_host() {
+    let site = recorder(Duration::ZERO, |_| ("404 Not Found", ""));
+    let target = page_url(&site, "/a");
+    let cfg = respect().build().unwrap();
+    for with_addresses in [false, true] {
+        let guard = block_on({
+            let cfg = cfg.clone();
+            async move { RunGuard::with_reqwest(cfg).unwrap() }
+        })
+        .unwrap();
+        let before = site.hits().len();
+        let hold = crate::limits::try_hold_host(&target).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                block_on(async {
+                    if with_addresses {
+                        guard.check_with_addresses(&target).await.unwrap();
+                    } else {
+                        guard.check(&target).await.unwrap();
+                    }
+                })
+                .unwrap();
+            });
+            std::thread::sleep(Duration::from_millis(200));
+            assert_eq!(site.hits().len(), before, "sent to a held host");
+            drop(hold);
+        });
+        assert_eq!(site.hits().len(), before + 1);
     }
 }

@@ -59,6 +59,26 @@ int main(int argc, char **argv) {
     const char *kind = NULL;
     CHECK(mm_result_kind(res, &kind));
     EXPECT(kind != NULL);
+    const char *text = NULL;
+    CHECK(mm_result_plan(res, &text));
+    EXPECT(text != NULL);
+    CHECK(mm_result_stop_reason(res, &text));
+    EXPECT(text == NULL);
+    int64_t retry_after = 0;
+    CHECK(mm_result_retry_after(res, &retry_after));
+    EXPECT(retry_after == -1);
+    CHECK(mm_result_final_url(res, &text));
+    EXPECT(text != NULL && strcmp(text, url) == 0);
+    size_t warnings = 0;
+    CHECK(mm_result_warning_count(res, &warnings));
+    EXPECT(warnings > 0);
+    for (size_t i = 0; i < warnings; i++) {
+        CHECK(mm_result_warning(res, i, &text));
+        EXPECT(text != NULL);
+    }
+    CHECK(mm_result_warning(res, warnings, &text));
+    EXPECT(text == NULL);
+    EXPECT(mm_result_plan(NULL, &text) == MM_ERR_NULL_POINTER);
 
     /* Extraction: the result of mm_extract_json is its own allocation. */
     mm_extracted_t *ex = NULL;

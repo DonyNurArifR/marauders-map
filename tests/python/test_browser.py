@@ -93,8 +93,8 @@ class SplitGuard:
             return None
         return {"stop": None, "warnings": [], "crawl_delay": None, "addresses": ["127.0.0.1"]}
 
-    def check(self, url: str) -> dict[str, Any]:
-        return self._public(url) or self.real.check(url)
+    def check(self, url: str, wait: bool = False) -> dict[str, Any]:
+        return self._public(url) or self.real.check(url, wait)
 
     def admit(self, url: str) -> dict[str, Any]:
         return self._public(url) or self.real.admit(url)
@@ -257,9 +257,9 @@ def test_loopback_stays_behind_the_proxy_whatever_the_environment(
         admit = real.admit
         turn = real.turn
 
-        def check(self, url: str) -> dict[str, Any]:
+        def check(self, url: str, wait: bool = False) -> dict[str, Any]:
             threads.add(threading.get_ident())
-            return real.check(url)
+            return real.check(url, wait)
 
     site.routes["/"] = page(f"<main>{FILLER}</main>")
     assert render(site.url("/"), local(), Recording()).plan.kind == "use_http"
@@ -410,11 +410,20 @@ def test_browser_uses_configured_user_agent_without_proxy_headers(site: Site) ->
 def test_page_slots_limit(site: Site) -> None:
     # Two hosts: renders of one host never overlap.
     urls = [f"http://{host}:{site.port}/{i}" for i, host in enumerate(("127.0.0.1", "localhost"))]
-    for index in range(2):
-        site.routes[f"/{index}"] = Reply(f"<main>{FILLER}</main>", delay=1.0)
+    both = threading.Barrier(2)
+
+    def meet() -> None:
+        with contextlib.suppress(threading.BrokenBarrierError):
+            both.wait(20)
+
     for pages, expected in ((1, 1), (2, 2)):
+        for index in range(2):
+            # With two slots each reply waits for the other request.
+            site.routes[f"/{index}"] = Reply(
+                f"<main>{FILLER}</main>", delay=1.0, gate=meet if pages == 2 else None
+            )
         site.max_active = 0
-        config = local(browser_pages=pages, per_host_concurrency=8)
+        config = local(browser_pages=pages, per_host_concurrency=8, read_idle_timeout=60.0)
         results: list[str] = []
 
         def work(index: int, config: Config = config, results: list[str] = results) -> None:
@@ -541,9 +550,9 @@ class _RebindingGuard(SplitGuard):
         super().__init__(config)
         self.calls = 0
 
-    def check(self, url: str) -> dict[str, Any]:
+    def check(self, url: str, wait: bool = False) -> dict[str, Any]:
         self.calls += 1
-        answer = super().check(url)
+        answer = super().check(url, wait)
         if self.calls > 2:
             stop = {"reason": "ssrf_blocked", "address": "10.0.0.1"}
             return {**answer, "stop": stop, "addresses": []}
@@ -1371,37 +1380,125 @@ def test_renders_that_redirect_to_each_other_do_not_deadlock(site: Site) -> None
     assert [results[url].plan.kind for url in urls] == ["use_http"] * 2
 
 
-def test_a_subresource_to_a_held_host_is_not_sent(site: Site) -> None:
-    site.routes["/late"] = spa(_LATE_LOGIN)
+def test_a_subresource_to_a_held_host_is_not_sent(
+    site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from marauders_map import browser
+
+    # The first render holds its host until the second one is over, however
+    # long that takes.
+    monkeypatch.setattr(browser, "_WAIT_CAP_SECONDS", 90.0)
+    asked = threading.Event()
+    site.routes["/gate"] = Reply("x", content_type="text/plain", gate=lambda: asked.wait(60))
+    site.routes["/late"] = spa(
+        "fetch('/gate').then(() => {"
+        + render_into_root('<form><input type="password" name="p"></form>')
+        + "});"
+    )
     site.routes["/sub"] = Reply("x", content_type="text/plain")
     script = f"fetch('{_on('localhost', site, '/sub')}', {{mode: 'no-cors'}});"
     site.routes["/asks"] = spa(script + render_into_root(f"<main>{FILLER}</main>"))
     results: dict[str, FetchResult] = {}
-    cfg = local(browser_wait_selector="input, main")
+    cfg = local(browser_wait_selector="input, main", read_idle_timeout=90.0)
     held = _on("localhost", site, "/late")
     first = _in_thread(held, cfg, results)
-    _wait_for(lambda: "/late" in site.paths())
+    _wait_for(lambda: "/gate" in site.paths())
 
     asking = render(site.url("/asks"), cfg)
+    asked.set()
     first.join(30)
 
     assert asking.plan.kind == "use_http"
     assert "/sub" not in site.paths()
 
 
-def test_renders_queued_on_one_host_leave_page_slots_to_others(site: Site) -> None:
-    for path in ("/a1", "/a2"):
-        site.routes[path] = Reply(f"<main>{FILLER}</main>", delay=1.5)
-    site.routes["/b"] = page(f"<main>{FILLER}</main>")
+def test_renders_queued_on_one_host_leave_page_slots_to_others(
+    site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from marauders_map import browser
+
+    other_arrived, queued = threading.Event(), threading.Event()
+    overlapped: list[bool] = []
+    real = browser._Worker.attempt
+
+    def attempt(worker: Any, url: str, *args: Any) -> Any:
+        if url.endswith("/a2"):
+            queued.set()
+        return real(worker, url, *args)
+
+    monkeypatch.setattr(browser._Worker, "attempt", attempt)
+    body = f"<main>{FILLER}</main>"
+    # The first render ends only once the other host has been asked, so no
+    # clock decides the outcome: a queued render that kept a page slot would
+    # leave this gate to time out.
+    site.routes["/a1"] = Reply(body, gate=lambda: overlapped.append(other_arrived.wait(20)))
+    site.routes["/a2"] = page(body)
+    site.routes["/b"] = Reply(body, gate=other_arrived.set)
     results: dict[str, FetchResult] = {}
-    cfg = local(browser_pages=2)
+    cfg = local(browser_pages=2, read_idle_timeout=60.0)
     threads = [_in_thread(site.url("/a1"), cfg, results)]
     _wait_for(lambda: "/a1" in site.paths())
     threads.append(_in_thread(site.url("/a2"), cfg, results))
-    time.sleep(0.5)  # the second render of the host is queued
+    assert queued.wait(30)
+    time.sleep(0.5)  # the second render of the host is now waiting for it
     threads.append(_in_thread(_on("localhost", site, "/b"), cfg, results))
     for thread in threads:
         thread.join(60)
+    assert overlapped == [True], "the other host waited for the first render"
     assert len(results) == 3
-    # The other host did not wait for the first render to free a slot.
-    assert _arrival(site, "/b") - _arrival(site, "/a1") < 1.4
+
+
+def test_a_host_deferred_by_retry_after_is_not_sent_to(site: Site) -> None:
+    site.routes["/busy"] = Reply(status=503, headers=(("Retry-After", "60"),))
+    assert fetch(site.url("/busy"), local()).plan.kind == "stop"
+    sent = len(site.paths())
+
+    for robots in ("ignore", "respect"):
+        result = render(site.url("/page"), local(robots=robots))
+        assert result.plan.kind == "stop" and result.plan.reason == "rate_limited"
+    checked = _native.Guard(local(robots="respect")._options()).check(site.url("/page"))
+    assert checked["stop"]["reason"] == "rate_limited"
+    # The proxy's tunnel check, which does not read robots.txt.
+    tunnel = _native.Guard(local()._options()).admit(site.url("/page"))
+    assert tunnel["stop"]["reason"] == "rate_limited" and not tunnel["addresses"]
+    assert len(site.paths()) == sent
+
+
+def test_a_browser_stop_keeps_status_and_retry_after_in_the_crawl_gate(site: Site) -> None:
+    site.routes["/"] = spa("fetch('/api');")
+    site.routes["/api"] = Reply(status=503, headers=(("Retry-After", "30"),))
+    cfg = local(browser_wait_selector="#never")
+    with crawl([site.url("/")], cfg, browser=True) as crawler:
+        list(crawler)
+        stop = crawler._native.host_stopped(site.url("/"))
+    assert stop is not None and stop["reason"] == "rate_limited"
+    assert stop["retry_after_secs"] == 30
+
+
+def test_a_browser_server_error_keeps_its_status_in_the_crawl_gate(site: Site) -> None:
+    site.routes["/"] = spa("fetch('/api');")
+    site.routes["/api"] = Reply(status=502)
+    with crawl([site.url("/")], local(browser_wait_selector="#never"), browser=True) as crawler:
+        list(crawler)
+        stop = crawler._native.host_stopped(site.url("/"))
+    assert stop is not None and stop["reason"] == "server_error"
+    assert stop["status"] == 502
+
+
+@pytest.mark.parametrize("case", ["robots", "ssrf", "401"])
+def test_browser_and_http_report_the_same_kind_for_a_refusal(site: Site, case: str) -> None:
+    options: dict[str, Any] = {}
+    if case == "robots":
+        site.routes["/robots.txt"] = Reply(
+            "User-agent: *\nDisallow: /\n", content_type="text/plain"
+        )
+        options["robots"] = "respect"
+    elif case == "ssrf":
+        options["ssrf"] = "block"
+    else:
+        site.routes["/page"] = Reply(status=401)
+    cfg = local(**options)
+    over_http = fetch(site.url("/page"), cfg)
+    rendered = render(site.url("/page"), cfg)
+    assert over_http.plan.kind == rendered.plan.kind == "stop"
+    assert (rendered.kind, rendered.plan.reason) == (over_http.kind, over_http.plan.reason)

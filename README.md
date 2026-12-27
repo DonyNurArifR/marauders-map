@@ -165,7 +165,9 @@ print(pages.summary)   # counts, available once the crawl has ended
   `max_depth` and `max_pages`. Each URL gets the same robots, SSRF and per-host checks as `fetch`.
 - A stop is an item, not an exception. Leaving the `with` block cancels the crawl.
 - `cache=True` in `Config` keeps successful pages in memory for `cache_ttl` seconds (one hour by default).
-  Pages that set cookies, stops and skips are not cached. The cache is not on disk.
+  Pages that set cookies, stops and skips are not cached. A page is also not cached, or served
+  from the cache, when its request carries a cookie or its `Vary` names `Cookie`,
+  `Authorization` or `*`. The cache is not on disk.
 
 ### Pages that need a browser
 
@@ -313,7 +315,11 @@ These are facts about the current release.
 
 - `fetch()` does not remember a 429 across calls. Each call makes its own request.
   Per-host spacing (`per_host_delay`) is shared by `fetch` and `crawl` in one
-  process, but a rate-limit answer is not.
+  process, and so is the wait asked by a 503 or a robots.txt answer with
+  `Retry-After`: until it passes (at most 60 s), a call gets a `rate_limited`
+  stop and sends nothing.
+- Spacing waits do not count against `total_timeout`. A call that would wait more
+  than 120 s for spacing raises `FetchError`.
 - Trust roots are the bundled `webpki-roots`. A private CA or a custom trust store is not supported.
 - A proxy is trusted to enforce the same address rules: with a proxy, the library
   cannot pin the address of the target.
@@ -359,7 +365,8 @@ python scripts/check_docs.py
   fails when it is stale. Regenerate it with `MARAUDERS_WRITE_HEADER=1 cargo test -p marauders-ffi --test header`.
 - Functions: `mm_config_new`, `mm_config_set_u64`, `mm_config_set_bool`, `mm_config_set_str`,
   `mm_config_free`, `mm_fetch`, `mm_result_status`, `mm_result_body`, `mm_result_kind`,
-  `mm_result_free`, `mm_extract_json`, `mm_extracted_json`, `mm_extracted_free`,
+  `mm_result_plan`, `mm_result_stop_reason`, `mm_result_retry_after`, `mm_result_final_url`,
+  `mm_result_warning_count`, `mm_result_warning`, `mm_result_free`, `mm_extract_json`, `mm_extracted_json`, `mm_extracted_free`,
   `mm_last_error` and `mm_error_code`.
 - Every function that can fail returns an error code (`MM_OK` is 0). Results come
   back through out-parameters. Each handle has one free function, which returns nothing, and freeing NULL is safe.

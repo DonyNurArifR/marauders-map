@@ -4,12 +4,15 @@
 use std::net::IpAddr;
 use std::time::Duration;
 
+use tokio::time::Instant;
 use url::Url;
 
 use super::pinning::{GetRequest, RawResponse, read_capped};
 use super::rfc9309::{Parsed, RobotsTxt, product_token};
-use super::{Admission, RunGuard};
+use super::{Access, Admission, RunGuard};
 use crate::error::Error;
+use crate::fetch::{Deadline, MAX_RETRY_AFTER, retry_after_value};
+use crate::limits::{self, Wait};
 use crate::normalize::normalize;
 use crate::types::StopReason;
 
@@ -112,48 +115,106 @@ enum Fetched {
     Rules(HostRules),
     Refused(IpAddr),
     Unavailable(String),
+    /// A 429 or 503 with `Retry-After`, and the URL that sent it.
+    RetryAfter {
+        status: u16,
+        url: Url,
+        wait: Duration,
+    },
 }
 
 impl RunGuard {
     /// Fetches and parses robots.txt for the origin of `robots`, with one retry
     /// for an unavailable file. Never fails: a file that stays
     /// unavailable disallows the host for the run.
-    pub(crate) async fn fetch_rules(&self, robots: Url) -> HostRules {
+    ///
+    /// A `Retry-After` defers that host, and the retry never comes before it:
+    /// one over 60 s, or past the deadline, is not retried.
+    ///
+    /// Only a wait the caller may not sit out is an error.
+    pub(crate) async fn fetch_rules(
+        &self,
+        robots: Url,
+        deadline: &Deadline,
+        access: Access,
+    ) -> Result<HostRules, Wait> {
         let mut warnings = Vec::new();
+        let mut delay = self.retry_delay;
         for attempt in 0..2u8 {
             if attempt == 1 {
-                tokio::time::sleep(self.retry_delay).await;
+                tokio::time::sleep(delay).await;
             }
-            match self.fetch_robots_once(&robots).await {
+            match self.fetch_robots_once(&robots, deadline, access).await {
                 Ok(Fetched::Rules(mut rules)) => {
                     let mut all = warnings;
                     all.append(&mut rules.warnings);
                     rules.warnings = all;
-                    return rules;
+                    return Ok(rules);
                 }
                 Ok(Fetched::Refused(addr)) => {
                     warnings.push(format!("robots.txt fetch refused by ssrf guard: {addr}"));
-                    return HostRules::disallow_all(warnings);
+                    return Ok(HostRules::disallow_all(warnings));
+                }
+                Ok(Fetched::RetryAfter { status, url, wait }) => {
+                    warnings.push(format!("robots.txt unavailable (status {status})"));
+                    limits::defer(&url, Instant::now() + wait.min(MAX_RETRY_AFTER));
+                    if wait > MAX_RETRY_AFTER || wait >= deadline.remaining() {
+                        break;
+                    }
+                    delay = delay.max(wait);
                 }
                 Ok(Fetched::Unavailable(reason)) => {
                     warnings.push(format!("robots.txt unavailable ({reason})"));
                 }
-                Err(e) => warnings.push(format!("robots.txt unavailable ({e})")),
+                Err(Wait::Failed(e @ Error::SpacingLimit(_))) => return Err(e.into()),
+                Err(Wait::Failed(e)) => warnings.push(format!("robots.txt unavailable ({e})")),
+                Err(deferred) => return Err(deferred),
             }
         }
         warnings.push("robots.txt still unavailable; host disallowed for this run".to_owned());
-        HostRules::disallow_all(warnings)
+        Ok(HostRules::disallow_all(warnings))
+    }
+
+    /// The host's slot and start, for one robots request made with nothing held.
+    async fn queue(
+        &self,
+        url: &Url,
+        deadline: &Deadline,
+    ) -> Result<(limits::HostSlot, limits::Sending), Wait> {
+        let slot = limits::acquire(url, self.cfg.per_host_concurrency, deadline).await?;
+        loop {
+            limits::released(url, deadline).await?;
+            let sending = slot.space(self.cfg.per_host_delay, deadline).await?;
+            if !limits::held(url) {
+                return Ok((slot, sending));
+            }
+        }
     }
 
     /// One fetch with its redirect hops. Each hop is normalized, validated and
     /// pinned before it is sent.
-    async fn fetch_robots_once(&self, robots: &Url) -> Result<Fetched, Error> {
+    async fn fetch_robots_once(
+        &self,
+        robots: &Url,
+        deadline: &Deadline,
+        access: Access,
+    ) -> Result<Fetched, Wait> {
         let mut url = robots.clone();
         let mut redirects: u8 = 0;
         loop {
             let addrs = match self.admit(&url).await? {
                 Admission::Refused(addr) => return Ok(Fetched::Refused(addr)),
                 Admission::Passed(addrs) => addrs,
+            };
+            // The slot lasts for this hop only, so no hop waits while holding one.
+            let turn = match access {
+                Access::Queued => Some(self.queue(&url, deadline).await?),
+                Access::InTurn => {
+                    if let Some(left) = limits::deferred_for(&url) {
+                        return Err(Wait::Deferred(left));
+                    }
+                    None
+                }
             };
             self.pin_for(&url, &addrs);
             let head = self
@@ -165,6 +226,20 @@ impl RunGuard {
                     max_body_bytes: ROBOTS_MAX_BYTES,
                 })
                 .await?;
+            // The head is here: the host's delay counts from now.
+            let _slot = turn.map(|(slot, sending)| {
+                drop(sending);
+                slot
+            });
+            if matches!(head.status, 429 | 503)
+                && let Some(value) = head.header("retry-after")
+            {
+                return Ok(Fetched::RetryAfter {
+                    status: head.status,
+                    wait: retry_after_value(value),
+                    url,
+                });
+            }
             if (300..400).contains(&head.status) {
                 // A redirect body is never read (I5).
                 if redirects >= MAX_REDIRECTS {

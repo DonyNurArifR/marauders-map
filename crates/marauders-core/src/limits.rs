@@ -22,15 +22,18 @@ use url::Url;
 
 use crate::config::Config;
 use crate::error::Error;
-use crate::fetch::Deadline;
+use crate::fetch::{Deadline, PAUSE_CAP};
 use crate::guard::effective_delay;
 use crate::guard::pinning::host_key;
+use crate::types::StopReason;
 
 #[derive(Default)]
 struct HostState {
     in_flight: usize,
-    /// Earliest start for the next request to this host.
+    /// Earliest start the spacing allows for this host.
     next_start: Option<Instant>,
+    /// Nothing is sent to this host before this moment (`Retry-After`).
+    deferred_until: Option<Instant>,
     /// Spaced requests sent and not yet answered.
     unanswered: usize,
 }
@@ -101,7 +104,7 @@ pub(crate) async fn acquire(
         // Registered before the state is read, so no change is missed.
         let mut changed = pin!(entry.changed.notified());
         changed.as_mut().enable();
-        let unanswered = {
+        let (unanswered, spacing) = {
             let mut state = lock(&entry.state);
             if state.in_flight < limit {
                 state.in_flight += 1;
@@ -110,9 +113,17 @@ pub(crate) async fn acquire(
                     entry: Arc::clone(&entry),
                 });
             }
-            state.unanswered > 0
+            let spacing = state.next_start.map_or(Duration::ZERO, |next| {
+                next.saturating_duration_since(Instant::now())
+            });
+            (state.unanswered > 0, spacing)
         };
-        if unanswered {
+        // A slot holder waiting out the spacing is a spacing wait for those
+        // behind it too: it does not count against their deadlines.
+        if spacing > deadline.pause_left() {
+            return Err(Error::SpacingLimit(PAUSE_CAP));
+        }
+        if unanswered || !spacing.is_zero() {
             deadline.excluding(changed).await?;
         } else {
             changed.await;
@@ -213,16 +224,47 @@ pub(crate) fn ready(url: &Url, now: Instant) -> bool {
     }
     peek(url).is_none_or(|entry| {
         let state = lock(&entry.state);
-        state.unanswered == 0 && state.next_start.is_none_or(|next| next <= now)
+        state.unanswered == 0
+            && state.next_start.is_none_or(|next| next <= now)
+            && state.deferred_until.is_none_or(|until| until <= now)
     })
 }
 
-/// The earliest start reserved for `url`'s host, if any.
-#[cfg(test)]
-pub(crate) fn next_start(url: &Url) -> Option<Instant> {
+/// When `url`'s host may be asked again, if a `Retry-After` still holds it.
+pub(crate) fn deferred(url: &Url) -> Option<Instant> {
     let entry = peek(url)?;
-    let state = lock(&entry.state);
-    state.next_start
+    let until = lock(&entry.state).deferred_until;
+    until.filter(|until| *until > Instant::now())
+}
+
+/// How much longer a `Retry-After` holds `url`'s host, if it does.
+#[must_use]
+pub fn deferred_for(url: &Url) -> Option<Duration> {
+    deferred(url).map(|until| until.saturating_duration_since(Instant::now()))
+}
+
+/// Warning on a result for a request that a deferral kept from being sent.
+pub(crate) const DEFERRED_WARNING: &str = "not sent: the host asked to wait (Retry-After)";
+
+/// The stop for a host that is deferred for `left` more.
+pub(crate) fn rate_limited(left: Duration) -> StopReason {
+    StopReason::RateLimited {
+        retry_after_secs: Some(left.as_secs() + u64::from(left.subsec_nanos() > 0)),
+    }
+}
+
+/// Why a request may not wait for its start.
+#[derive(Debug)]
+pub(crate) enum Wait {
+    /// A `Retry-After` holds the host past the deadline, for this much longer.
+    Deferred(Duration),
+    Failed(Error),
+}
+
+impl From<Error> for Wait {
+    fn from(error: Error) -> Self {
+        Self::Failed(error)
+    }
 }
 
 /// Pushes the host's next start to at least `until` (Retry-After). Every
@@ -231,7 +273,7 @@ pub(crate) fn defer(url: &Url, until: Instant) {
     if let Ok(key) = key(url) {
         let entry = entry(key);
         let mut state = lock(&entry.state);
-        state.next_start = Some(state.next_start.map_or(until, |next| next.max(until)));
+        state.deferred_until = Some(state.deferred_until.map_or(until, |held| held.max(until)));
     }
 }
 
@@ -300,7 +342,10 @@ pub fn wait_for_turn(
                 .map_err(|_| deadline.expired())??;
         loop {
             released(url, &deadline).await?;
-            let sending = slot.space(delay, &deadline).await?;
+            let sending = slot.space(delay, &deadline).await.map_err(|e| match e {
+                Wait::Deferred(_) => deadline.expired(),
+                Wait::Failed(e) => e,
+            })?;
             // Claimed only now: a waiter on a hold never keeps others waiting
             // for its response.
             if let Some(hold) = try_hold_host(url) {
@@ -315,39 +360,45 @@ pub fn wait_for_turn(
 }
 
 impl HostSlot {
-    /// Waits until this host's spacing allows the next request start. The
-    /// caller sends at once and drops the returned [`Sending`] when the
-    /// response head arrives. A zero `delay` does not space, but still honours
-    /// a Retry-After deferral. Time spent behind a request that has no
-    /// response head yet does not count against `deadline`; spacing and
-    /// deferral do (I3).
+    /// Waits until this host's spacing and any `Retry-After` allow the next
+    /// request start. The caller sends at once and drops the returned
+    /// [`Sending`] when the response head arrives. A zero `delay` does not
+    /// space, but still honours a deferral. Waits for spacing, and behind a
+    /// request that has no response head yet, do not count against
+    /// `deadline`, up to its pause cap. A deferral does count.
     ///
     /// # Errors
-    /// [`Error::Timeout`], with nothing held, as soon as the start cannot come
-    /// before `deadline`.
+    /// With nothing held: [`Wait::Deferred`] when a deferral ends after
+    /// `deadline`, [`Error::SpacingLimit`] when spacing would wait past the
+    /// pause cap, [`Error::Timeout`] when the cap is used up and the deadline
+    /// passes.
     pub(crate) async fn space(
         &self,
         delay: Duration,
         deadline: &Deadline,
-    ) -> Result<Sending, Error> {
+    ) -> Result<Sending, Wait> {
         loop {
             // Registered before the state is read, so no change is missed.
             let mut changed = pin!(self.entry.changed.notified());
             changed.as_mut().enable();
-            let until = {
+            let step = {
                 let mut state = lock(&self.entry.state);
                 let now = Instant::now();
-                if !delay.is_zero() && state.unanswered > 0 {
-                    // The delay still follows that request's response head.
-                    if delay > deadline.remaining() {
-                        return Err(deadline.expired());
+                if let Some(until) = state.deferred_until.filter(|until| *until > now) {
+                    if until > deadline.at() {
+                        return Err(Wait::Deferred(until - now));
                     }
-                    None
+                    Step::Deferred(until)
+                } else if !delay.is_zero() && state.unanswered > 0 {
+                    // The delay still follows that request's response head.
+                    // With the cap already used, the clock runs instead.
+                    let left = deadline.pause_left();
+                    if delay > left && !left.is_zero() {
+                        return Err(Error::SpacingLimit(PAUSE_CAP).into());
+                    }
+                    Step::Unanswered
                 } else {
                     let at = state.next_start.map_or(now, |next| next.max(now));
-                    if at > deadline.at() {
-                        return Err(deadline.expired());
-                    }
                     if at <= now {
                         let held = (!delay.is_zero()).then(|| {
                             state.unanswered += 1;
@@ -360,15 +411,26 @@ impl HostSlot {
                         }
                         return Ok(Sending { held });
                     }
-                    Some(at)
+                    if at - now > deadline.pause_left() {
+                        return Err(Error::SpacingLimit(PAUSE_CAP).into());
+                    }
+                    Step::Spacing(at)
                 }
             };
-            match until {
-                Some(at) => tokio::time::sleep_until(at).await,
-                None => deadline.excluding(changed).await?,
+            match step {
+                Step::Deferred(until) => tokio::time::sleep_until(until).await,
+                Step::Unanswered => deadline.excluding(changed).await?,
+                Step::Spacing(at) => deadline.excluding(tokio::time::sleep_until(at)).await?,
             }
         }
     }
+}
+
+/// What [`HostSlot::space`] waits for next.
+enum Step {
+    Deferred(Instant),
+    Unanswered,
+    Spacing(Instant),
 }
 
 impl Drop for HostSlot {
@@ -467,11 +529,12 @@ mod deadline_tests {
                 .await
                 .unwrap(),
             );
-            // Next start would be at +400 ms, past a 300 ms deadline: refused.
+            // Next start would be at +400 ms, past what may be waited: refused.
             let refused = slot
                 .space(
                     Duration::from_secs(10),
-                    &Deadline::new(Duration::from_millis(300)),
+                    &Deadline::new(Duration::from_secs(10))
+                        .with_pause_cap(Duration::from_millis(300)),
                 )
                 .await;
             // If the refusal had reserved +10 s, this would be refused too.
@@ -597,14 +660,19 @@ mod unanswered_tests {
             let sending = slot.space(Duration::from_secs(1), &deadline).await.unwrap();
             let held = !ready(&url, tokio::time::Instant::now() + Duration::from_secs(60));
             let started = tokio::time::Instant::now();
-            // The 1 s delay after the answer cannot fit in 800 ms.
+            // The 1 s delay after the answer is past what may be waited.
             let refused = slot
                 .space(
                     Duration::from_secs(1),
-                    &Deadline::new(Duration::from_millis(800)),
+                    &Deadline::new(Duration::from_secs(10))
+                        .with_pause_cap(Duration::from_millis(800)),
                 )
-                .await
-                .is_err();
+                .await;
+            assert!(matches!(
+                refused,
+                Err(super::Wait::Failed(Error::SpacingLimit(_)))
+            ));
+            let refused = true;
             drop(sending);
             (held, refused, started.elapsed())
         })
@@ -631,7 +699,10 @@ mod unanswered_tests {
                 let started = tokio::time::Instant::now();
                 let next = async {
                     let other = acquire(&url, concurrency, &deadline).await?;
-                    other.space(delay, &deadline).await.map(drop)
+                    match other.space(delay, &deadline).await {
+                        Err(super::Wait::Failed(e)) => Err(e),
+                        Ok(_) | Err(super::Wait::Deferred(_)) => Ok(()),
+                    }
                 };
                 let ended = tokio::time::timeout(Duration::from_secs(5), next).await;
                 assert!(

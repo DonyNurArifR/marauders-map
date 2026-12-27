@@ -37,6 +37,8 @@ pub const MM_ERR_UNKNOWN_KEY: c_int = 13;
 pub const MM_ERR_NUL_IN_DATA: c_int = 14;
 /// A panic was caught at the boundary. This is a bug; please report it.
 pub const MM_ERR_PANIC: c_int = 15;
+/// Per-host spacing would need more waiting than is allowed (`Error::SpacingLimit`).
+pub const MM_ERR_SPACING_LIMIT: c_int = 16;
 
 /// A failed call: its status code and a message that names no URL userinfo,
 /// response body or page text.
@@ -65,12 +67,14 @@ impl From<Error> for Failure {
             Error::Config(_) => MM_ERR_CONFIG,
             Error::InvalidUrl(_) => MM_ERR_INVALID_URL,
             Error::Timeout(_) => MM_ERR_TIMEOUT,
+            Error::SpacingLimit(_) => MM_ERR_SPACING_LIMIT,
             Error::Network(_) => MM_ERR_NETWORK,
             Error::BodyTooLarge(_) => MM_ERR_BODY_TOO_LARGE,
             Error::Extraction(_) => MM_ERR_EXTRACTION,
             Error::RequiredMissing(_) => MM_ERR_REQUIRED_MISSING,
             Error::Cache(_) => MM_ERR_CACHE,
-            Error::Internal(_) => MM_ERR_INTERNAL,
+            // `Internal`, and an error these bindings do not know yet.
+            _ => MM_ERR_INTERNAL,
         };
         let message = match &err {
             // A per-field message echoes the page value that failed to coerce,

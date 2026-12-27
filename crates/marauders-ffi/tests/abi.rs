@@ -19,7 +19,9 @@ use marauders_ffi::{
     MM_ERR_NULL_POINTER, MM_ERR_UNKNOWN_KEY, MM_OK, MmConfig, MmExtracted, MmResult,
     mm_config_free, mm_config_new, mm_config_set_bool, mm_config_set_str, mm_config_set_u64,
     mm_error_code, mm_extract_json, mm_extracted_free, mm_extracted_json, mm_fetch, mm_last_error,
-    mm_result_body, mm_result_free, mm_result_kind, mm_result_status,
+    mm_result_body, mm_result_final_url, mm_result_free, mm_result_kind, mm_result_plan,
+    mm_result_retry_after, mm_result_status, mm_result_stop_reason, mm_result_warning,
+    mm_result_warning_count,
 };
 
 /// Serves every connection with the same raw HTTP response. Returns the base URL.
@@ -382,4 +384,178 @@ fn unknown_key_does_not_echo_the_key() {
     );
     // SAFETY: `cfg` is freed once.
     unsafe { mm_config_free(cfg) };
+}
+
+/// Reads a `const char*` accessor of a live result. NULL is `None`.
+fn text_of(
+    res: *const MmResult,
+    read: unsafe extern "C" fn(*const MmResult, *mut *const c_char) -> c_int,
+) -> Option<String> {
+    let mut out: *const c_char = ptr::null();
+    // SAFETY: `res` is a live result handle; `&raw mut out` is a valid out-pointer.
+    assert_eq!(unsafe { read(res, &raw mut out) }, MM_OK);
+    // SAFETY: a non-null answer is NUL-terminated and owned by `res`.
+    (!out.is_null()).then(|| {
+        unsafe { CStr::from_ptr(out) }
+            .to_string_lossy()
+            .into_owned()
+    })
+}
+
+fn retry_after_of(res: *const MmResult) -> i64 {
+    let mut secs = 0_i64;
+    // SAFETY: `res` is live; `&raw mut secs` is a valid out-pointer.
+    assert_eq!(unsafe { mm_result_retry_after(res, &raw mut secs) }, MM_OK);
+    secs
+}
+
+fn warnings_of(res: *const MmResult) -> Vec<String> {
+    let mut count = 0_usize;
+    // SAFETY: `res` is live; `&raw mut count` is a valid out-pointer.
+    assert_eq!(
+        unsafe { mm_result_warning_count(res, &raw mut count) },
+        MM_OK
+    );
+    (0..=count)
+        .filter_map(|index| {
+            let mut out: *const c_char = ptr::null();
+            // SAFETY: `res` is live; `&raw mut out` is a valid out-pointer.
+            assert_eq!(
+                unsafe { mm_result_warning(res, index, &raw mut out) },
+                MM_OK
+            );
+            assert_eq!(out.is_null(), index == count);
+            // SAFETY: a non-null answer is NUL-terminated and owned by `res`.
+            (!out.is_null()).then(|| {
+                unsafe { CStr::from_ptr(out) }
+                    .to_string_lossy()
+                    .into_owned()
+            })
+        })
+        .collect()
+}
+
+#[test]
+fn a_page_reports_its_plan_final_url_and_warnings() {
+    let url = serve(html_response("200 OK", "<h1>x</h1>"));
+    let cfg = local_config();
+    let res = fetch_ok(cfg, &url);
+    assert!(text_of(res, mm_result_plan).is_some());
+    assert_eq!(text_of(res, mm_result_stop_reason), None);
+    assert_eq!(retry_after_of(res), -1);
+    assert_eq!(text_of(res, mm_result_final_url), Some(url));
+    assert!(warnings_of(res).iter().any(|w| w.contains("robots")));
+    // SAFETY: each handle is freed once.
+    unsafe {
+        mm_result_free(res);
+        mm_config_free(cfg);
+    }
+}
+
+#[test]
+fn a_stop_reports_its_reason_and_retry_after() {
+    let url = serve(
+        b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 7\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            .to_vec(),
+    );
+    let cfg = local_config();
+    let res = fetch_ok(cfg, &url);
+    assert_eq!(text_of(res, mm_result_plan).as_deref(), Some("stop"));
+    assert_eq!(
+        text_of(res, mm_result_stop_reason).as_deref(),
+        Some("rate_limited")
+    );
+    assert_eq!(retry_after_of(res), 7);
+    // SAFETY: each handle is freed once.
+    unsafe {
+        mm_result_free(res);
+        mm_config_free(cfg);
+    }
+}
+
+#[test]
+fn result_accessors_reject_null() {
+    let mut text: *const c_char = ptr::null();
+    let mut secs = 0_i64;
+    let mut count = 0_usize;
+    // SAFETY: every null argument is checked by the library.
+    unsafe {
+        for read in [mm_result_plan, mm_result_stop_reason, mm_result_final_url] {
+            assert_eq!(read(ptr::null(), &raw mut text), MM_ERR_NULL_POINTER);
+        }
+        assert_eq!(
+            mm_result_retry_after(ptr::null(), &raw mut secs),
+            MM_ERR_NULL_POINTER
+        );
+        assert_eq!(
+            mm_result_warning_count(ptr::null(), &raw mut count),
+            MM_ERR_NULL_POINTER
+        );
+        assert_eq!(
+            mm_result_warning(ptr::null(), 0, &raw mut text),
+            MM_ERR_NULL_POINTER
+        );
+    }
+    let url = serve(html_response("200 OK", "<p>x</p>"));
+    let cfg = local_config();
+    let res = fetch_ok(cfg, &url);
+    // SAFETY: `res` is live; the null out-pointers are checked by the library.
+    unsafe {
+        assert_eq!(mm_result_plan(res, ptr::null_mut()), MM_ERR_NULL_POINTER);
+        assert_eq!(
+            mm_result_retry_after(res, ptr::null_mut()),
+            MM_ERR_NULL_POINTER
+        );
+        assert_eq!(
+            mm_result_warning_count(res, ptr::null_mut()),
+            MM_ERR_NULL_POINTER
+        );
+        assert_eq!(
+            mm_result_warning(res, 0, ptr::null_mut()),
+            MM_ERR_NULL_POINTER
+        );
+        mm_result_free(res);
+        mm_config_free(cfg);
+    }
+}
+
+fn extract_url(url: &str) -> (c_int, String) {
+    let schema = cstr(r#"{"name":"t","fields":{"link":{"css":"a::attr(href)","type":"url"}}}"#);
+    let url = cstr(url);
+    let html = cstr("<a href='/z'>x</a>");
+    let mut ex: *mut MmExtracted = ptr::null_mut();
+    // SAFETY: all strings are NUL-terminated and live; `ex` is a valid out-pointer.
+    let rc = unsafe { mm_extract_json(schema.as_ptr(), url.as_ptr(), html.as_ptr(), &raw mut ex) };
+    let mut text = String::new();
+    if rc == MM_OK {
+        let mut json: *const c_char = ptr::null();
+        // SAFETY: `ex` is live; `&raw mut json` is a valid out-pointer.
+        assert_eq!(unsafe { mm_extracted_json(ex, &raw mut json) }, MM_OK);
+        // SAFETY: `json` is owned by `ex` and copied before `ex` is freed.
+        text = unsafe { CStr::from_ptr(json) }
+            .to_string_lossy()
+            .into_owned();
+    }
+    // SAFETY: `ex` is NULL or freed exactly once.
+    unsafe { mm_extracted_free(ex) };
+    (rc, text)
+}
+
+#[test]
+fn extract_json_strips_userinfo() {
+    let (rc, json) = extract_url("http://user:s3cret@h.test/p");
+    assert_eq!(rc, MM_OK, "{}", last_error());
+    assert!(
+        !json.contains("s3cret") && !json.contains("user@"),
+        "{json}"
+    );
+    assert!(json.contains("http://h.test/z"), "{json}");
+}
+
+#[test]
+fn extract_json_requires_http_or_https() {
+    for url in ["file:///etc/passwd", "ftp://user:s3cret@h.test/p"] {
+        assert_eq!(extract_url(url).0, MM_ERR_INVALID_URL, "{url}");
+        assert!(!last_error().contains("s3cret"));
+    }
 }

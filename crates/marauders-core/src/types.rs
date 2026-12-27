@@ -21,6 +21,7 @@ pub struct ResponseParts<'a> {
 }
 
 /// Measured once per body. Passed to classify and plan; never recomputed.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Signals {
     /// Visible text length in characters, with whitespace runs collapsed.
@@ -48,6 +49,7 @@ pub struct Signals {
 }
 
 /// What kind of page a response is.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SiteKind {
     /// Enough visible text and no script elements.
@@ -76,6 +78,7 @@ pub enum SiteKind {
 }
 
 /// The next step for a response.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FetchPlan {
     /// The body is complete; extract from it.
@@ -98,6 +101,7 @@ pub enum FetchPlan {
 }
 
 /// Why a response is skipped.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SkipReason {
     /// The media type cannot be read as a page.
@@ -110,6 +114,7 @@ pub enum SkipReason {
 }
 
 /// Why fetching stopped. A stop is reported, not raised as an error.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StopReason {
     /// A bot challenge. `signal` names what was seen.
@@ -167,6 +172,7 @@ impl StopReason {
 }
 
 /// The outcome of fetching one URL.
+#[non_exhaustive]
 #[derive(Debug, Clone)]
 pub struct FetchResult {
     /// Normalized request URL.
@@ -192,6 +198,7 @@ pub struct FetchResult {
 }
 
 /// Where extracted data came from.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExtractSource {
     /// Values read from embedded JSON.
@@ -203,6 +210,7 @@ pub enum ExtractSource {
 }
 
 /// How a link was found.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinkKind {
     /// A plain link (`<a href>`).
@@ -216,6 +224,7 @@ pub enum LinkKind {
 }
 
 /// A link discovered in a page.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Link {
     /// Normalized.
@@ -225,6 +234,7 @@ pub struct Link {
 }
 
 /// Data extracted from one page.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 pub struct Extracted {
     /// The page URL the fields came from.
@@ -240,6 +250,7 @@ pub struct Extracted {
 }
 
 /// A URL that a crawl failed to process.
+#[non_exhaustive]
 #[derive(Debug)]
 pub struct CrawlError {
     /// The URL that failed.
@@ -275,6 +286,7 @@ pub struct FieldSpec {
 }
 
 /// How a field is located in a page.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Selector {
     /// A CSS selector (a restricted subset).
@@ -286,6 +298,7 @@ pub enum Selector {
 }
 
 /// The type a field value is coerced to.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FieldType {
     /// Text.
@@ -320,6 +333,7 @@ pub struct CacheEntry {
 }
 
 /// Failure of a cache or signature store.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CacheError {
     #[error("cache I/O error: {0}")]

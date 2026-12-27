@@ -1378,3 +1378,76 @@ fn interstitial_ends_the_host_in_crawl_and_sitemap_paths() {
         assert!(summary.pages_stopped["Challenge"] >= 1, "{host}: {items:?}");
     }
 }
+
+// ---- Sitemap stops that do not stop the host ----
+
+#[test]
+fn a_robots_disallowed_sitemap_does_not_end_the_host() {
+    let fake = Arc::new(FakeTransport::default());
+    fake.reply(
+        "https://sm-robots.test/robots.txt",
+        200,
+        &[("content-type", "text/plain")],
+        b"User-agent: *\nDisallow: /sitemap.xml\n",
+    );
+    page(&fake, "https://sm-robots.test/", &["/a"]);
+    page(&fake, "https://sm-robots.test/a", &[]);
+    let (items, summary) = run(
+        cfg().robots(RobotsMode::Respect).sitemaps(true),
+        Arc::clone(&fake) as Arc<dyn Transport>,
+        &["https://sm-robots.test/"],
+        Arc::new(HostGate::default()),
+    );
+    assert_eq!(items.len(), 2);
+    assert_eq!(summary.pages_ok, 2, "stopped: {:?}", summary.pages_stopped);
+    assert!(!sent_urls(&fake).contains(&"https://sm-robots.test/sitemap.xml".to_owned()));
+}
+
+#[test]
+fn a_sitemap_redirect_loop_does_not_end_the_host() {
+    let fake = Arc::new(FakeTransport::default());
+    for _ in 0..3 {
+        fake.reply(
+            "https://sm-loop.test/sitemap.xml",
+            302,
+            &[("location", "/sitemap.xml")],
+            b"",
+        );
+    }
+    page(&fake, "https://sm-loop.test/", &[]);
+    let (items, summary) = run(
+        cfg().sitemaps(true).max_redirects(2),
+        Arc::clone(&fake) as Arc<dyn Transport>,
+        &["https://sm-loop.test/"],
+        Arc::new(HostGate::default()),
+    );
+    assert_eq!(items.len(), 1);
+    assert_eq!(summary.pages_ok, 1, "stopped: {:?}", summary.pages_stopped);
+}
+
+#[test]
+fn sitemap_warnings_and_stops_reach_the_summary() {
+    let fake = Arc::new(FakeTransport::default());
+    fake.reply(
+        "https://sm-report.test/robots.txt",
+        200,
+        &[("content-type", "text/plain")],
+        b"User-agent: *\nDisallow: /sitemap.xml\n",
+    );
+    page(&fake, "https://sm-report.test/", &[]);
+    let (_, summary) = run(
+        cfg().robots(RobotsMode::Respect).sitemaps(true),
+        fake as Arc<dyn Transport>,
+        &["https://sm-report.test/"],
+        Arc::new(HostGate::default()),
+    );
+    assert_eq!(summary.sitemap_stops, [StopReason::RobotsDisallowed]);
+    assert!(
+        summary
+            .sitemap_warnings
+            .iter()
+            .any(|w| w.contains("sitemap")),
+        "{:?}",
+        summary.sitemap_warnings
+    );
+}

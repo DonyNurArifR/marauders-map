@@ -148,16 +148,17 @@ impl NativeCrawl {
         });
         self.polling.store(false, Ordering::SeqCst);
         match polled.map_err(|e| errors::to_py(py, &e))? {
-            Poll::Pending => Ok(("pending", None)),
             Poll::Ended => Ok(("ended", None)),
             Poll::Item(item, depth) => {
                 let (state, dict) = match *item {
                     Ok(result) => ("item", convert::fetch_result_dict(py, &result)?),
-                    Err(CrawlError { url, error }) => ("error", error_dict(py, &url, &error)?),
+                    Err(CrawlError { url, error, .. }) => ("error", error_dict(py, &url, &error)?),
                 };
                 dict.set_item("depth", depth)?;
                 Ok((state, Some(dict)))
             }
+            // `Pending`, and an answer these bindings do not know yet: ask again.
+            _ => Ok(("pending", None)),
         }
     }
 
@@ -187,10 +188,19 @@ impl NativeCrawl {
     ///
     /// # Errors
     /// `ConfigError` for an unknown reason, `FetchError` for a bad URL.
-    fn stop_host(&self, py: Python<'_>, url: &str, reason: &str) -> PyResult<()> {
+    #[pyo3(signature = (url, reason, status = None, retry_after_secs = None))]
+    fn stop_host(
+        &self,
+        py: Python<'_>,
+        url: &str,
+        reason: &str,
+        status: Option<u16>,
+        retry_after_secs: Option<u64>,
+    ) -> PyResult<()> {
         self.check_owner(py)?;
         let url = normalize(url).map_err(|e| errors::to_py(py, &e))?;
-        let reason = host_stop(reason).map_err(|e| errors::to_py(py, &e))?;
+        let reason =
+            host_stop(reason, status, retry_after_secs).map_err(|e| errors::to_py(py, &e))?;
         py.detach(|| {
             if let Some(stream) = lock(&self.inner).as_ref() {
                 stream.stop_host(&url, reason);
@@ -266,18 +276,22 @@ impl NativeCrawl {
 }
 
 /// The stops the browser adapter can report for a host.
-fn host_stop(name: &str) -> Result<StopReason, Error> {
+fn host_stop(
+    name: &str,
+    status: Option<u16>,
+    retry_after_secs: Option<u64>,
+) -> Result<StopReason, Error> {
     Ok(match name {
         "challenge" => StopReason::Challenge {
             signal: "rendered-page".to_owned(),
         },
         "captcha" => StopReason::Captcha { provider: None },
         "login_wall" => StopReason::LoginWall,
-        "rate_limited" => StopReason::RateLimited {
-            retry_after_secs: None,
-        },
+        "rate_limited" => StopReason::RateLimited { retry_after_secs },
         "forbidden" => StopReason::Forbidden,
-        "server_error" => StopReason::ServerError { status: 500 },
+        "server_error" => StopReason::ServerError {
+            status: status.unwrap_or(500),
+        },
         _ => return Err(Error::Config("not a host stop reason".to_owned())),
     })
 }
@@ -309,6 +323,9 @@ fn summary_dict<'py>(py: Python<'py>, s: &CrawlSummary) -> PyResult<Bound<'py, P
     d.set_item("urls_discovered", s.urls_discovered)?;
     d.set_item("urls_dropped_by_scope", s.urls_dropped_by_scope)?;
     d.set_item("urls_dropped_by_limit", s.urls_dropped_by_limit)?;
+    d.set_item("sitemap_warnings", &s.sitemap_warnings)?;
+    let stops: Vec<&str> = s.sitemap_stops.iter().map(StopReason::name).collect();
+    d.set_item("sitemap_stops", stops)?;
     Ok(d)
 }
 

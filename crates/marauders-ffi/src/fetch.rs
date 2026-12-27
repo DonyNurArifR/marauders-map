@@ -1,8 +1,8 @@
 //! Fetch: `mm_fetch` and the result handle (`mm_result_t`).
 
-use std::ffi::{CString, c_char, c_int};
+use std::ffi::{CStr, CString, c_char, c_int};
 
-use marauders_core::{FetchResult, SiteKind, fetch, normalize::normalize};
+use marauders_core::{FetchPlan, FetchResult, SiteKind, StopReason, fetch, normalize::normalize};
 
 use crate::config::{MmConfig, config_ref};
 use crate::error::{Failure, MM_ERR_NUL_IN_DATA, c_str, free_handle, run, to_c_string};
@@ -22,6 +22,11 @@ pub struct MmResult {
     status: u16,
     kind: CString,
     body: Body,
+    plan: &'static CStr,
+    stop_reason: Option<&'static CStr>,
+    retry_after_secs: Option<u64>,
+    final_url: CString,
+    warnings: Vec<CString>,
 }
 
 impl MmResult {
@@ -30,7 +35,34 @@ impl MmResult {
             None => Body::Absent,
             Some(text) => to_c_string(text).map_or(Body::HasNul, Body::Text),
         };
+        let plan = match &result.plan {
+            FetchPlan::UseHttp => c"use_http",
+            FetchPlan::NeedsBrowser { .. } => c"needs_browser",
+            FetchPlan::Skip { .. } => c"skip",
+            // `StopAndReport`, and a plan these bindings do not know yet.
+            _ => c"stop",
+        };
+        let (stop_reason, retry_after_secs) = match &result.plan {
+            FetchPlan::StopAndReport { reason } => (
+                Some(stop_name(reason)),
+                match reason {
+                    StopReason::RateLimited { retry_after_secs } => *retry_after_secs,
+                    _ => None,
+                },
+            ),
+            _ => (None, None),
+        };
         Self {
+            plan,
+            stop_reason,
+            retry_after_secs,
+            // A URL never holds a NUL byte.
+            final_url: CString::new(result.final_url.as_str()).unwrap_or_default(),
+            warnings: result
+                .warnings
+                .into_iter()
+                .map(|w| CString::new(w.replace('\0', " ")).unwrap_or_default())
+                .collect(),
             status: result.status,
             kind: CString::new(kind_name(result.kind)).unwrap_or_default(),
             body,
@@ -51,7 +83,23 @@ fn kind_name(kind: SiteKind) -> &'static str {
         SiteKind::Captcha => "captcha",
         SiteKind::LoginRequired => "login_required",
         SiteKind::UnsupportedContent => "unsupported_content",
-        SiteKind::Unknown => "unknown",
+        _ => "unknown",
+    }
+}
+
+/// Stable name of a stop reason, as C and Python callers see it.
+fn stop_name(reason: &StopReason) -> &'static CStr {
+    match reason {
+        StopReason::Challenge { .. } => c"challenge",
+        StopReason::Captcha { .. } => c"captcha",
+        StopReason::LoginWall => c"login_wall",
+        StopReason::RateLimited { .. } => c"rate_limited",
+        StopReason::Forbidden => c"forbidden",
+        StopReason::RobotsDisallowed => c"robots_disallowed",
+        StopReason::SsrfBlocked { .. } => c"ssrf_blocked",
+        StopReason::RedirectLimit => c"redirect_limit",
+        StopReason::ServerError { .. } => c"server_error",
+        _ => c"unknown",
     }
 }
 
@@ -151,6 +199,110 @@ pub unsafe extern "C" fn mm_result_kind(res: *const MmResult, out: *mut *const c
         unsafe { *out = res.kind.as_ptr() };
         Ok(())
     })
+}
+
+/// Writes what `read` finds in the result to `out`.
+///
+/// # Safety
+/// `res` is a live result handle; `out` is NULL or valid writable storage.
+unsafe fn answer<T>(res: *const MmResult, out: *mut T, read: impl FnOnce(&MmResult) -> T) -> c_int {
+    run(|| {
+        let res = result_ref(res)?;
+        if out.is_null() {
+            return Err(Failure::null("out"));
+        }
+        // SAFETY: `out` is non-null and writable (see `# Safety`).
+        unsafe { *out = read(res) };
+        Ok(())
+    })
+}
+
+/// The next step for the page: `use_http`, `needs_browser`, `skip` or `stop`.
+/// Owned by the library.
+///
+/// # Safety
+/// `res` is a live result handle; `out` is valid writable `const char*` storage.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mm_result_plan(res: *const MmResult, out: *mut *const c_char) -> c_int {
+    // SAFETY: forwarded from this function's contract.
+    unsafe { answer(res, out, |res| res.plan.as_ptr()) }
+}
+
+/// Why fetching stopped, such as `rate_limited` or `robots_disallowed`. `*out`
+/// is NULL, with `MM_OK`, when the plan is not `stop`.
+///
+/// # Safety
+/// `res` is a live result handle; `out` is valid writable `const char*` storage.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mm_result_stop_reason(
+    res: *const MmResult,
+    out: *mut *const c_char,
+) -> c_int {
+    // SAFETY: forwarded from this function's contract.
+    unsafe {
+        answer(res, out, |res| {
+            res.stop_reason.map_or(std::ptr::null(), CStr::as_ptr)
+        })
+    }
+}
+
+/// The seconds a rate-limit stop asks to wait, or -1 when the result names none.
+///
+/// # Safety
+/// `res` is a live result handle; `out` is valid writable `int64_t` storage.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mm_result_retry_after(res: *const MmResult, out: *mut i64) -> c_int {
+    // SAFETY: forwarded from this function's contract.
+    unsafe {
+        answer(res, out, |res| {
+            res.retry_after_secs
+                .map_or(-1, |secs| i64::try_from(secs).unwrap_or(i64::MAX))
+        })
+    }
+}
+
+/// The URL after redirects. Owned by the handle.
+///
+/// # Safety
+/// `res` is a live result handle; `out` is valid writable `const char*` storage.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mm_result_final_url(
+    res: *const MmResult,
+    out: *mut *const c_char,
+) -> c_int {
+    // SAFETY: forwarded from this function's contract.
+    unsafe { answer(res, out, |res| res.final_url.as_ptr()) }
+}
+
+/// The number of warnings on the result.
+///
+/// # Safety
+/// `res` is a live result handle; `out` is valid writable `size_t` storage.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mm_result_warning_count(res: *const MmResult, out: *mut usize) -> c_int {
+    // SAFETY: forwarded from this function's contract.
+    unsafe { answer(res, out, |res| res.warnings.len()) }
+}
+
+/// Warning number `index`, from 0. Owned by the handle. `*out` is NULL, with
+/// `MM_OK`, when there is no warning at `index`.
+///
+/// # Safety
+/// `res` is a live result handle; `out` is valid writable `const char*` storage.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mm_result_warning(
+    res: *const MmResult,
+    index: usize,
+    out: *mut *const c_char,
+) -> c_int {
+    // SAFETY: forwarded from this function's contract.
+    unsafe {
+        answer(res, out, |res| {
+            res.warnings
+                .get(index)
+                .map_or(std::ptr::null(), |w| w.as_ptr())
+        })
+    }
 }
 
 /// Frees a result handle and the strings it owns. NULL is accepted.

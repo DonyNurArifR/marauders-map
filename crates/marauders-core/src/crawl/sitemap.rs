@@ -16,11 +16,11 @@ use quick_xml::events::{BytesRef, Event};
 use url::Url;
 
 use crate::config::Scope;
-use crate::crawl::HostGate;
 use crate::crawl::links::MAX_URL_LEN;
 use crate::crawl::scope::in_scope;
+use crate::crawl::{HostGate, is_host_stop};
 use crate::error::Error;
-use crate::fetch::{Fetched, Pause, TokioPause, fetch_raw_with};
+use crate::fetch::{Fetched, Pause, fetch_raw_with};
 use crate::guard::RunGuard;
 use crate::normalize::normalize;
 use crate::types::{FetchPlan, StopReason};
@@ -53,19 +53,10 @@ pub struct SitemapReport {
     pub stops: Vec<StopReason>,
 }
 
-/// Reads the sitemaps at `seeds` and the children of any index among them
-///. `origin` is the crawl's start URL; `scope` applies to every
-/// URL read, including child sitemaps.
-pub async fn read_sitemaps(
-    guard: &RunGuard,
-    origin: &Url,
-    seeds: &[Url],
-    scope: Scope,
-) -> SitemapReport {
-    read_with(guard, &TokioPause, origin, seeds, scope).await
-}
-
-/// [`read_sitemaps`] with an injected pause (tests).
+/// Reads the sitemaps at `seeds` and the children of any index among them.
+/// `origin` is the crawl's start URL; `scope` applies to every URL read,
+/// including child sitemaps.
+#[cfg(test)]
 pub(crate) async fn read_with(
     guard: &RunGuard,
     pause: &dyn Pause,
@@ -76,7 +67,7 @@ pub(crate) async fn read_with(
     read_gated(guard, pause, origin, seeds, scope, &HostGate::default()).await
 }
 
-/// [`read_with`] with the run's gate: hosts stopped while reading sitemaps are
+/// The read, with the run's gate: hosts stopped while reading sitemaps are
 /// recorded there, and the crawl sees them (fix round 1, item 5).
 pub(crate) async fn read_gated(
     guard: &RunGuard,
@@ -96,7 +87,7 @@ pub(crate) async fn read_gated(
     }
     while let Some((url, depth)) = run.queue.pop_front() {
         let host = url.host_str().unwrap_or_default().to_owned();
-        if run.stopped_hosts.get(&host).is_some() {
+        if run.stopped_hosts.get(&host).is_some() || run.sitemap_stopped.contains(&host) {
             continue;
         }
         if run.report.requests >= MAX_SITEMAP_REQUESTS {
@@ -114,7 +105,13 @@ pub(crate) async fn read_gated(
                 if !run.report.stops.contains(&reason) {
                     run.report.stops.push(reason.clone());
                 }
-                run.stopped_hosts.insert(&stop_host, reason);
+                // The same filter as for a page: only a host stop ends the
+                // host for the crawl. The others end sitemap reading there.
+                if is_host_stop(&reason) {
+                    run.stopped_hosts.insert(&stop_host, reason);
+                } else {
+                    run.sitemap_stopped.insert(stop_host);
+                }
                 continue;
             }
             Err(Failure::Message(message)) => {
@@ -149,7 +146,7 @@ const MSG_STATUS: &str = "sitemap status not successful; skipped";
 const MSG_TIMEOUT: &str = "sitemap request timed out; skipped";
 const MSG_NETWORK: &str = "sitemap network error; skipped";
 const MSG_FAILED: &str = "sitemap request failed; skipped";
-const MSG_BODY_LARGE: &str = "sitemap body too large; skipped";
+const MSG_BODY_LARGE: &str = "sitemap larger than max_body_bytes; skipped";
 
 /// State of one read: the queue, what was seen, and the report.
 struct Run<'a> {
@@ -163,6 +160,8 @@ struct Run<'a> {
     /// Hosts stopped in this run, with the reason. Their sitemap requests,
     /// and redirects into them, are refused.
     stopped_hosts: &'a HostGate,
+    /// Hosts that get no further sitemap requests, but keep their pages.
+    sitemap_stopped: HashSet<String>,
     report: SitemapReport,
 }
 
@@ -176,6 +175,7 @@ impl<'a> Run<'a> {
             visited: HashSet::new(),
             seen_urls: HashSet::new(),
             stopped_hosts: gate,
+            sitemap_stopped: HashSet::new(),
             report: SitemapReport::default(),
         }
     }
@@ -268,6 +268,7 @@ async fn load(
         result,
         raw,
         stop_hop,
+        ..
     } = fetch_raw_with(guard, pause, url, gate)
         .await
         .map_err(|e| Failure::Message(error_message(&e)))?;

@@ -12,8 +12,8 @@ use marauders_core::guard::{Decision, RunGuard};
 use marauders_core::normalize::normalize;
 use marauders_core::runtime;
 use marauders_core::{
-    Config, Error, HostHold, HostTurn, LinkKind, ResponseParts,
-    check_dom_nodes as core_check_dom_nodes, measure, wait_for_turn,
+    Config, Error, HostHold, HostTurn, LinkKind, ResponseParts, StopReason,
+    check_dom_nodes as core_check_dom_nodes, deferred_for, measure, wait_for_turn,
 };
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict};
@@ -51,14 +51,27 @@ impl NativeGuard {
         py: Python<'py>,
         url: &Bound<'py, PyAny>,
         robots: bool,
+        wait: bool,
     ) -> PyResult<Bound<'py, PyDict>> {
         self.check_owner(py)?;
         let url = parse(url).map_err(|e| errors::to_py(py, &e))?;
+        // A deferred host gets no request, whatever the robots setting. A caller
+        // that may wait sits out a deferral no longer than `total_timeout`.
+        let patience = if wait {
+            self.cfg.total_timeout
+        } else {
+            Duration::ZERO
+        };
+        let too_long = deferred_for(&url).filter(|left| *left > patience);
         let (decision, addresses): (Decision, Vec<IpAddr>) = py
             .detach(|| {
                 runtime::block_on(async {
-                    if robots {
+                    if let Some(left) = too_long {
+                        Ok((deferred(left), Vec::new()))
+                    } else if robots && wait {
                         self.guard.check_with_addresses(&url).await
+                    } else if robots {
+                        self.guard.check_while_holding(&url).await
                     } else {
                         self.guard.check_address(&url).await
                     }
@@ -80,6 +93,15 @@ impl NativeGuard {
         )?;
         Ok(d)
     }
+}
+
+fn deferred(left: Duration) -> Decision {
+    let secs = left.as_secs() + u64::from(left.subsec_nanos() > 0);
+    let mut decision = Decision::default();
+    decision.stop = Some(StopReason::RateLimited {
+        retry_after_secs: Some(secs),
+    });
+    decision
 }
 
 fn parse(url: &Bound<'_, PyAny>) -> Result<Url, Error> {
@@ -112,13 +134,23 @@ impl NativeGuard {
 
     /// SSRF and robots check. Returns a dict with `stop`,
     /// `warnings`, `crawl_delay` (seconds or None) and `addresses`.
-    fn check<'py>(&self, py: Python<'py>, url: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyDict>> {
-        self.decide(py, url, true)
+    ///
+    /// With `wait`, the caller holds nothing of the host and the robots
+    /// request takes its slot and spacing and waits for holds. Without it
+    /// nothing waits, and a host deferred by `Retry-After` is refused.
+    #[pyo3(signature = (url, wait = false))]
+    fn check<'py>(
+        &self,
+        py: Python<'py>,
+        url: &Bound<'py, PyAny>,
+        wait: bool,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        self.decide(py, url, true, wait)
     }
 
     /// The SSRF check alone, for a tunnel whose paths are not visible.
     fn admit<'py>(&self, py: Python<'py>, url: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyDict>> {
-        self.decide(py, url, false)
+        self.decide(py, url, false, false)
     }
 
     /// Waits for the host's turn in the process-wide registry. The turn

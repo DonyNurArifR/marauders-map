@@ -25,12 +25,15 @@ pub(crate) fn to_py(py: Python<'_>, err: &Error) -> PyErr {
 pub(crate) fn class_and_message(err: &Error) -> (&'static str, String) {
     match err {
         Error::Config(_) => ("ConfigError", err.to_string()),
-        Error::InvalidUrl(_) | Error::Timeout(_) | Error::Network(_) | Error::BodyTooLarge(_) => {
-            ("FetchError", err.to_string())
-        }
+        Error::InvalidUrl(_)
+        | Error::Timeout(_)
+        | Error::SpacingLimit(_)
+        | Error::Network(_)
+        | Error::BodyTooLarge(_) => ("FetchError", err.to_string()),
         Error::Extraction(_) => ("ExtractionError", err.to_string()),
         Error::RequiredMissing(_) => ("RequiredFieldMissing", err.to_string()),
-        Error::Cache(_) | Error::Internal(_) => ("MaraudersError", err.to_string()),
+        // `Cache`, `Internal`, and errors these bindings do not know yet.
+        _ => ("MaraudersError", err.to_string()),
     }
 }
 

@@ -57,6 +57,9 @@
 // A panic was caught at the boundary. This is a bug; please report it.
 #define MM_ERR_PANIC 15
 
+// Per-host spacing would need more waiting than is allowed (`Error::SpacingLimit`).
+#define MM_ERR_SPACING_LIMIT 16
+
 // A configuration. Opaque to C. Created by `mm_config_new`, freed by `mm_config_free`.
 typedef struct mm_config_t mm_config_t;
 
@@ -135,7 +138,8 @@ int mm_error_code(void);
 // `schema_json` is a schema in JSON (the schema file format, as JSON). On success
 // `*out` is a new handle; `mm_extracted_json` returns the JSON object with
 // keys `url`, `fields`, `missing_optional`, `source` and `fallback_used`.
-// Every string is copied before the call returns.
+// Every string is copied before the call returns. `url` must be http or https,
+// and its userinfo is dropped.
 //
 // # Safety
 // `schema_json`, `url` and `html` are NUL-terminated UTF-8 strings. `out` is
@@ -194,6 +198,45 @@ int mm_result_body(const struct mm_result_t *res, const char **out);
 // # Safety
 // `res` is a live result handle; `out` is valid writable `const char*` storage.
 int mm_result_kind(const struct mm_result_t *res, const char **out);
+
+// The next step for the page: `use_http`, `needs_browser`, `skip` or `stop`.
+// Owned by the library.
+//
+// # Safety
+// `res` is a live result handle; `out` is valid writable `const char*` storage.
+int mm_result_plan(const struct mm_result_t *res, const char **out);
+
+// Why fetching stopped, such as `rate_limited` or `robots_disallowed`. `*out`
+// is NULL, with `MM_OK`, when the plan is not `stop`.
+//
+// # Safety
+// `res` is a live result handle; `out` is valid writable `const char*` storage.
+int mm_result_stop_reason(const struct mm_result_t *res, const char **out);
+
+// The seconds a rate-limit stop asks to wait, or -1 when the result names none.
+//
+// # Safety
+// `res` is a live result handle; `out` is valid writable `int64_t` storage.
+int mm_result_retry_after(const struct mm_result_t *res, int64_t *out);
+
+// The URL after redirects. Owned by the handle.
+//
+// # Safety
+// `res` is a live result handle; `out` is valid writable `const char*` storage.
+int mm_result_final_url(const struct mm_result_t *res, const char **out);
+
+// The number of warnings on the result.
+//
+// # Safety
+// `res` is a live result handle; `out` is valid writable `size_t` storage.
+int mm_result_warning_count(const struct mm_result_t *res, uintptr_t *out);
+
+// Warning number `index`, from 0. Owned by the handle. `*out` is NULL, with
+// `MM_OK`, when there is no warning at `index`.
+//
+// # Safety
+// `res` is a live result handle; `out` is valid writable `const char*` storage.
+int mm_result_warning(const struct mm_result_t *res, uintptr_t index, const char **out);
 
 // Frees a result handle and the strings it owns. NULL is accepted.
 //

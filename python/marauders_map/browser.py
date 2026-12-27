@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import atexit
 import base64
+import dataclasses
 import logging
 import os
 import queue
@@ -177,7 +178,7 @@ class _HostStops:
         self._hosts: dict[str, tuple[str, dict[str, Any]]] = {}
         self.gate: Callable[[str], dict[str, Any] | None] | None = None
         #: Told of each stop as it is seen: in a crawl, the core's `stop_host`.
-        self.sink: Callable[[str, str], None] | None = None
+        self.sink: Callable[[str, str, int | None, int | None], None] | None = None
 
     def add(self, url: str, stop: dict[str, Any]) -> None:
         if stop["reason"] not in _HOST_STOPS:
@@ -188,7 +189,12 @@ class _HostStops:
             self._hosts.setdefault(host, (url, stop))
         if new and self.sink is not None:
             # The origin alone: a path cannot make the core refuse the report.
-            self.sink(origin_of(url) + "/", str(stop["reason"]))
+            self.sink(
+                origin_of(url) + "/",
+                str(stop["reason"]),
+                stop.get("status"),
+                stop.get("retry_after_secs"),
+            )
 
     def get(self, url: str) -> dict[str, Any] | None:
         with self._lock:
@@ -614,16 +620,15 @@ class _Worker:
             except _Moved as moved:
                 target, redirects, warnings = moved.url, moved.redirects, moved.warnings
 
-    def claim(self, url: str) -> Any:
-        """Wait until `url`'s host is free, and hold it. Nothing else is held
-        while waiting."""
+    def await_host(self, url: str) -> None:
+        """Wait until nothing holds `url`'s host. Nothing is held while
+        waiting, and a close still interrupts it."""
         deadline = time.monotonic() + _HOST_WAIT_SECONDS
-        while (hold := _native.try_hold_host(url)) is None:
+        while _native.host_held(url):
             if time.monotonic() > deadline:
                 raise BrowserError("timed out waiting for the host")
             if self.cancelled.wait(0.05):
                 raise BrowserError("the render was cancelled")
-        return hold
 
     def attempt(
         self, url: str, render: _Render, publish: Callable[[FilterProxy], None]
@@ -632,11 +637,8 @@ class _Worker:
         target = render.target
         if (known := self.stops.get(target)) is not None:  # before robots.txt is asked
             return self.stopped(url, target, 0, {}, known, render)
-        hold = self.claim(target)  # robots.txt is a request to the host too
-        try:
-            first = self.guard.check(target)  # step 1
-        finally:
-            hold.release()
+        self.await_host(target)  # robots.txt is a request to the host too
+        first = self.guard.check(target, True)  # step 1
         render.warn(first["warnings"])
         if first["stop"] is not None:
             return self.stopped(url, target, 0, {}, first["stop"], render)
@@ -666,7 +668,7 @@ class _Worker:
                 try:
                     result = self.visit(context, url, render)
                     if isinstance(result.plan, StopPlan):
-                        self.stops.add(result.final_url, {"reason": result.plan.reason})
+                        self.stops.add(result.final_url, dataclasses.asdict(result.plan))
                     return result
                 finally:
                     render.halted = True
@@ -837,13 +839,15 @@ class _Worker:
         render: _Render,
     ) -> FetchResult:
         plan = _stop_plan(stop)
+        # The kinds the core's fetch reports for the same stops.
         kinds: dict[str, SiteKind] = {
             "challenge": "Challenge",
             "captcha": "Captcha",
-            "login_wall": "LoginRequired",
-            "redirect_limit": "Unknown",  # as the core's fetch reports it
+            "forbidden": "Blocked",
+            "rate_limited": "Blocked",
+            "server_error": "Blocked",
         }
-        kind = kinds.get(plan.reason, "Blocked")
+        kind = kinds.get(plan.reason, "Unknown")
         return _result(url, final_url, status, headers, None, kind, plan, self.notes(render))
 
     def skipped(self, url: str, media_type: str | None, render: _Render) -> FetchResult:

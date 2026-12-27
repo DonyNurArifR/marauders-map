@@ -4,8 +4,8 @@
 
 mod frontier;
 pub mod links;
-pub mod scope;
-pub mod sitemap;
+mod scope;
+mod sitemap;
 
 #[cfg(test)]
 mod tests;
@@ -57,6 +57,7 @@ pub type CrawlItem = Result<FetchResult, CrawlError>;
 /// Counts for a finished crawl. Every item the stream yields is
 /// counted once: `pages_ok + pages_stopped + pages_skipped +
 /// pages_needs_browser + errors` equals the number of items.
+#[non_exhaustive]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CrawlSummary {
     /// Pages fetched with a body (plan `UseHttp`), from the network or the cache.
@@ -81,6 +82,11 @@ pub struct CrawlSummary {
     pub urls_dropped_by_scope: usize,
     /// Candidates dropped by `max_pages` or `max_depth`.
     pub urls_dropped_by_limit: usize,
+    /// Problems met while reading sitemaps. Fixed text, without URLs.
+    pub sitemap_warnings: Vec<String>,
+    /// The stops met while reading sitemaps, one of each kind. They are not
+    /// items, so `pages_stopped` does not count them.
+    pub sitemap_stops: Vec<StopReason>,
 }
 
 /// The summary count one item adds. Taken before an item is sent and applied
@@ -326,6 +332,7 @@ pub struct CrawlStream {
 }
 
 /// What a bounded wait on the stream produced.
+#[non_exhaustive]
 #[derive(Debug)]
 pub enum Poll {
     /// The next item and its depth (boxed: it is much larger than the other variants).
@@ -995,6 +1002,9 @@ async fn seed_from_sitemaps(
             report
         } else {
             tracing::warn!("sitemap read stopped by the crawl time limit");
+            summary
+                .sitemap_warnings
+                .push("sitemap read stopped by the crawl time limit".to_owned());
             return;
         }
     } else {
@@ -1004,6 +1014,8 @@ async fn seed_from_sitemaps(
     // counts are added here.
     summary.urls_dropped_by_scope += report.dropped_by_scope;
     summary.urls_dropped_by_limit += report.dropped_by_limit;
+    summary.sitemap_warnings.extend(report.warnings);
+    summary.sitemap_stops.extend(report.stops);
     for url in report.urls {
         frontier.offer(url, 0);
     }

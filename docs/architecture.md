@@ -56,8 +56,8 @@ Public core functions: `fetch`, `measure`, `classify`, `check_request`, `plan`,
 ## Errors
 
 The core error type has these variants: `Config`, `InvalidUrl`, `Timeout`,
-`Network`, `BodyTooLarge`, `Extraction`, `RequiredMissing`, `Cache` and
-`Internal`.
+`SpacingLimit`, `Network`, `BodyTooLarge`, `Extraction`, `RequiredMissing`,
+`Cache` and `Internal`.
 
 Refusals and stops are not errors. A site's refusal, a robots disallow and an
 SSRF block all come back as `FetchPlan::StopAndReport` on a successful result.
@@ -72,7 +72,7 @@ shown; each field is validated on entry to `fetch`.
 |---|---|---|
 | `connect_timeout` | 10 s | 1 to 60 s |
 | `read_idle_timeout` | 15 s | Each body chunk must arrive within this |
-| `total_timeout` | 30 s | Covers all attempts and backoff for one request |
+| `total_timeout` | 30 s | Covers all attempts and backoff for one request. Per-host spacing waits do not count |
 | `max_body_bytes` | 10 MiB | Counts decoded bytes |
 | `max_redirects` | 5 | Followed by hand |
 | `user_agent` | `marauders-map/<version> (+https://pypi.org/project/marauders-map/)` | |
@@ -187,6 +187,10 @@ browser does not try again on that page. Test fixtures are synthetic.
 SSRF check and redirect rules as any page, and read up to 500 KiB.
 
 - 200: parsed. 404 and 410: everything is allowed. 401 and 403: everything is disallowed.
+- 429, or 503, with `Retry-After`: the host gets no request for that time (at
+  most 60 s is kept). The file is retried only after it has passed, and not at
+  all if it is longer than 60 s or than what is left of `total_timeout`; the
+  host is then disallowed for the run.
 - Any other status, a network error, or a body that is not text: the file is
   unavailable. The fetch logs a warning, retries once after 5 s, and then
   disallows the host for the rest of the run.
@@ -199,9 +203,12 @@ The parser is in-house (`guard/rfc9309.rs`). It is bounded: a file with more tha
 1000 allow or disallow lines, or a pattern longer than 512 bytes, disallows the
 host with a warning.
 
-**Sitemaps** are read only with `sitemaps = true`. Limits: 50 000 URLs and 50 MiB
-per sitemap, index depth 2, and 50 sitemap requests per run. Gzipped sitemaps
-are accepted.
+**Sitemaps** are read only with `sitemaps = true`. Limits per sitemap: 50 000
+URLs, `max_body_bytes` (10 MiB by default) as received, and 50 MiB after gunzip.
+Index depth is 2, with 50 sitemap requests per run. Gzipped sitemaps are
+accepted. Problems and stops met while reading them are in the crawl summary
+(`sitemap_warnings`, `sitemap_stops`). Only a stop that would end a host for a
+page ends it for the crawl.
 
 **URL normalization** runs in this order: lowercase scheme and host; drop the
 default port; convert the host to punycode; drop the fragment; use `/` for an
@@ -413,9 +420,16 @@ exit code of each stop reason.
 - `mm_last_error` returns a string that is per thread and valid until the next call on
 that thread. A handle is used by one thread at a time.
 - A process that forks after its first fetch gets `MM_ERR_INTERNAL`.
+- A result gives the status, body, page kind, plan, stop reason, `Retry-After`
+  seconds, final URL and warnings. A stop is `MM_OK`, so read the plan.
+- `mm_extract_json` takes only http and https URLs and drops their userinfo.
 - Crawling, browser rendering, the response cache and YAML schemas are not in the C ABI yet.
 
 ## Versioning
+
+The Rust result types and enums are `#[non_exhaustive]`, so new fields and
+variants do not break callers. `guard`, `runtime` and the per-host turn functions
+are hidden from the docs: they serve the bindings and are not part of the API.
 
 The Python package and the `marauders-core` crate share one version, from the
 workspace `Cargo.toml`. Before 1.0, breaking changes come with a minor version
@@ -444,6 +458,16 @@ bump. There is no changelog yet, and nothing is published to PyPI or crates.io. 
   HTTP 500, 502, 503 and 504. A 503 with `Retry-After` waits for that time, capped at 60 s.
 - Not retried: any other 4xx (403 and 429 are stops), SSRF refusals, robots refusals,
   and any attempt that would start after `total_timeout`.
+- Waiting for per-host spacing (`per_host_delay`, Crawl-delay) does not count
+  against `total_timeout`. One call waits at most 120 s this way; past that it
+  fails with a spacing limit error (`FetchError` in Python).
+- While a `Retry-After` holds a host, no page or robots request is sent to it. A
+  call that cannot wait it out within its time gets a `rate_limited` stop with
+  status 0.
+- `check_request` takes the same per-host slot, spacing and holds for its robots
+  request, and ends within `total_timeout` (spacing waits aside). Inside a
+  browser render, robots requests of subresource and redirect hosts are not
+  spaced, like the resources themselves.
 - Attempts: one plus `retries`. Backoff doubles each time with ±20% jitter.
 - A 429 is never retried. The library does not press a rate-limited site.
 - The robots fetch has its own single retry.
@@ -470,7 +494,7 @@ expect.
 | Browser sandbox | On by default. Off only with `MARAUDERS_BROWSER_NO_SANDBOX=1`, which adds a warning to every result. |
 | Disk cache | Implemented in the Rust core. Python uses the memory store only. |
 | Cache key | Method, normalized URL, `accept`, `user_agent`, `max_body_bytes`, `max_dom_nodes`, `cookies` and `proxy`. |
-| Cache stores | Only 2xx results that were not redirected, with a body and no `Set-Cookie` header. |
+| Cache stores | Only 2xx results that were not redirected, with a body, no `Set-Cookie` header, a request without cookies, and no `Vary` on `Cookie`, `Authorization` or `*`. A request that carries a cookie is not served from the cache. |
 | Python versions | CI runs 3.10 and 3.13. 3.11 and 3.12 are declared but not run in CI. |
 | Platforms | CI runs Linux x86_64 and arm64 and Windows. macOS is tested locally only. Musl is not tested. |
 | CLI crawl JSON | `--json` prints one object with `items` and `summary`, in addition to `--jsonl` and `--csv`. |
