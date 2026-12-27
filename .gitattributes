@@ -1,2 +1,5 @@
 # Fixture bytes must not be rewritten (CRLF, invalid UTF-8, gzip-like bodies).
 tests/fixtures/** -text
+
+# The generated C header is compared byte for byte (header_is_up_to_date).
+crates/marauders-ffi/include/marauders.h text eol=lf
