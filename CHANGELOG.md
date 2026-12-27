@@ -3,7 +3,7 @@
 Notable changes to this project are listed here. Versions follow
 [Semantic Versioning](https://semver.org/); before 1.0 the API may change.
 
-## [0.1.0] - unreleased
+## [0.1.0] - 2026-12-27
 
 First version.
 

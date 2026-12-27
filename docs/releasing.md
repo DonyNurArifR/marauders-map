@@ -62,10 +62,7 @@ crates.io trusted publishing and change the `crates-io` job to use it.
 A tag run checks the first three items and fails if one is not done. Dry runs do
 not check them.
 
-- Add the MIT licence text as `LICENSE-MIT`, with the copyright holder. The
-  package metadata says `MIT OR Apache-2.0`, and only the Apache text is in the
-  repository. Copy it to `crates/marauders-core/` too, and list it in
-  `license-files` in `pyproject.toml`.
+- Keep `LICENSE-MIT` in the root and in `crates/marauders-core/`.
 - Date the `CHANGELOG.md` entry (`## [0.1.0] - YYYY-MM-DD`).
 - Update the status and install text in `README.md`. It becomes the PyPI project
   page, and it must no longer say the package is not on PyPI.

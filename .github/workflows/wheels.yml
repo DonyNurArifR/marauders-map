@@ -25,6 +25,7 @@ on:
       - README.md
       - THIRD-PARTY-NOTICES.txt
       - LICENSE-APACHE
+      - LICENSE-MIT
       - scripts/release_version.py
       - crates/**
       - python/**

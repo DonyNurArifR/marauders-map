@@ -5,8 +5,7 @@ pages, works out which method each one needs, extracts fields, and crawls within
 a site. When a site refuses or challenges access, it stops and says why. It does
 not try to get around the refusal.
 
-**Status: pre-release.** The package is not on PyPI yet. Install it from source
-(see [Install](#install)). The API may still change before 1.0.
+**Status: early release.** The API may still change before 1.0.
 
 ## Contents
 
@@ -57,14 +56,19 @@ not try to get around the refusal.
 
 ## Install
 
-You need Python 3.10 or newer and a Rust toolchain. The version in
-`rust-toolchain.toml` is installed automatically by `rustup` when you build.
-The native module is built with maturin during the install.
+You need Python 3.10 or newer.
 
-There are no prebuilt wheels for macOS. On macOS every install builds from
-source, so it needs Rust and the Xcode Command Line Tools. Wheel builds are set up
-for Linux (x86_64 and arm64 with glibc 2.17 or newer, x86_64 with musl 1.2) and
-Windows x86_64.
+```sh
+python -m pip install "marauders-map[cli]"   # the library and the marauders command
+```
+
+Prebuilt wheels cover Linux (x86_64 and arm64 with glibc 2.17 or newer, x86_64
+with musl 1.2), Windows x86_64 and macOS on Apple silicon. Other platforms,
+including Intel Macs, build from source and need a Rust toolchain (on macOS, also
+the Xcode Command Line Tools).
+
+To work from a checkout (needs Rust; `rustup` installs the version named in
+`rust-toolchain.toml`):
 
 ```sh
 git clone https://github.com/DonyNurArifR/marauders-map.git
@@ -326,7 +330,7 @@ These are facts about the current release.
 
 **Release and platforms**
 
-- Not on PyPI yet. Install from source.
+- macOS wheels are built for Apple silicon only, outside CI.
 - CI runs Python 3.10 and 3.13 on Linux (x86_64 and arm64) and Windows. Python 3.11
   and 3.12 are declared as supported but are not run in CI.
 - macOS is tested on developer machines only; there are no macOS runners in CI.
@@ -386,6 +390,6 @@ python scripts/check_docs.py
 
 ## License
 
-Dual-licensed under MIT OR Apache-2.0 (the Apache text is in `LICENSE-APACHE`). The bundled Public Suffix List is MPL-2.0;
+Dual-licensed under MIT OR Apache-2.0 (`LICENSE-MIT`, `LICENSE-APACHE`). The bundled Public Suffix List is MPL-2.0;
 see the notices in `crates/marauders-core/data/`. The licences of the Rust crates
 linked into the wheels are in `THIRD-PARTY-NOTICES.txt`.

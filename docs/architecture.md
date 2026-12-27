@@ -433,7 +433,7 @@ are hidden from the docs: they serve the bindings and are not part of the API.
 
 The Python package and the `marauders-core` crate share one version, from the
 workspace `Cargo.toml`. Before 1.0, breaking changes come with a minor version
-bump. There is no changelog yet, and nothing is published to PyPI or crates.io. Schema files have no version field in this release.
+bump. Changes are listed in `CHANGELOG.md`. Schema files have no version field in this release.
 
 ## Runtime and concurrency
 
