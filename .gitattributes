@@ -3,3 +3,6 @@ tests/fixtures/** -text
 
 # The generated C header is compared byte for byte (header_is_up_to_date).
 crates/marauders-ffi/include/marauders.h text eol=lf
+
+# Generated notices are compared byte for byte (third_party_notices.py --check).
+THIRD-PARTY-NOTICES.txt text eol=lf
