@@ -22,7 +22,7 @@ A Python web scraping library with a Rust core. It fetches public web pages, cla
 | Crawling (scope, depth and page limits, sitemaps) | yes | yes |
 | Response cache (in memory, per process) | yes | yes |
 | Browser rendering (headless Chromium, optional) | – | yes |
-| Command line tool | not yet | not yet |
+| Command line tool (`marauders`, `cli` extra) | – | yes |
 
 ## Build from source
 
@@ -31,7 +31,7 @@ You need Rust (the version in `rust-toolchain.toml`), Python 3.10 or newer, and 
 ```sh
 uv venv --python 3.12 .venv
 source .venv/bin/activate
-uv pip install -e ".[dev]"
+uv pip install -e ".[dev,browser,cli]"
 ```
 
 The editable install builds the Rust extension with maturin, so the commands under Develop work straight after it.
@@ -137,6 +137,32 @@ Known gaps and limits:
 - `Config.proxy` cannot be combined with `browser=True`. `accept`, `cookies`, the response cache, `retries`, `retry_backoff` and `total_timeout` do not apply to rendering: a page load is tried once, within `browser_timeout` plus a fixed wait of at most 10 seconds.
 - `max_redirects` counts, for one rendered page, each HTTP redirect of the page and each further navigation its scripts start. One more is a `redirect_limit` stop. Redirects already followed by the plain HTTP request are not counted again. A rendered page with more than `max_dom_nodes` elements raises `ExtractionError`.
 - For what a page loads, stops are judged from the status and headers only, not the body.
+
+## Command line
+
+The `marauders` command needs the `cli` extra: `uv pip install -e ".[cli]"` or `pip install "marauders-map[cli]"`. Without it, the command prints how to install the extra and exits 1.
+
+```sh
+marauders fetch https://example.com/ --json
+marauders extract https://example.com/p/1 --schema product.yaml --json
+marauders crawl https://example.com/ --max-pages 50 --jsonl --out pages.jsonl
+marauders main https://example.com/article
+marauders doctor
+marauders signatures list
+marauders signatures clear --schema product
+```
+
+Run `marauders COMMAND --help` for every option.
+
+- `fetch --no-robots` and `fetch --ssrf-allow` turn a check off for that run and print a warning on every run. `crawl`, `extract` and `main` have no such flags.
+- `--json` prints one JSON object. `crawl --jsonl` prints one line per result or error, and the last line is the summary. `crawl --json` prints one object with `items` and `summary`.
+- `--csv` prints a header row and one row per result (`crawl`) or one row (`extract`). Nested values are JSON text in their cell. A cell that starts with `=`, `+`, `-`, `@`, a tab, a carriage return or a line feed (ignoring leading spaces and line feeds) gets a leading `'`, so a spreadsheet does not run it as a formula.
+- Human-readable output escapes control characters from the page, so a page cannot write terminal escape sequences.
+- `--out FILE` never overwrites a file: the command exits 2 when the file exists. `--force` replaces it. The file is published only when the run finishes; an error or Ctrl-C leaves no partial file.
+- Exit codes: 0, every requested URL gave a usable result; 1, an error (network, extraction, schema file or internal) or a `server_error` stop; 2, a usage error (bad flag or a refused `--out`); 3, a site stopped a request (challenge, CAPTCHA, login, forbidden, rate limit, robots, SSRF block or redirect limit) and nothing failed. When several apply, 2 wins over 1, 1 over 3 and 3 over 0. Ctrl-C exits 130.
+- `MARAUDERS_LOG=info` also prints the one-line crawl summary to stderr. `warn` is the default.
+- `marauders doctor` checks that Chromium starts and that the data directory is usable. It exits 1 when either check fails.
+- `marauders signatures clear` deletes only the signature files the store wrote. Other files in the directory are left alone.
 
 ## C ABI
 

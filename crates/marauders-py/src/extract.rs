@@ -53,6 +53,17 @@ impl NativeSchema {
     fn name(&self) -> &str {
         &self.inner.name
     }
+
+    /// The names of the fields the schema marks `required`, in schema order.
+    #[getter]
+    fn required_fields(&self) -> Vec<String> {
+        self.inner
+            .fields
+            .iter()
+            .filter(|field| field.required)
+            .map(|field| field.name.clone())
+            .collect()
+    }
 }
 
 /// Extracts the fields of `schema` from `html`, which was served at `url`.

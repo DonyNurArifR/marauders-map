@@ -62,6 +62,11 @@ class Schema:
         """The schema name."""
         return str(self._native.name)
 
+    @property
+    def required_fields(self) -> tuple[str, ...]:
+        """The names of the fields marked `required`, in schema order."""
+        return tuple(str(name) for name in self._native.required_fields)
+
     def __repr__(self) -> str:
         return f"Schema(name={self.name!r})"
 

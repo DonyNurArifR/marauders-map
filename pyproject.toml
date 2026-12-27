@@ -25,6 +25,10 @@ classifiers = [
 ]
 dependencies = []
 
+[project.scripts]
+# The command needs the `cli` extra; without it, it prints how to install it.
+marauders = "marauders_map.cli:main"
+
 [project.optional-dependencies]
 # 1.48 added WebSocket routing, which the adapter needs.
 browser = ["playwright>=1.48,<2"]

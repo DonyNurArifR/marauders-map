@@ -96,6 +96,11 @@ class Schema:
         """The schema name, which keys the signature store."""
         ...
 
+    @property
+    def required_fields(self) -> list[str]:
+        """The names of the fields marked `required`, in schema order."""
+        ...
+
 def extract(
     html: str,
     url: str,
