@@ -7,9 +7,13 @@ name = "marauders-map"
 # The version comes from the workspace Cargo.toml (`[workspace.package]`).
 dynamic = ["version"]
 description = "Web scraping library with a Rust core"
+readme = "README.md"
+keywords = ["web-scraping", "crawler", "html", "robots-txt", "extraction"]
 license = "MIT OR Apache-2.0"
-# Bundled third-party data in the wheel: the public suffix list (MPL-2.0).
+# Bundled third-party material in the wheel: the public suffix list (MPL-2.0)
+# and the Rust crates linked into the module.
 license-files = [
+    "THIRD-PARTY-NOTICES.txt",
     "crates/marauders-core/data/NOTICE.txt",
     "crates/marauders-core/data/MPL-2.0.txt",
 ]
@@ -24,6 +28,11 @@ classifiers = [
     "Typing :: Typed",
 ]
 dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/DonyNurArifR/marauders-map"
+Repository = "https://github.com/DonyNurArifR/marauders-map"
+Issues = "https://github.com/DonyNurArifR/marauders-map/issues"
 
 [project.scripts]
 # The command needs the `cli` extra; without it, it prints how to install it.
@@ -58,6 +67,13 @@ dev = [
 manifest-path = "crates/marauders-py/Cargo.toml"
 module-name = "marauders_map._native"
 python-source = "python"
+# The sdist carries the toolchain file, so a source build uses the tested Rust version.
+include = [{ path = "rust-toolchain.toml", format = "sdist" }]
+
+# The generated SBOM records the build directory of the machine that built the
+# wheel. THIRD-PARTY-NOTICES.txt lists the linked crates instead.
+[tool.maturin.sbom]
+rust = false
 
 [tool.pytest.ini_options]
 testpaths = ["tests/python"]

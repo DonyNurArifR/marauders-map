@@ -1,0 +1,155 @@
+# Wheels and sdist for marauders-map. Each artifact is installed in a clean
+# environment and smoke-tested. This workflow publishes nothing and reads no
+# secrets; the release workflow calls it and uses the uploaded artifacts
+# (dist-*). No macOS runners or targets: macOS installs build from the sdist.
+#
+# Every action is pinned to a full commit SHA. The tag is kept in a comment.
+
+name: Wheels
+
+on:
+  workflow_call:
+  workflow_dispatch:
+  pull_request:
+    paths: &packaging
+      - .github/workflows/wheels.yml
+      - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain.toml
+      - pyproject.toml
+      - README.md
+      - THIRD-PARTY-NOTICES.txt
+      - crates/**
+      - python/**
+      - scripts/smoke_wheel.py
+      - scripts/third_party_notices.py
+  push:
+    branches: [main]
+    paths: *packaging
+
+# A newer push to a pull request cancels the older run. A release run is never cancelled.
+concurrency:
+  group: wheels-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  wheel:
+    name: Wheel (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: manylinux x86_64
+            os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            manylinux: "2_17"
+            tag: manylinux_2_17_x86_64
+          - name: manylinux aarch64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            manylinux: "2_17"
+            tag: manylinux_2_17_aarch64
+          - name: musllinux x86_64
+            os: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            manylinux: musllinux_1_2
+            tag: musllinux_1_2_x86_64
+          - name: windows x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            manylinux: "off"
+            tag: win_amd64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The oldest supported Python: the abi3 wheel must work there.
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.10"
+
+      - name: Build the wheel
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        with:
+          maturin-version: v1.17.1
+          target: ${{ matrix.target }}
+          manylinux: ${{ matrix.manylinux }}
+          args: --release --locked --out dist
+
+      # The file name pattern also checks the platform tag.
+      - name: Smoke test in a clean venv
+        if: matrix.tag != 'musllinux_1_2_x86_64'
+        shell: bash
+        env:
+          TAG: ${{ matrix.tag }}
+        run: |
+          wheel=$(ls dist/*-cp310-abi3-*"$TAG"*.whl)
+          python -m venv "$RUNNER_TEMP/smoke"
+          if [ -x "$RUNNER_TEMP/smoke/bin/python" ]; then
+            py="$RUNNER_TEMP/smoke/bin/python"
+          else
+            py="$RUNNER_TEMP/smoke/Scripts/python.exe"
+          fi
+          "$py" -m pip install --only-binary=:all: "${wheel}[cli]"
+          "$py" -I scripts/smoke_wheel.py
+
+      - name: Smoke test in an Alpine container
+        if: matrix.tag == 'musllinux_1_2_x86_64'
+        run: |
+          docker run --rm \
+            -v "$PWD/dist:/dist:ro" -v "$PWD/scripts:/scripts:ro" \
+            python:3.10-alpine@sha256:8ca9f9d0f4df2af674092e7e9d79ce7985e783cecfe070f8ea850801b6520bf7 \
+            sh -ec '
+              wheel=$(ls /dist/*-cp310-abi3-*musllinux_1_2_x86_64*.whl)
+              python -m venv /tmp/smoke
+              /tmp/smoke/bin/python -m pip install --only-binary=:all: "${wheel}[cli]"
+              /tmp/smoke/bin/python -I /scripts/smoke_wheel.py
+            '
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-${{ matrix.tag }}
+          path: dist/*.whl
+          if-no-files-found: error
+
+  sdist:
+    name: Source distribution
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.10"
+
+      - name: Third-party notices match Cargo.lock
+        run: python scripts/third_party_notices.py --check
+
+      - name: Build the sdist
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        with:
+          maturin-version: v1.17.1
+          command: sdist
+          args: --out dist
+
+      # pip unpacks the sdist in a temporary directory and compiles it there.
+      - name: Build from the sdist and smoke test in a clean venv
+        run: |
+          python -m venv "$RUNNER_TEMP/smoke"
+          "$RUNNER_TEMP/smoke/bin/python" -m pip install "$(ls "$PWD"/dist/*.tar.gz)[cli]"
+          "$RUNNER_TEMP/smoke/bin/python" -I scripts/smoke_wheel.py
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-sdist
+          path: dist/*.tar.gz
+          if-no-files-found: error
