@@ -418,7 +418,7 @@ def test_extract_no_fallback_refuses_fallback_hits(
     def fallback_hit(result: object, schema: object, *, config: object) -> Extracted:
         return Extracted(
             url="http://127.0.0.1/",
-            fields={"title": "x"},
+            fields={"title": "x", "tags": ["a"]},
             missing_optional=[],
             source="Selector",
             fallback_used=["title"],
@@ -426,11 +426,28 @@ def test_extract_no_fallback_refuses_fallback_hits(
 
     monkeypatch.setattr(api, "extract", fallback_hit)
     schema = str(write_schema(tmp_path))
+    # An optional field found only by the fallback becomes missing; the page passes.
+    code, out, _ = run(
+        ["extract", f"{server.base}/f/static/", "--schema", schema, "--no-fallback", "--json"],
+        capsys,
+    )
+    assert code == 0
+    record = json.loads(out)
+    assert record["missing_optional"] == ["title"]
+    assert "title" not in record["fields"] and record["fields"] == {"tags": ["a"]}
+    assert record["fallback_used"] == []
+
+    # A required field found only by the fallback still fails the page.
+    required = tmp_path / "required.json"
+    spec = json.loads(json.dumps(SCHEMA))
+    spec["fields"]["title"]["required"] = True
+    required.write_text(json.dumps(spec), encoding="utf-8")
     code, _, err = run(
-        ["extract", f"{server.base}/f/static/", "--schema", schema, "--no-fallback"], capsys
+        ["extract", f"{server.base}/f/static/", "--schema", str(required), "--no-fallback"],
+        capsys,
     )
     assert code == 1
-    assert "--no-fallback" in err
+    assert "--no-fallback" in err and "title" in err
     assert run(["extract", f"{server.base}/f/static/", "--schema", schema], capsys)[0] == 0
 
 
@@ -519,3 +536,129 @@ def test_redact_hides_userinfo_and_query() -> None:
     text = cli.redact("failed http://u:p@host.example/x?token=t1 and https://a.example/?k=v")
     assert "u:p" not in text and "t1" not in text and "k=v" not in text
     assert "host.example/x?REDACTED" in text
+
+
+def test_stdout_that_cannot_encode_the_text_does_not_crash(tmp_path: pathlib.Path) -> None:
+    import subprocess
+
+    script = (
+        "import sys\n"
+        "from marauders_map import cli, signature_files\n"
+        "d = signature_files.default_directory(); d.mkdir(parents=True)\n"
+        "name = signature_files.digest('art\\u2192icle', '127.0.0.1') + '.json'\n"
+        "import json; (d / name).write_text(json.dumps({'version': 1, 'schema': 'art\\u2192icle',\n"
+        "  'host': '127.0.0.1', 'signatures': {}}), encoding='utf-8')\n"
+        "sys.exit(cli.main(['signatures', 'list']))\n"
+    )
+    env = {
+        "PATH": "",
+        "PYTHONIOENCODING": "cp1252",
+        "HOME": str(tmp_path),
+        "USERPROFILE": str(tmp_path),
+        "APPDATA": str(tmp_path / "AppData"),
+        "XDG_DATA_HOME": str(tmp_path / "xdg"),
+    }
+    proc = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", script],
+        capture_output=True,
+        env=env,
+        cwd=str(tmp_path),
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert b"Traceback" not in proc.stderr
+    assert b"art" in proc.stdout
+
+
+def test_signatures_list_escapes_fields_and_keeps_tabs(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    store = signature_files.default_directory()
+    store.mkdir(parents=True)
+    schema = "a\x1bb"
+    name = signature_files.digest(schema, "h.example") + ".json"
+    (store / name).write_text(
+        json.dumps({"version": 1, "schema": schema, "host": "h.example", "signatures": {}}),
+        encoding="utf-8",
+    )
+    code, out, _ = run(["signatures", "list"], capsys)
+    assert code == 0
+    assert "\x1b" not in out and "\\x1b" in out
+    line = out.strip().splitlines()[0]
+    assert line.count("\t") == 2 and line.split("\t")[1] == "h.example"
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        ["--timeout", "1e300"],
+        ["--timeout", "nan"],
+        ["--timeout", "0"],
+    ],
+)
+def test_out_of_range_fetch_flags_exit_2(
+    server: ServerHandle, capsys: pytest.CaptureFixture[str], flags: list[str]
+) -> None:
+    code, _, err = run(["fetch", f"{server.base}/f/static/", *LOCAL_FLAGS, *flags], capsys)
+    assert code == 2
+    assert "Traceback" not in err
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        ["--max-depth", "70000"],
+        ["--max-pages", "99999999999999999999"],
+        ["--max-pages", "2147483648"],
+        ["--delay", "1e300"],
+        ["--delay", "-1"],
+    ],
+)
+def test_out_of_range_crawl_flags_exit_2(
+    server: ServerHandle,
+    local_config: None,
+    capsys: pytest.CaptureFixture[str],
+    flags: list[str],
+) -> None:
+    code, _, err = run(["crawl", f"{server.base}/f/static/", *flags], capsys)
+    assert code == 2
+    assert "Traceback" not in err
+
+
+def test_signatures_list_survives_hostile_files(capsys: pytest.CaptureFixture[str]) -> None:
+    store = signature_files.default_directory()
+    store.mkdir(parents=True)
+    deep = "[" * 100_000
+    (store / ("1" * 64 + ".json")).write_text(deep, encoding="utf-8")
+    surrogate = '{"version": 1, "schema": "\\ud800", "host": "h", "signatures": {}}'
+    (store / ("2" * 64 + ".json")).write_text(surrogate, encoding="utf-8")
+    code, out, err = run(["signatures", "list"], capsys)
+    assert code == 0
+    assert "Traceback" not in err
+    assert "no signatures stored" in out
+
+
+def test_broken_pipe_exits_without_traceback(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    class Closed:
+        def write(self, text: str) -> int:
+            raise BrokenPipeError
+
+        def flush(self) -> None:
+            raise BrokenPipeError
+
+    monkeypatch.setattr(sys, "stdout", Closed())
+    code = cli.main(["version"])
+    err = capsys.readouterr().err
+    assert code == 1
+    assert err == ""
+
+
+def test_csv_keeps_real_whitespace_and_escapes_other_controls() -> None:
+    cell = cli.csv_cell("a\tb\nc\rd\x1be")
+    assert "\t" in cell and "\n" in cell and "\r" in cell
+    assert "\x1b" not in cell and "\\x1b" in cell
+    assert cli.csv_cell("\tx").startswith("'\t")
+    assert cli.csv_cell("\rx").startswith("'\r")
+    assert cli.csv_cell("=1+1").startswith("'=")

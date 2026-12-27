@@ -86,14 +86,18 @@ def _owned(path: pathlib.Path) -> dict[str, Any] | None:
         return None
     try:
         data = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
+    except (UnicodeDecodeError, ValueError, RecursionError):
         return None
     if not isinstance(data, dict) or data.get("version") != _FORMAT_VERSION:
         return None
     schema, host, sigs = data.get("schema"), data.get("host"), data.get("signatures")
     if not isinstance(schema, str) or not isinstance(host, str) or not isinstance(sigs, dict):
         return None
-    if digest(schema, host) != path.name[: -len(".json")]:
+    try:
+        expected = digest(schema, host)
+    except UnicodeEncodeError:
+        return None  # a lone surrogate cannot be the name of anything the store wrote
+    if expected != path.name[: -len(".json")]:
         return None
     return data
 

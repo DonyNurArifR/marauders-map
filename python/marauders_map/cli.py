@@ -44,6 +44,10 @@ STOPPED = 3
 INTERRUPTED = 130
 
 # Higher rank wins when several results apply (PLAN 4.17.3).
+# Flag limits (PLAN 4.17.1). Values past these are usage errors, not core errors.
+_MAX_PAGES = 2**31 - 1
+_MAX_DEPTH = 65_535
+_MAX_SECONDS = 3600.0
 _RANK = {OK: 0, STOPPED: 1, ERROR: 2, USAGE: 3}
 _INSTALL = "marauders needs the cli extra; install it with: pip install 'marauders-map[cli]'"
 _SCOPES = {"same-host": "same_host", "same-domain": "same_domain", "any": "any"}
@@ -86,16 +90,20 @@ class _UsageError(Exception):
 # ---------------------------------------------------------------- text safety
 
 
-def terminal_text(value: str, *, newlines: bool = False) -> str:
+def terminal_text(value: str, *, newlines: bool = False, keep_whitespace: bool = False) -> str:
     """`value` with control and bidi characters written as escapes.
 
     `newlines=True` keeps line feeds, for multi-line text such as a main
-    content dump. Everything else that is a control character is escaped.
+    content dump. `keep_whitespace=True` keeps tabs, CRs and line feeds, for CSV
+    cells, where the quoting handles them. Other control characters are escaped.
     """
+    keep = {"\n"} if newlines else set()
+    if keep_whitespace:
+        keep |= {"\t", "\r", "\n"}
     out: list[str] = []
     for char in value:
         code = ord(char)
-        if char == "\n" and newlines:
+        if char in keep:
             out.append(char)
         elif code < 0x20 or 0x7F <= code <= 0x9F or code in _BIDI:
             out.append(f"\\x{code:02x}" if code < 0x100 else f"\\u{code:04x}")
@@ -143,11 +151,35 @@ def csv_cell(value: object) -> str:
         text = str(value)
     if text[:1] in _CSV_TRIGGERS or text.lstrip(" ")[:1] in _CSV_TRIGGERS:
         text = "'" + text
-    return terminal_text(text, newlines=True)
+    return terminal_text(text, keep_whitespace=True)
 
 
 def _say(text: str, *, newlines: bool = False) -> None:
     print(terminal_text(text, newlines=newlines), file=sys.stdout)
+
+
+def _say_fields(*parts: str) -> None:
+    """A tab-separated line. Each part is escaped on its own; the tabs between stay real."""
+    print("\t".join(terminal_text(part) for part in parts), file=sys.stdout)
+
+
+def _silence_stdout() -> None:
+    """Point stdout at the null device, so a closed pipe does not fail again at exit."""
+    try:
+        fd = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(fd, sys.stdout.fileno())
+    except (AttributeError, OSError, ValueError):
+        pass
+
+
+def _stdio_for_terminal() -> None:
+    """Unencodable characters in page data are shown escaped, not raised as errors."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        with contextlib.suppress(OSError, ValueError):
+            reconfigure(errors="backslashreplace")
 
 
 def _note(text: str) -> None:
@@ -322,12 +354,12 @@ def _check_limits(
     *, max_pages: int | None = None, max_depth: int | None = None, delay: float | None = None
 ) -> None:
     """Flag values the core would reject later, as usage errors before any request."""
-    if max_pages is not None and max_pages < 1:
-        raise _UsageError("--max-pages must be at least 1")
-    if max_depth is not None and max_depth < 0:
-        raise _UsageError("--max-depth must be 0 or more")
-    if delay is not None and not 0 <= delay < math.inf:
-        raise _UsageError("--delay must be a finite number of seconds, 0 or more")
+    if max_pages is not None and not 1 <= max_pages <= _MAX_PAGES:
+        raise _UsageError(f"--max-pages must be between 1 and {_MAX_PAGES}")
+    if max_depth is not None and not 0 <= max_depth <= _MAX_DEPTH:
+        raise _UsageError(f"--max-depth must be between 0 and {_MAX_DEPTH}")
+    if delay is not None and not 0 <= delay <= _MAX_SECONDS:
+        raise _UsageError(f"--delay must be between 0 and {_MAX_SECONDS:g} seconds")
 
 
 def _cmd_fetch(
@@ -341,8 +373,8 @@ def _cmd_fetch(
     timeout: float | None,
     user_agent: str | None,
 ) -> int:
-    if timeout is not None and not 0 < timeout < math.inf:
-        raise _UsageError("--timeout must be a finite number of seconds above 0")
+    if timeout is not None and not 0 < timeout <= _MAX_SECONDS:
+        raise _UsageError(f"--timeout must be above 0 and at most {_MAX_SECONDS:g} seconds")
     options: dict[str, Any] = {}
     if timeout is not None:
         options["total_timeout"] = timeout
@@ -400,9 +432,11 @@ def _cmd_extract(
         return _result_code(result)
     extracted = api.extract(result, loaded, config=config)
     if no_fallback and extracted.fallback_used:
-        names = ", ".join(extracted.fallback_used)
-        _note(f"error: fields found only by the fallback: {names}; --no-fallback refuses them")
-        return ERROR
+        outcome = _without_fallback(extracted, set(loaded.required_fields))
+        if isinstance(outcome, str):
+            _note(f"error: {outcome}")
+            return ERROR
+        extracted = outcome
     if json_out:
         _say_raw(json_line(_extract_record(extracted)))
     elif csv_out:
@@ -417,6 +451,20 @@ def _cmd_extract(
         if extracted.fallback_used:
             _say(f"fallback used: {', '.join(extracted.fallback_used)}")
     return OK
+
+
+def _without_fallback(extracted: Extracted, required: set[str]) -> Extracted | str:
+    """Treat fallback hits as not found: optional ones are missing, a required one fails."""
+    refused = [name for name in extracted.fallback_used if name in required]
+    if refused:
+        names = ", ".join(refused)
+        return f"required field(s) found only by the fallback: {names}; --no-fallback refuses them"
+    return dataclasses.replace(
+        extracted,
+        fields={k: v for k, v in extracted.fields.items() if k not in extracted.fallback_used},
+        missing_optional=[*extracted.missing_optional, *extracted.fallback_used],
+        fallback_used=[],
+    )
 
 
 def _extract_record(extracted: Extracted) -> dict[str, Any]:
@@ -555,7 +603,7 @@ def _cmd_signatures(*, action: str, schema: str | None, host: str | None) -> int
     if not found:
         _say("no signatures stored")
     for item in found:
-        _say(f"{item.schema}\t{item.host}\t{item.fields} field(s)")
+        _say_fields(item.schema, item.host, f"{item.fields} field(s)")
     return OK
 
 
@@ -568,6 +616,10 @@ def _execute(command: Callable[..., int], /, **kwargs: Any) -> None:
         code = USAGE
     except MaraudersError as exc:
         _note(f"error: {exc}")
+        code = ERROR
+    except BrokenPipeError:
+        # The reader went away (`marauders ... | head`). Nothing to report.
+        _silence_stdout()
         code = ERROR
     except OSError as exc:
         _note(f"error: {exc}")
@@ -705,6 +757,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     except ImportError:
         _note(_INSTALL)
         return ERROR
+    _stdio_for_terminal()
     try:
         with _log_to_stderr():
             app(
