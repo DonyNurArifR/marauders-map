@@ -39,10 +39,35 @@ def classify(
     ...
 
 def plan(
-    final_url: str, status: int, headers: Sequence[tuple[str, str]], body: str
+    final_url: str,
+    status: int,
+    headers: Sequence[tuple[str, str]],
+    body: str,
+    rendered: bool = False,
 ) -> dict[str, Any]:
-    """Return the plan dict for a response body (rendered is false)."""
+    """Return the plan dict for a response body. `rendered` marks browser output."""
     ...
+
+class HostTurn:
+    """A held host slot."""
+
+    def release(self) -> None: ...
+
+class Guard:
+    """SSRF and robots rules for one browser run (PLAN 4.11).
+
+    `check` and `admit` return a dict: `stop` (stop dict or None), `warnings`
+    (list of str), `crawl_delay` (seconds or None) and `addresses` (the
+    validated addresses to connect to; empty when `ssrf = allow`). `admit`
+    skips robots. Raises FetchError for a bad or unresolvable URL.
+    """
+
+    def __init__(self, options: dict[str, object]) -> None: ...
+    @property
+    def user_agent(self) -> str: ...
+    def check(self, url: str) -> dict[str, Any]: ...
+    def admit(self, url: str) -> dict[str, Any]: ...
+    def turn(self, url: str, crawl_delay: float | None) -> HostTurn: ...
 
 
 class Schema:

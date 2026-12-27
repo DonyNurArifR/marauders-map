@@ -35,6 +35,7 @@ pub use error::Error;
 pub use extract::schema::{from_json_str as schema_from_json, load_file as schema_load_file};
 pub use extract::{extract, main_content};
 pub use fetch::fetch;
+pub use limits::{HostTurn, wait_for_turn};
 pub use measure::measure;
 pub use plan::plan;
 pub use signatures::FileSignatureStore;

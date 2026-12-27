@@ -11,6 +11,7 @@ import pathlib
 import re
 import sys
 from collections.abc import Sequence
+from dataclasses import replace
 from typing import cast
 
 from marauders_map import _native
@@ -233,13 +234,24 @@ def fetch(url: str, config: Config | None = None, *, browser: bool = False) -> F
     The result of a `NeedsBrowser` fetch keeps its HTTP body; test `plan.kind`
     to decide what to do with it.
 
-    Raises `ConfigError` for a bad config, `FetchError` for a failed request or
-    a URL that is not a clean string, and `BrowserError` for `browser=True`,
-    which needs the browser adapter (T4.9).
+    With `browser=True`, a `needs_browser` result is rendered with headless
+    Chromium (PLAN 4.11, needs the `browser` extra) and the rendered page is
+    returned. Every request the page makes passes the SSRF and robots rules,
+    within the limits listed in the README.
+
+    Raises `ConfigError` for a bad config, `FetchError` for a failed request, a
+    URL that is not a clean string or a rendered page over `max_body_bytes`,
+    and `BrowserError` when the browser is missing or fails.
     """
-    if browser:
-        raise BrowserError("browser=True needs the browser adapter, which lands in T4.9")
-    return fetch_result_from_native(_native.fetch(url, _config_options(config)))
+    result = fetch_result_from_native(_native.fetch(url, _config_options(config)))
+    if not browser or result.plan.kind != "needs_browser":
+        return result
+    from marauders_map.browser import BrowserSession
+
+    with BrowserSession(config or Config()) as session:
+        rendered = session.render(result.final_url)
+    warnings = tuple(dict.fromkeys(result.warnings + rendered.warnings))
+    return replace(rendered, url=result.url, warnings=warnings)
 
 
 def _check_result(result: object) -> FetchResult:
@@ -516,7 +528,7 @@ def crawl(
     Raises `TypeError` when `seeds` is not a list or tuple of str, `ConfigError`
     for a bad config or more than 10,000 seeds, `FetchError` naming the index of
     a seed that is not a clean http or https URL, and `BrowserError` for
-    `browser=True`, which needs the browser adapter (T4.9).
+    `browser=True`, which lands in T4.10.
     """
     if not isinstance(seeds, (list, tuple)):
         raise TypeError(f"seeds must be a list or tuple of str, not {type(seeds).__name__}")
@@ -526,7 +538,7 @@ def crawl(
         if not isinstance(seed, str):
             raise TypeError("every seed must be a str")
     if browser:
-        raise BrowserError("browser=True needs the browser adapter, which lands in T4.9")
+        raise BrowserError("browser=True for crawl lands in T4.10")
     options = _config_options(config)
     return CrawlIterator(_native.CrawlStream(list(seeds), options))
 

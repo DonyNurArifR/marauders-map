@@ -13,8 +13,10 @@ use tokio::sync::Notify;
 use tokio::time::Instant;
 use url::Url;
 
+use crate::config::Config;
 use crate::error::Error;
 use crate::fetch::Deadline;
+use crate::guard::effective_delay;
 
 #[derive(Default)]
 struct HostState {
@@ -101,6 +103,39 @@ pub(crate) fn defer(url: &Url, until: Instant) {
         let mut state = lock(&entry.state);
         state.next_start = Some(state.next_start.map_or(until, |next| next.max(until)));
     }
+}
+
+/// The longest a browser navigation waits for its host's turn.
+const TURN_WAIT: Duration = Duration::from_secs(120);
+
+/// One request's turn at a host, for a request made outside this crate (the
+/// browser adapter, 4.11 step 3). It holds the host's slot until dropped.
+pub struct HostTurn {
+    _slot: HostSlot,
+}
+
+/// Blocks until `url`'s host has a free slot and its spacing allows a start,
+/// in the same process-wide registry as `fetch` and `crawl`. The spacing is
+/// `per_host_delay`, raised to `crawl_delay` when that is longer.
+///
+/// # Errors
+/// [`Error::Timeout`] when no turn comes within two minutes,
+/// [`Error::InvalidUrl`] for a URL without host or port, [`Error::Internal`]
+/// inside an async context or in a forked child.
+pub fn wait_for_turn(
+    url: &Url,
+    cfg: &Config,
+    crawl_delay: Option<Duration>,
+) -> Result<HostTurn, Error> {
+    let delay = effective_delay(cfg.per_host_delay, crawl_delay);
+    crate::runtime::block_on(async {
+        let deadline = Deadline::new(TURN_WAIT);
+        let slot = tokio::time::timeout(TURN_WAIT, acquire(url, cfg.per_host_concurrency))
+            .await
+            .map_err(|_| deadline.expired())??;
+        slot.space(delay, deadline).await?;
+        Ok(HostTurn { _slot: slot })
+    })?
 }
 
 impl HostSlot {
@@ -227,6 +262,29 @@ mod deadline_tests {
         assert!(refused, "a start past the deadline must be refused");
         assert!(later.0, "the refused call must not reserve time");
         assert!(later.1 < Duration::from_secs(1), "waited {:?}", later.1);
+    }
+}
+
+#[cfg(test)]
+mod turn_tests {
+    use std::time::{Duration, Instant};
+
+    use url::Url;
+
+    use super::wait_for_turn;
+    use crate::config::Config;
+
+    #[test]
+    fn turns_are_spaced_by_the_longer_delay() {
+        let url = Url::parse("http://turn-test.invalid:8085/").unwrap();
+        let cfg = Config::builder()
+            .per_host_delay(Duration::from_millis(50))
+            .build()
+            .unwrap();
+        let started = Instant::now();
+        drop(wait_for_turn(&url, &cfg, Some(Duration::from_millis(250))).unwrap());
+        drop(wait_for_turn(&url, &cfg, None).unwrap());
+        assert!(started.elapsed() >= Duration::from_millis(230));
     }
 }
 

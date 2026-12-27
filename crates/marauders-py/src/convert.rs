@@ -362,18 +362,18 @@ pub(crate) fn classify_response(response: &Response) -> Result<SiteKind, Error> 
     )
 }
 
-/// The plan for a response given as Python values. The body was not rendered
-/// by a browser, so `rendered` is false.
+/// The plan for a response given as Python values. `rendered` is true for a
+/// body the browser rendered.
 ///
 /// # Errors
 /// As [`classify_response`].
-pub(crate) fn plan_response(response: &Response) -> Result<FetchPlan, Error> {
+pub(crate) fn plan_response(response: &Response, rendered: bool) -> Result<FetchPlan, Error> {
     with_parts(
         &response.final_url,
         response.status,
         &response.headers,
         &response.body,
-        |parts, signals| plan(classify(parts, signals), parts, signals, false),
+        |parts, signals| plan(classify(parts, signals), parts, signals, rendered),
     )
 }
 

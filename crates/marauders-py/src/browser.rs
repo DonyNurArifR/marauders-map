@@ -1,0 +1,159 @@
+//! What the browser adapter needs from the core (PLAN 4.11): the request guard
+//! of one browser run and host turns.
+//!
+//! The browser makes its own connections, so the SSRF and robots rules cannot
+//! run inside the core's fetch. `Guard` exposes them per URL, with the
+//! validated addresses that the adapter's proxy must connect to.
+
+use std::sync::Mutex;
+
+use marauders_core::guard::{Decision, RunGuard};
+use marauders_core::normalize::normalize;
+use marauders_core::runtime;
+use marauders_core::{Config, Error, HostTurn, wait_for_turn};
+use pyo3::prelude::*;
+use pyo3::types::{PyAny, PyDict};
+use std::net::IpAddr;
+use std::time::Duration;
+use url::Url;
+
+use crate::{convert, errors};
+
+fn forked() -> Error {
+    Error::Internal("browser guard used in a forked child; start a new one".to_owned())
+}
+
+/// The guard of one browser run. robots.txt is fetched once per origin and
+/// kept for the life of the object.
+#[pyclass(name = "Guard", module = "marauders_map._native", frozen)]
+pub(crate) struct NativeGuard {
+    guard: RunGuard,
+    cfg: Config,
+    owner: u32,
+}
+
+impl NativeGuard {
+    /// Checked before any lock is taken (the parent may have held one).
+    fn check_owner(&self, py: Python<'_>) -> PyResult<()> {
+        if std::process::id() == self.owner {
+            Ok(())
+        } else {
+            Err(errors::to_py(py, &forked()))
+        }
+    }
+
+    fn decide<'py>(
+        &self,
+        py: Python<'py>,
+        url: &Bound<'py, PyAny>,
+        robots: bool,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        self.check_owner(py)?;
+        let url = parse(url).map_err(|e| errors::to_py(py, &e))?;
+        let (decision, addresses): (Decision, Vec<IpAddr>) = py
+            .detach(|| {
+                runtime::block_on(async {
+                    if robots {
+                        self.guard.check_with_addresses(&url).await
+                    } else {
+                        self.guard.check_address(&url).await
+                    }
+                })?
+            })
+            .map_err(|e| errors::to_py(py, &e))?;
+        let d = PyDict::new(py);
+        let stop = decision
+            .stop
+            .as_ref()
+            .map(|s| convert::stop_dict(py, s))
+            .transpose()?;
+        d.set_item("stop", stop)?;
+        d.set_item("warnings", decision.warnings)?;
+        d.set_item("crawl_delay", decision.crawl_delay.map(|c| c.as_secs_f64()))?;
+        d.set_item(
+            "addresses",
+            addresses.iter().map(IpAddr::to_string).collect::<Vec<_>>(),
+        )?;
+        Ok(d)
+    }
+}
+
+fn parse(url: &Bound<'_, PyAny>) -> Result<Url, Error> {
+    normalize(&convert::url_arg(url)?)
+}
+
+#[pymethods]
+impl NativeGuard {
+    #[new]
+    fn new(py: Python<'_>, options: &Bound<'_, PyDict>) -> PyResult<Self> {
+        let cfg = convert::config_from_options(options).map_err(|e| errors::to_py(py, &e))?;
+        let guard = py
+            .detach(|| {
+                let owned = cfg.clone();
+                runtime::block_on(async move { RunGuard::with_reqwest(owned) })?
+            })
+            .map_err(|e| errors::to_py(py, &e))?;
+        Ok(Self {
+            guard,
+            cfg,
+            owner: std::process::id(),
+        })
+    }
+
+    /// The configured user agent (the library's own when unset).
+    #[getter]
+    fn user_agent(&self) -> &str {
+        &self.cfg.user_agent
+    }
+
+    /// SSRF and robots check (4.9, 4.8.1). Returns a dict with `stop`,
+    /// `warnings`, `crawl_delay` (seconds or None) and `addresses`.
+    fn check<'py>(&self, py: Python<'py>, url: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyDict>> {
+        self.decide(py, url, true)
+    }
+
+    /// The SSRF check alone, for a tunnel whose paths are not visible.
+    fn admit<'py>(&self, py: Python<'py>, url: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyDict>> {
+        self.decide(py, url, false)
+    }
+
+    /// Waits for the host's turn in the process-wide registry (4.21). The turn
+    /// holds a host slot until `release`.
+    fn turn(
+        &self,
+        py: Python<'_>,
+        url: &Bound<'_, PyAny>,
+        crawl_delay: Option<f64>,
+    ) -> PyResult<NativeTurn> {
+        self.check_owner(py)?;
+        let url = parse(url).map_err(|e| errors::to_py(py, &e))?;
+        let delay = crawl_delay.and_then(|s| Duration::try_from_secs_f64(s).ok());
+        let turn = py
+            .detach(|| wait_for_turn(&url, &self.cfg, delay))
+            .map_err(|e| errors::to_py(py, &e))?;
+        Ok(NativeTurn {
+            turn: Mutex::new(Some(turn)),
+        })
+    }
+}
+
+/// A held host slot.
+#[pyclass(name = "HostTurn", module = "marauders_map._native", frozen)]
+pub(crate) struct NativeTurn {
+    turn: Mutex<Option<HostTurn>>,
+}
+
+#[pymethods]
+impl NativeTurn {
+    fn release(&self) {
+        if let Ok(mut turn) = self.turn.lock() {
+            turn.take();
+        }
+    }
+}
+
+/// Adds the browser classes and functions to the extension module.
+pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<NativeGuard>()?;
+    m.add_class::<NativeTurn>()
+}
