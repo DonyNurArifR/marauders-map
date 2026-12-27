@@ -36,7 +36,7 @@ The extension was built in release mode for all measurements. The debug build
 was restored afterwards with `maturin develop`.
 
 Other processes were running on the machine during the run (the load average
-was about 2). Extraction runs were consistent to within about 1% of the median
+was about 2). Extraction runs were consistent to within about 2% of the median
 and crawl runs to within about 3%.
 
 ## Method
@@ -72,7 +72,8 @@ and crawl runs to within about 3%.
 The benchmark server is `tests/server`, run as its own process with
 `python -m tests.server --fixtures-dir <corpus>`. It listens on `127.0.0.1`
 only. It is the repository's standard test server, which uses Python's
-threaded standard-library HTTP server and HTTP/1.0, so every request opens a new
+threaded standard-library HTTP server (no version number of its own; it is the
+one at the commit above) and HTTP/1.0, so every request opens a new
 connection. Its accept backlog is 128 (see [Server backlog](#server-backlog)). The benchmark resets its request counters before each crawl and
 checks afterwards that each of the 500 paths was requested exactly once.
 
@@ -90,8 +91,8 @@ runs. For each operation it records:
 - **Throughput (Operation B).** URLs divided by the wall time of one run. The
   headline figure is the median of the five.
 - **Peak RSS.** The process's maximum resident set size. In Operation A, the
-  pages are held in memory by both implementations, so peak RSS includes about
-  144 to 150 MiB of corpus. The after-load values are in the raw results.
+  pages are held in memory by both implementations, so peak RSS includes the
+  interpreter, imports and corpus; the after-load values are given under Results.
 
 The driver checks the results on every run:
 
@@ -134,7 +135,8 @@ Per-run throughput, in URLs/s: `marauders-map` 3174.1, 3210.3, 3316.3, 3285.0,
 3237.0; httpx 1441.7, 1475.9, 1464.4, 1440.0, 1428.8.
 
 The crawl API does not expose when each request started, so per-URL latency is
-reported only for the baseline. The comparison for Operation B is throughput.
+reported only for the baseline: median and p95 per operation are missing for
+`marauders-map` in Operation B. The comparison for Operation B is throughput.
 
 ## What the baseline does and does not include
 
