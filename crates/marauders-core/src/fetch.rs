@@ -41,7 +41,7 @@ use crate::crawl::{HostGate, is_host_stop};
 use crate::error::Error;
 use crate::guard::pinning::{BodySource, BoxFuture, GetRequest, Head, RawResponse, read_capped};
 use crate::guard::{Decision, RunGuard, effective_delay};
-use crate::limits::{self, HostSlot, Sending};
+use crate::limits::{self, HostSlot, Sending, Wait};
 use crate::measure::measure;
 use crate::normalize::normalize;
 use crate::plan::plan;
@@ -56,7 +56,7 @@ const SUPPORTED_MEDIA: [&str; 3] = ["text/html", "application/xhtml+xml", "appli
 const MISSING_CONTENT_TYPE: &str = "missing content-type assumed text/html";
 /// Largest wait taken from `Retry-After`. Also used for a `Retry-After`
 /// that cannot be parsed.
-const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
+pub(crate) const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
 /// Decoded bytes of a 403 or 503 body searched for a challenge interstitial.
 const PROBE_BYTES: u64 = 64 * 1024;
 /// The longest that search waits for the body.
@@ -177,7 +177,7 @@ struct Clock {
 
 /// The longest one call's clock stays stopped. A request that never reports
 /// its response head (a wedged browser) must not hold others for ever.
-const PAUSE_CAP: Duration = Duration::from_secs(120);
+pub(crate) const PAUSE_CAP: Duration = Duration::from_secs(120);
 
 impl Deadline {
     pub(crate) fn new(total: Duration) -> Self {
@@ -208,6 +208,27 @@ impl Deadline {
             + clock.paused.map_or(Duration::ZERO, |since| {
                 since.elapsed().min(clock.pause_left)
             })
+    }
+
+    /// How much longer the clock may still be stopped.
+    pub(crate) fn pause_left(&self) -> Duration {
+        self.clock().pause_left
+    }
+
+    /// Runs `run` until it ends or the deadline, as it then stands, passes.
+    ///
+    /// # Errors
+    /// [`Error::Timeout`] when the deadline passes first.
+    pub(crate) async fn bound<T>(&self, run: impl Future<Output = T>) -> Result<T, Error> {
+        let mut run = pin!(run);
+        loop {
+            match tokio::time::timeout_at(self.at(), run.as_mut()).await {
+                Ok(found) => return Ok(found),
+                Err(_) if self.remaining().is_zero() => return Err(self.expired()),
+                // The clock was stopped meanwhile.
+                Err(_) => {}
+            }
+        }
     }
 
     /// Waits for `wait` with the clock stopped, and returns after at most the
@@ -349,15 +370,7 @@ async fn fetch_mode(
     let cookied = AtomicBool::new(false);
     let run = fetch_inner(guard, pause, url, &deadline, mode, gate, &cookied)
         .instrument(span.clone());
-    let mut run = pin!(run);
-    let result = loop {
-        match tokio::time::timeout_at(deadline.at(), run.as_mut()).await {
-            Ok(found) => break found,
-            Err(_) if deadline.remaining().is_zero() => break Err(deadline.expired()),
-            // The clock was stopped meanwhile.
-            Err(_) => {}
-        }
-    };
+    let result = deadline.bound(run).await.and_then(|found| found);
     let result = result.map(|mut fetched: Fetched| {
         fetched.cookied = cookied.load(Ordering::Relaxed);
         fetched
@@ -417,7 +430,13 @@ async fn fetch_inner(
         }
         let slot = limits::acquire(&current, cfg.per_host_concurrency, deadline).await?;
         // The check may fetch robots.txt, which is a request to the host too.
-        clear_to_check(&current, deadline, gate).await?;
+        match clear_to_check(&current, deadline, gate).await {
+            Ok(()) => {}
+            Err(Wait::Deferred(left)) => {
+                return Ok(deferred_stop(gate, &request_url, &current, left, warnings));
+            }
+            Err(Wait::Failed(error)) => return Err(error),
+        }
         if let Some(refused) = refusal(gate, &request_url, &current, &warnings) {
             return Ok(refused);
         }
@@ -443,7 +462,13 @@ async fn fetch_inner(
             spacing: delay,
             cookied,
         };
-        let sending = clear_to_send(hop, deadline, gate).await?;
+        let sending = match clear_to_send(hop, deadline, gate).await {
+            Ok(sending) => sending,
+            Err(Wait::Deferred(left)) => {
+                return Ok(deferred_stop(gate, &request_url, &current, left, warnings));
+            }
+            Err(Wait::Failed(error)) => return Err(error),
+        };
         // The host may have stopped while this hop waited for its slot.
         if let Some(refused) = refusal(gate, &request_url, &current, &warnings) {
             return Ok(refused);
@@ -622,12 +647,21 @@ fn redirect_target(current: &Url, location: &str) -> Result<Url, Error> {
     Ok(next)
 }
 
-/// Waits until nothing holds `url`'s host and no response from it awaits a
-/// verdict. The caller looks for a stop next.
-async fn clear_to_check(url: &Url, deadline: &Deadline, gate: &HostGate) -> Result<(), Error> {
-    limits::released(url, deadline).await?;
-    gate.judged(url).await;
-    Ok(())
+/// Waits until nothing holds or defers `url`'s host and no response from it
+/// awaits a verdict. The caller looks for a stop next.
+async fn clear_to_check(url: &Url, deadline: &Deadline, gate: &HostGate) -> Result<(), Wait> {
+    loop {
+        limits::released(url, deadline).await?;
+        gate.judged(url).await;
+        match limits::deferred(url) {
+            None => return Ok(()),
+            Some(until) if until <= deadline.at() => tokio::time::sleep_until(until).await,
+            Some(until) => {
+                let left = until.saturating_duration_since(Instant::now());
+                return Err(Wait::Deferred(left));
+            }
+        }
+    }
 }
 
 /// Reserves the hop's send once nothing holds its host and no response from it
@@ -636,7 +670,7 @@ async fn clear_to_send(
     hop: Slotted<'_>,
     deadline: &Deadline,
     gate: &HostGate,
-) -> Result<Sending, Error> {
+) -> Result<Sending, Wait> {
     loop {
         limits::released(hop.url, deadline).await?;
         let sending = hop.slot.space(hop.spacing, deadline).await?;
@@ -647,6 +681,21 @@ async fn clear_to_send(
             return Ok(sending);
         }
     }
+}
+
+/// The result for a request that is not sent because its host asked to wait
+/// past the deadline. It ends the host, as any rate limit does.
+fn deferred_stop(
+    gate: &HostGate,
+    request_url: &Url,
+    current: &Url,
+    left: Duration,
+    mut warnings: Vec<String>,
+) -> Fetched {
+    merge(&mut warnings, [limits::DEFERRED_WARNING.to_owned()]);
+    let reason = limits::rate_limited(left);
+    let result = stop_result(request_url, current, 0, Vec::new(), reason, warnings);
+    stop_at(gate, result, current)
 }
 
 /// The stop for a challenge interstitial. Its body is not kept.
@@ -735,7 +784,15 @@ async fn serve_cached(
         return Ok(None);
     };
     // The check may fetch robots.txt, which is a request to the host.
-    clear_to_check(request_url, deadline, gate).await?;
+    match clear_to_check(request_url, deadline, gate).await {
+        Ok(()) => {}
+        Err(Wait::Deferred(left)) => {
+            let warnings = warnings.to_vec();
+            let stop = deferred_stop(gate, request_url, request_url, left, warnings);
+            return Ok(Some(stop));
+        }
+        Err(Wait::Failed(error)) => return Err(error),
+    }
     if let Some(refused) = refusal(gate, request_url, request_url, warnings) {
         return Ok(Some(refused));
     }
@@ -1078,7 +1135,7 @@ async fn check_with_retries(
     let allowed = 1 + u32::from(cfg.retries);
     let mut attempt: u32 = 1;
     loop {
-        match guard.check(url).await {
+        match guard.check_in_turn(url, deadline).await.map(|found| found.0) {
             Err(e @ Error::Network(_)) if attempt < allowed => {
                 let delay = backoff(cfg.retry_backoff, attempt);
                 if !deadline.allows_sleep(delay, cfg.connect_timeout) {
@@ -1315,15 +1372,18 @@ fn retry_delay(head: &Head, cfg: &Config, attempt: u32) -> Duration {
 /// 60 s. A date in the past is 0. A value that parses as neither is treated as
 /// 60 s, never as a short retry (review round 1).
 fn retry_after_delay(value: &str) -> Duration {
+    retry_after_value(value).min(MAX_RETRY_AFTER)
+}
+
+/// [`retry_after_delay`] without the cap, for a caller that must not ask early.
+pub(crate) fn retry_after_value(value: &str) -> Duration {
     let value = value.trim();
     if let Ok(secs) = value.parse::<u64>() {
-        return Duration::from_secs(secs).min(MAX_RETRY_AFTER);
+        return Duration::from_secs(secs);
     }
     if let Ok(when) = OffsetDateTime::parse(value, &Rfc2822) {
         let delta = when - OffsetDateTime::now_utc();
-        return Duration::try_from(delta)
-            .unwrap_or(Duration::ZERO)
-            .min(MAX_RETRY_AFTER);
+        return Duration::try_from(delta).unwrap_or(Duration::ZERO);
     }
     MAX_RETRY_AFTER
 }

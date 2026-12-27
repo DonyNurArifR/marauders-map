@@ -315,7 +315,11 @@ These are facts about the current release.
 
 - `fetch()` does not remember a 429 across calls. Each call makes its own request.
   Per-host spacing (`per_host_delay`) is shared by `fetch` and `crawl` in one
-  process, but a rate-limit answer is not.
+  process, and so is the wait asked by a 503 or a robots.txt answer with
+  `Retry-After`: until it passes (at most 60 s), a call gets a `rate_limited`
+  stop and sends nothing.
+- Spacing waits do not count against `total_timeout`. A call that would wait more
+  than 120 s for spacing raises `FetchError`.
 - Trust roots are the bundled `webpki-roots`. A private CA or a custom trust store is not supported.
 - A proxy is trusted to enforce the same address rules: with a proxy, the library
   cannot pin the address of the target.

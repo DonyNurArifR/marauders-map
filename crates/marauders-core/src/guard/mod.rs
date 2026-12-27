@@ -20,6 +20,8 @@ use url::{Host, Url};
 
 use crate::config::{Config, RobotsMode, SsrfMode};
 use crate::error::Error;
+use crate::fetch::Deadline;
+use crate::limits::{self, Wait};
 use crate::resolver::{Resolver, SystemResolver};
 use crate::runtime;
 use crate::types::StopReason;
@@ -52,6 +54,11 @@ pub fn effective_delay(per_host_delay: Duration, crawl_delay: Option<Duration>) 
 
 /// SSRF and robots check for one URL, with the system
 /// resolver and the reqwest transport.
+///
+/// robots.txt requests take the host's slot and spacing in the process-wide
+/// per-host registry, and the whole call ends within `total_timeout`, spacing
+/// waits aside (at most 120 s of them). A host that a `Retry-After` holds past
+/// that is `Some(StopReason::RateLimited)`, with nothing sent.
 ///
 /// This is blocking. It builds a client and a fresh robots cache per call, so
 /// the robots file is fetched on each call; use [`RunGuard`] for many URLs.
@@ -93,8 +100,19 @@ fn require_http(url: &Url) -> Result<(), Error> {
 }
 
 fn run_check(guard: &RunGuard, url: &Url) -> Result<Option<StopReason>, Error> {
-    let decision = runtime::block_on(guard.check(url))??;
+    let (decision, _) = runtime::block_on(guard.check_queued(url))??;
     Ok(decision.stop)
+}
+
+/// How a check's robots requests share the host with other requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Access {
+    /// The caller holds the host's slot or turn, so nothing here waits for one.
+    /// A deferred host is refused.
+    InTurn,
+    /// Nothing is held: each robots request takes the host's slot and spacing,
+    /// and waits for holds and for a deferral that ends in time.
+    Queued,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -174,6 +192,36 @@ impl RunGuard {
     /// # Errors
     /// As [`check`](Self::check).
     pub async fn check_with_addresses(&self, url: &Url) -> Result<(Decision, Vec<IpAddr>), Error> {
+        let deadline = Deadline::new(self.cfg.total_timeout);
+        deadline.bound(self.check_in_turn(url, &deadline)).await?
+    }
+
+    /// [`check_with_addresses`](Self::check_with_addresses) for a caller that
+    /// holds no slot, turn or hold: robots requests are limited like any other.
+    ///
+    /// # Errors
+    /// As [`check`](Self::check), and [`Error::SpacingLimit`].
+    pub async fn check_queued(&self, url: &Url) -> Result<(Decision, Vec<IpAddr>), Error> {
+        let deadline = Deadline::new(self.cfg.total_timeout);
+        deadline
+            .bound(self.check_as(url, &deadline, Access::Queued))
+            .await?
+    }
+
+    pub(crate) async fn check_in_turn(
+        &self,
+        url: &Url,
+        deadline: &Deadline,
+    ) -> Result<(Decision, Vec<IpAddr>), Error> {
+        self.check_as(url, deadline, Access::InTurn).await
+    }
+
+    async fn check_as(
+        &self,
+        url: &Url,
+        deadline: &Deadline,
+        access: Access,
+    ) -> Result<(Decision, Vec<IpAddr>), Error> {
         require_http(url)?;
         let mut warnings = self.cfg.policy_warnings();
         // 4.9.4: every result carries this, including SSRF refusals.
@@ -195,7 +243,19 @@ impl RunGuard {
         };
         let mut crawl_delay = None;
         if self.cfg.robots == RobotsMode::Respect {
-            let rules = self.robots_for(url).await;
+            let rules = match self.robots_for(url, deadline, access).await {
+                Ok(rules) => rules,
+                Err(Wait::Failed(error)) => return Err(error),
+                Err(Wait::Deferred(left)) => {
+                    warnings.push(limits::DEFERRED_WARNING.to_owned());
+                    let refused = Decision {
+                        stop: Some(limits::rate_limited(left)),
+                        warnings,
+                        crawl_delay: None,
+                    };
+                    return Ok((refused, Vec::new()));
+                }
+            };
             warnings.extend(rules.warnings.iter().cloned());
             crawl_delay = rules.crawl_delay;
             let token = robots::agent_token(&self.cfg.user_agent);
@@ -282,7 +342,12 @@ impl RunGuard {
 
     /// Rules for the origin of `url`, fetched once per run and shared by
     /// concurrent callers.
-    async fn robots_for(&self, url: &Url) -> Arc<robots::HostRules> {
+    async fn robots_for(
+        &self,
+        url: &Url,
+        deadline: &Deadline,
+        access: Access,
+    ) -> Result<Arc<robots::HostRules>, Wait> {
         let robots_url = robots::robots_url(url);
         let cell = {
             let mut hosts = lock(&self.hosts);
@@ -292,10 +357,16 @@ impl RunGuard {
                     .or_insert_with(|| Arc::new(OnceCell::new())),
             )
         };
+        // A deferral is not an answer about the rules: nothing is kept for it.
         let rules = cell
-            .get_or_init(|| async { Arc::new(self.fetch_rules(robots_url.clone()).await) })
-            .await;
-        Arc::clone(rules)
+            .get_or_try_init(|| async {
+                let rules = self
+                    .fetch_rules(robots_url.clone(), deadline, access)
+                    .await?;
+                Ok::<_, Wait>(Arc::new(rules))
+            })
+            .await?;
+        Ok(Arc::clone(rules))
     }
 }
 

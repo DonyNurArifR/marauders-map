@@ -13,6 +13,12 @@ pub enum Error {
     #[error("request timed out after {0:?}")]
     /// A request ran past its time limit.
     Timeout(std::time::Duration),
+    #[error(
+        "per-host spacing would need more than {0:?} of waiting; \
+         fetch this host less at once or lower per_host_delay"
+    )]
+    /// Spacing waits, which do not count against `total_timeout`, hit their cap.
+    SpacingLimit(std::time::Duration),
     #[error("network error: {0}")]
     /// A connection or transport failure.
     Network(String),

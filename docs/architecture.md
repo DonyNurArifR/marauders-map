@@ -72,7 +72,7 @@ shown; each field is validated on entry to `fetch`.
 |---|---|---|
 | `connect_timeout` | 10 s | 1 to 60 s |
 | `read_idle_timeout` | 15 s | Each body chunk must arrive within this |
-| `total_timeout` | 30 s | Covers all attempts and backoff for one request |
+| `total_timeout` | 30 s | Covers all attempts and backoff for one request. Per-host spacing waits do not count |
 | `max_body_bytes` | 10 MiB | Counts decoded bytes |
 | `max_redirects` | 5 | Followed by hand |
 | `user_agent` | `marauders-map/<version> (+https://pypi.org/project/marauders-map/)` | |
@@ -187,6 +187,10 @@ browser does not try again on that page. Test fixtures are synthetic.
 SSRF check and redirect rules as any page, and read up to 500 KiB.
 
 - 200: parsed. 404 and 410: everything is allowed. 401 and 403: everything is disallowed.
+- 429, or 503, with `Retry-After`: the host gets no request for that time (at
+  most 60 s is kept). The file is retried only after it has passed, and not at
+  all if it is longer than 60 s or than what is left of `total_timeout`; the
+  host is then disallowed for the run.
 - Any other status, a network error, or a body that is not text: the file is
   unavailable. The fetch logs a warning, retries once after 5 s, and then
   disallows the host for the rest of the run.
@@ -444,6 +448,16 @@ bump. There is no changelog yet, and nothing is published to PyPI or crates.io. 
   HTTP 500, 502, 503 and 504. A 503 with `Retry-After` waits for that time, capped at 60 s.
 - Not retried: any other 4xx (403 and 429 are stops), SSRF refusals, robots refusals,
   and any attempt that would start after `total_timeout`.
+- Waiting for per-host spacing (`per_host_delay`, Crawl-delay) does not count
+  against `total_timeout`. One call waits at most 120 s this way; past that it
+  fails with a spacing limit error (`FetchError` in Python).
+- While a `Retry-After` holds a host, no page or robots request is sent to it. A
+  call that cannot wait it out within its time gets a `rate_limited` stop with
+  status 0.
+- `check_request` takes the same per-host slot, spacing and holds for its robots
+  request, and ends within `total_timeout` (spacing waits aside). Inside a
+  browser render, robots requests of subresource and redirect hosts are not
+  spaced, like the resources themselves.
 - Attempts: one plus `retries`. Backoff doubles each time with ±20% jitter.
 - A 429 is never retried. The library does not press a rate-limited site.
 - The robots fetch has its own single retry.

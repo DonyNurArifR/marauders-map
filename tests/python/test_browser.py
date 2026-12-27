@@ -93,8 +93,8 @@ class SplitGuard:
             return None
         return {"stop": None, "warnings": [], "crawl_delay": None, "addresses": ["127.0.0.1"]}
 
-    def check(self, url: str) -> dict[str, Any]:
-        return self._public(url) or self.real.check(url)
+    def check(self, url: str, wait: bool = False) -> dict[str, Any]:
+        return self._public(url) or self.real.check(url, wait)
 
     def admit(self, url: str) -> dict[str, Any]:
         return self._public(url) or self.real.admit(url)
@@ -257,9 +257,9 @@ def test_loopback_stays_behind_the_proxy_whatever_the_environment(
         admit = real.admit
         turn = real.turn
 
-        def check(self, url: str) -> dict[str, Any]:
+        def check(self, url: str, wait: bool = False) -> dict[str, Any]:
             threads.add(threading.get_ident())
-            return real.check(url)
+            return real.check(url, wait)
 
     site.routes["/"] = page(f"<main>{FILLER}</main>")
     assert render(site.url("/"), local(), Recording()).plan.kind == "use_http"
@@ -550,9 +550,9 @@ class _RebindingGuard(SplitGuard):
         super().__init__(config)
         self.calls = 0
 
-    def check(self, url: str) -> dict[str, Any]:
+    def check(self, url: str, wait: bool = False) -> dict[str, Any]:
         self.calls += 1
-        answer = super().check(url)
+        answer = super().check(url, wait)
         if self.calls > 2:
             stop = {"reason": "ssrf_blocked", "address": "10.0.0.1"}
             return {**answer, "stop": stop, "addresses": []}
@@ -1446,3 +1446,16 @@ def test_renders_queued_on_one_host_leave_page_slots_to_others(
         thread.join(60)
     assert overlapped == [True], "the other host waited for the first render"
     assert len(results) == 3
+
+
+def test_a_host_deferred_by_retry_after_is_not_sent_to(site: Site) -> None:
+    site.routes["/busy"] = Reply(status=503, headers=(("Retry-After", "60"),))
+    assert fetch(site.url("/busy"), local()).plan.kind == "stop"
+    sent = len(site.paths())
+
+    for robots in ("ignore", "respect"):
+        result = render(site.url("/page"), local(robots=robots))
+        assert result.plan.kind == "stop" and result.plan.reason == "rate_limited"
+    checked = _native.Guard(local(robots="respect")._options()).check(site.url("/page"))
+    assert checked["stop"]["reason"] == "rate_limited"
+    assert len(site.paths()) == sent
