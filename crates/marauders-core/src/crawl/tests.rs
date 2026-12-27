@@ -1424,3 +1424,27 @@ fn a_sitemap_redirect_loop_does_not_end_the_host() {
     assert_eq!(items.len(), 1);
     assert_eq!(summary.pages_ok, 1, "stopped: {:?}", summary.pages_stopped);
 }
+
+#[test]
+fn sitemap_warnings_and_stops_reach_the_summary() {
+    let fake = Arc::new(FakeTransport::default());
+    fake.reply(
+        "https://sm-report.test/robots.txt",
+        200,
+        &[("content-type", "text/plain")],
+        b"User-agent: *\nDisallow: /sitemap.xml\n",
+    );
+    page(&fake, "https://sm-report.test/", &[]);
+    let (_, summary) = run(
+        cfg().robots(RobotsMode::Respect).sitemaps(true),
+        fake as Arc<dyn Transport>,
+        &["https://sm-report.test/"],
+        Arc::new(HostGate::default()),
+    );
+    assert_eq!(summary.sitemap_stops, [StopReason::RobotsDisallowed]);
+    assert!(
+        summary.sitemap_warnings.iter().any(|w| w.contains("sitemap")),
+        "{:?}",
+        summary.sitemap_warnings
+    );
+}

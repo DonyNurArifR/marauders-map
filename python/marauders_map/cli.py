@@ -561,6 +561,8 @@ def _cmd_crawl(
             f"{' (' + stopped + ')' if stopped else ''}, {summary.pages_skipped} skipped, "
             f"{summary.pages_needs_browser} need a browser, {summary.errors} errors"
         )
+        for warning in summary.sitemap_warnings:
+            _note(f"warning: {warning}")
     return code
 
 

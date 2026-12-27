@@ -321,6 +321,9 @@ fn summary_dict<'py>(py: Python<'py>, s: &CrawlSummary) -> PyResult<Bound<'py, P
     d.set_item("urls_discovered", s.urls_discovered)?;
     d.set_item("urls_dropped_by_scope", s.urls_dropped_by_scope)?;
     d.set_item("urls_dropped_by_limit", s.urls_dropped_by_limit)?;
+    d.set_item("sitemap_warnings", &s.sitemap_warnings)?;
+    let stops: Vec<&str> = s.sitemap_stops.iter().map(StopReason::name).collect();
+    d.set_item("sitemap_stops", stops)?;
     Ok(d)
 }
 

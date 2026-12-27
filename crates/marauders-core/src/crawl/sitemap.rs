@@ -155,7 +155,7 @@ const MSG_STATUS: &str = "sitemap status not successful; skipped";
 const MSG_TIMEOUT: &str = "sitemap request timed out; skipped";
 const MSG_NETWORK: &str = "sitemap network error; skipped";
 const MSG_FAILED: &str = "sitemap request failed; skipped";
-const MSG_BODY_LARGE: &str = "sitemap body too large; skipped";
+const MSG_BODY_LARGE: &str = "sitemap larger than max_body_bytes; skipped";
 
 /// State of one read: the queue, what was seen, and the report.
 struct Run<'a> {

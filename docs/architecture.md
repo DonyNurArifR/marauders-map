@@ -203,9 +203,12 @@ The parser is in-house (`guard/rfc9309.rs`). It is bounded: a file with more tha
 1000 allow or disallow lines, or a pattern longer than 512 bytes, disallows the
 host with a warning.
 
-**Sitemaps** are read only with `sitemaps = true`. Limits: 50 000 URLs and 50 MiB
-per sitemap, index depth 2, and 50 sitemap requests per run. Gzipped sitemaps
-are accepted.
+**Sitemaps** are read only with `sitemaps = true`. Limits per sitemap: 50 000
+URLs, `max_body_bytes` (10 MiB by default) as received, and 50 MiB after gunzip.
+Index depth is 2, with 50 sitemap requests per run. Gzipped sitemaps are
+accepted. Problems and stops met while reading them are in the crawl summary
+(`sitemap_warnings`, `sitemap_stops`). Only a stop that would end a host for a
+page ends it for the crawl.
 
 **URL normalization** runs in this order: lowercase scheme and host; drop the
 default port; convert the host to punycode; drop the fragment; use `/` for an

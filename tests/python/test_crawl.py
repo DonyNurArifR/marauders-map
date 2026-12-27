@@ -524,3 +524,12 @@ def test_cache_fields_are_type_checked() -> None:
         Config(cache_max_bytes=-1)
     with pytest.raises(ConfigError):
         Config(cache_max_bytes=True)  # type: ignore[arg-type]
+
+
+def test_the_summary_reports_sitemap_problems(site: Site) -> None:
+    with crawl([site.base + "/"], _cfg(sitemaps=True)) as crawler:
+        list(crawler)
+    summary = crawler.summary
+    assert summary is not None
+    assert summary.sitemap_warnings, "this site has no sitemap, and the crawl says so"
+    assert summary.sitemap_stops == ()

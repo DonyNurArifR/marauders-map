@@ -234,6 +234,9 @@ class CrawlSummary:
     + errors` equals the number of items the crawl yielded. `pages_stopped` counts
     stops per reason name (for example `RobotsDisallowed`). `from_cache` counts
     the `pages_ok` served from the cache. `elapsed` is in seconds.
+
+    `sitemap_warnings` and `sitemap_stops` report the sitemap reading, which
+    yields no items; `sitemap_stops` holds reason names as `pages_stopped` does.
     """
 
     pages_ok: int
@@ -246,6 +249,8 @@ class CrawlSummary:
     urls_discovered: int
     urls_dropped_by_scope: int
     urls_dropped_by_limit: int
+    sitemap_warnings: tuple[str, ...] = ()
+    sitemap_stops: tuple[str, ...] = ()
 
 
 _ERROR_CLASSES: dict[str, type[MaraudersError]] = {
@@ -277,6 +282,8 @@ def crawl_summary_from_native(data: dict[str, Any]) -> CrawlSummary:
         urls_discovered=int(data["urls_discovered"]),
         urls_dropped_by_scope=int(data["urls_dropped_by_scope"]),
         urls_dropped_by_limit=int(data["urls_dropped_by_limit"]),
+        sitemap_warnings=tuple(str(w) for w in data["sitemap_warnings"]),
+        sitemap_stops=tuple(str(s) for s in data["sitemap_stops"]),
     )
 
 
