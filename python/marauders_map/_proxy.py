@@ -24,12 +24,18 @@ import secrets
 import select
 import socket
 import threading
+import time
+from collections.abc import Callable
 from typing import Any
 from urllib.parse import urlsplit
 
 _MAX_HEAD = 64 * 1024
 _CHUNK = 64 * 1024
+# Authenticated connections per render, and connections served at once.
 _MAX_CONNECTIONS = 2_000
+_MAX_HANDLERS = 128
+# The longest a client may take to send its request head.
+_HEAD_SECONDS = 10.0
 _METHODS = ("GET", "HEAD", "OPTIONS")
 _DROPPED = ("connection", "proxy-connection", "proxy-authorization", "keep-alive", "upgrade")
 _TLS_HANDSHAKE = 0x16
@@ -53,8 +59,11 @@ class FilterProxy:
         max_bytes: int,
         connect_timeout: float,
         idle_timeout: float,
+        stopped: Callable[[str], dict[str, Any] | None] | None = None,
     ) -> None:
         self._guard = guard
+        self._stopped = stopped
+        self._handlers = threading.BoundedSemaphore(_MAX_HANDLERS)
         self._max_bytes = max_bytes
         self._connect_timeout = connect_timeout
         self._idle_timeout = idle_timeout
@@ -107,19 +116,17 @@ class FilterProxy:
 
     def _accept(self) -> None:
         while not self._closed:
+            # At the cap, new connections wait in the listen backlog.
+            if not self._handlers.acquire(timeout=0.2):
+                continue
             try:
                 client, _ = self._server.accept()
+                threading.Thread(target=self._serve, args=(client,), daemon=True).start()
             except TimeoutError:
-                continue
-            except OSError:
+                self._handlers.release()
+            except (OSError, RuntimeError):
+                self._handlers.release()
                 return
-            with self._lock:
-                self._connections += 1
-                allowed = not self._closed and self._connections <= _MAX_CONNECTIONS
-            if not allowed:
-                client.close()
-                continue
-            threading.Thread(target=self._serve, args=(client,), daemon=True).start()
 
     def _track(self, sock: socket.socket) -> None:
         with self._lock:
@@ -136,8 +143,8 @@ class FilterProxy:
     def _serve(self, client: socket.socket) -> None:
         self._track(client)
         try:
+            head, rest = _read_head(client, _HEAD_SECONDS)
             client.settimeout(self._idle_timeout)
-            head, rest = _read_head(client)
             if head is None:
                 return
             lines = head.decode("latin-1").split("\r\n")
@@ -145,6 +152,11 @@ class FilterProxy:
             if not self._authorized(headers):
                 _reply(client, "407 Proxy Authentication Required", "Proxy-Authenticate: Basic\r\n")
                 return
+            # Counted only now, so a stranger cannot spend the page's budget.
+            with self._lock:
+                self._connections += 1
+                if self._connections > _MAX_CONNECTIONS:
+                    return
             method, _, target = lines[0].partition(" ")
             target = target.rpartition(" ")[0]
             if method == "CONNECT":
@@ -155,6 +167,7 @@ class FilterProxy:
             return
         finally:
             self._drop(client)
+            self._handlers.release()
 
     def _authorized(self, headers: list[tuple[str, str, str]]) -> bool:
         return any(
@@ -173,6 +186,11 @@ class FilterProxy:
                 error = exc
         raise error
 
+    def _ask(self, rule: Callable[[str], dict[str, Any]], url: str) -> dict[str, Any]:
+        """A stopped host is refused before anything is asked of it."""
+        stop = None if self._stopped is None else self._stopped(url)
+        return {"stop": stop} if stop is not None else rule(url)
+
     def _refuse(self, client: socket.socket, key: str, stop: dict[str, Any]) -> None:
         with self._lock:
             self.refused[key] = stop
@@ -184,7 +202,7 @@ class FilterProxy:
             _reply(client, "400 Bad Request")
             return
         key = origin_of(f"https://{authority}")
-        verdict = self._guard.admit(f"https://{authority}/")
+        verdict = self._ask(self._guard.admit, f"https://{authority}/")
         if verdict["stop"] is not None:
             self._refuse(client, key, verdict["stop"])
             return
@@ -225,7 +243,7 @@ class FilterProxy:
         if method not in _METHODS or has_body:
             _reply(client, "405 Method Not Allowed")
             return
-        verdict = self._guard.check(url)
+        verdict = self._ask(self._guard.check, url)
         if verdict["stop"] is not None:
             self._refuse(client, url, verdict["stop"])
             return
@@ -243,7 +261,7 @@ class FilterProxy:
             kept = [f"{name}:{value}" for name, _, value in headers if name.lower() not in _DROPPED]
             request = "\r\n".join([f"{method} {path} HTTP/1.1", *kept, "Connection: close"])
             upstream.sendall(f"{request}\r\n\r\n".encode("latin-1"))
-            head, rest = _read_head(upstream)
+            head, rest = _read_head(upstream, self._idle_timeout)
             if head is None:
                 _reply(client, "502 Bad Gateway")
                 return
@@ -304,12 +322,18 @@ def _reply(client: socket.socket, status: str, extra: str = "") -> None:
     )
 
 
-def _read_head(sock: socket.socket) -> tuple[bytes | None, bytes]:
-    """The head up to the blank line and what was read past it."""
+def _read_head(sock: socket.socket, seconds: float) -> tuple[bytes | None, bytes]:
+    """The head up to the blank line and what was read past it.
+
+    The whole head must arrive within `seconds`, however slowly it is dripped.
+    """
+    deadline = time.monotonic() + seconds
     data = b""
     while b"\r\n\r\n" not in data:
-        if len(data) > _MAX_HEAD:
+        left = deadline - time.monotonic()
+        if len(data) > _MAX_HEAD or left <= 0:
             return None, b""
+        sock.settimeout(left)
         chunk = sock.recv(_CHUNK)
         if not chunk:
             return None, b""

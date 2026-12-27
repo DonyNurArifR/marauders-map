@@ -122,15 +122,17 @@ Plain HTTP is still tried first; only a `needs_browser` page is rendered, one fr
 
 #### What a rendered page may reach
 
-All HTTP and TCP traffic of the browser goes through a filtering proxy on loopback that runs inside your process. It resolves names with the same SSRF rules as `fetch` and connects only to the addresses it checked. On top of that, each request and redirect hop is checked against SSRF and `robots.txt` before it is sent. WebSockets opened by the page or its frames are refused, popups are closed, service workers are blocked, downloads are refused, and only `GET`, `HEAD` and `OPTIONS` are sent, so a page that loads its data with `POST` renders incompletely.
+All HTTP and TCP traffic of the browser goes through a filtering proxy on loopback that runs inside your process. It resolves names with the same SSRF rules as `fetch` and connects only to the addresses it checked. On top of that, each request and redirect hop is checked against SSRF and `robots.txt` before it is sent. WebSockets are refused: those of the page and its frames by Playwright, and `ws`/`wss` from web workers by a `Content-Security-Policy: connect-src http: https: data: blob:` added to documents and worker scripts (it only tightens the site's own policy). Popups are closed, service workers are blocked, downloads are refused, and only `GET`, `HEAD` and `OPTIONS` are sent, so a page that loads its data with `POST` renders incompletely.
+
+A host that answers 401, 403, 429, a challenge or a server error, to a page or to anything the page loads, gets nothing more from that browser session or crawl. This memory is not shared between separate `fetch()` calls.
+
+Chromium runs with its sandbox. If the system does not allow that, rendering fails with a `BrowserError` that says so; it is never retried without the sandbox. On Ubuntu, allow it with `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`. If you accept that a page exploiting a browser bug would then run on your machine, set `MARAUDERS_BROWSER_NO_SANDBOX=1`; every result then carries a warning.
 
 Known gaps and limits:
 
 - Chromium's speculation-rules prefetch and prerender requests are not visible to request interception. Over `https` they pass the SSRF check but **not** the `robots.txt` check.
-- A `wss` WebSocket opened by a web worker is not intercepted either: it is SSRF-checked but not checked against `robots.txt`. Plain `ws` is refused everywhere.
 - A rendered page loads its scripts, images and other resources like a browser does: `per_host_delay` and Crawl-delay space the page visits, not each resource. One page is limited to 500 requests and to five times `max_body_bytes` downloaded.
 - WebRTC and QUIC (UDP, which a proxy cannot carry) are switched off with Chromium flags. The protection depends on Chromium honouring them.
-- The Chromium sandbox is used when the system allows it. Where it does not (some Linux distributions and containers), pages are rendered without it and the result carries a warning. Treat rendering untrusted sites as running their code on your machine.
 - With `ssrf="allow"` the proxy connects by name, with no address check.
 - `Config.proxy` cannot be combined with `browser=True`. `Config.accept`, `cookies` and the response cache do not apply to rendered pages.
 

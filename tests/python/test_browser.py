@@ -9,6 +9,7 @@ loopback), and everything else gets the real core rules.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import select
@@ -773,3 +774,280 @@ def test_closing_the_crawl_closes_its_browser(site: Site) -> None:
         session = crawler._browser
         assert session is not None
     assert session.closed
+
+
+# --- review round 1: sandbox ------------------------------------------------
+
+
+def _recording_launch(monkeypatch: pytest.MonkeyPatch, *, sandbox_works: bool) -> list[bool]:
+    from playwright.sync_api import BrowserType
+    from playwright.sync_api import Error as PlaywrightError
+
+    real = BrowserType.launch
+    calls: list[bool] = []
+
+    def launch(self: Any, *args: Any, **kwargs: Any) -> Any:
+        calls.append(bool(kwargs.get("chromium_sandbox")))
+        if kwargs.get("chromium_sandbox") and not sandbox_works:
+            raise PlaywrightError("No usable sandbox!")
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(BrowserType, "launch", launch)
+    return calls
+
+
+def test_a_failed_sandbox_refuses_to_render(site: Site, monkeypatch: pytest.MonkeyPatch) -> None:
+    site.routes["/"] = page(f"<main>{FILLER}</main>")
+    monkeypatch.delenv("MARAUDERS_BROWSER_NO_SANDBOX", raising=False)
+    for value in (None, "0", "true"):
+        if value is not None:
+            monkeypatch.setenv("MARAUDERS_BROWSER_NO_SANDBOX", value)
+        with monkeypatch.context() as patch:
+            calls = _recording_launch(patch, sandbox_works=False)
+            with pytest.raises(BrowserError) as caught:
+                render(site.url("/"), local())
+        assert calls == [True], "no unsandboxed retry"
+        message = str(caught.value)
+        assert "sandbox" in message and "MARAUDERS_BROWSER_NO_SANDBOX=1" in message
+        assert "kernel.apparmor_restrict_unprivileged_userns=0" in message
+    assert site.paths() == []
+
+
+def test_the_sandbox_is_off_only_on_request(site: Site, monkeypatch: pytest.MonkeyPatch) -> None:
+    site.routes["/"] = page(f"<main>{FILLER}</main>")
+    monkeypatch.delenv("MARAUDERS_BROWSER_NO_SANDBOX", raising=False)
+    with monkeypatch.context() as patch:
+        calls = _recording_launch(patch, sandbox_works=True)
+        result = render(site.url("/"), local())
+    assert calls == [True]
+    assert not [w for w in result.warnings if "sandbox" in w]
+    monkeypatch.setenv("MARAUDERS_BROWSER_NO_SANDBOX", "1")
+    calls = _recording_launch(monkeypatch, sandbox_works=False)
+    result = render(site.url("/"), local())
+    assert calls == [False]
+    assert any("sandbox" in w for w in result.warnings)
+
+
+# --- review round 1: host stops ---------------------------------------------
+
+
+def test_a_session_does_not_ask_a_stopped_host_again(site: Site) -> None:
+    from marauders_map.browser import BrowserSession
+
+    site.routes["/limited"] = Reply("no", status=429, headers=(("Retry-After", "60"),))
+    site.routes["/other"] = page("never")
+    with BrowserSession(local()) as session:
+        first = session.render(site.url("/limited"))
+        second = session.render(site.url("/limited"))
+        third = session.render(site.url("/other"))
+    for result in (first, second, third):
+        assert result.plan.kind == "stop" and result.plan.reason == "rate_limited"
+    assert site.paths() == ["/limited"]
+
+
+@pytest.mark.parametrize(
+    ("status", "reason"), [(429, "rate_limited"), (403, "forbidden"), (401, "login_wall")]
+)
+@pytest.mark.parametrize("in_worker", [False, True])
+def test_a_refused_subresource_ends_requests_to_its_host(
+    site: Site, status: int, reason: str, in_worker: bool
+) -> None:
+    from marauders_map.browser import BrowserSession
+
+    with running_site() as other:
+        other.routes["/ok"] = Reply("ok", headers=(("Access-Control-Allow-Origin", "*"),))
+        loop = (
+            "(async()=>{for(let i=0;i<20;i++){try{await fetch(BASE+'/api/'+i)}catch(e){}}"
+            f"try{{await fetch('http://localhost:{other.port}/ok')}}catch(e){{}}DONE}})()"
+        ).replace("BASE", f"'{site.base}'")
+        site.routes["/api/0"] = Reply("no", status=status)
+        show = render_into_root(f"<p>{FILLER}</p>")
+        if in_worker:
+            site.routes["/w.js"] = Reply(
+                loop.replace("DONE", "postMessage(1)"), content_type="text/javascript"
+            )
+            site.routes["/"] = spa("new Worker('/w.js').onmessage=()=>{" + show + "};")
+        else:
+            site.routes["/"] = spa(loop.replace("DONE", show))
+        site.routes["/next"] = page("never")
+        with BrowserSession(local(browser_wait_selector="#root p")) as session:
+            result = session.render(site.url("/"))
+            later = session.render(site.url("/next"))
+        assert result.plan.kind == "use_http"
+        assert [p for p in site.paths() if p.startswith("/api/")] == ["/api/0"]
+        assert other.paths() == ["/ok"], "other hosts are not affected"
+        assert later.plan.kind == "stop" and later.plan.reason == reason
+        assert "/next" not in site.paths()
+
+
+# --- review round 1: size, proxy limits, worker sockets -----------------------
+
+
+def test_an_oversize_dom_is_not_copied_out_of_the_browser(
+    site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from playwright.sync_api import Locator
+
+    real = Locator.inner_html
+    copied: list[int] = []
+
+    def inner_html(self: Any, **kwargs: Any) -> str:
+        text = real(self, **kwargs)
+        copied.append(len(text))
+        return text
+
+    monkeypatch.setattr(Locator, "inner_html", inner_html)
+    site.routes["/big"] = spa(
+        "document.getElementById('root').textContent='x'.repeat(2000000);"
+        "Object.defineProperty(Element.prototype,'innerHTML',{get(){return ''}});"
+    )
+    with pytest.raises(FetchError, match="too large"):
+        render(site.url("/big"), local(max_body_bytes=64 * 1024))
+    assert max(copied, default=0) <= 64 * 1024
+
+
+def _proxy_auth(proxy: Any) -> str:
+    import base64
+
+    token = base64.b64encode(f"{proxy.username}:{proxy.password}".encode()).decode()
+    return f"Proxy-Authorization: Basic {token}\r\n\r\n"
+
+
+def _ask(port: int, head: str) -> bytes:
+    import socket
+
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+        sock.sendall(head.encode())
+        return sock.recv(4096)
+
+
+def test_proxy_budget_counts_only_authenticated_connections(
+    site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from marauders_map import _proxy
+
+    monkeypatch.setattr(_proxy, "_MAX_CONNECTIONS", 1)
+    guard = _native.Guard(local()._options())
+    request = f"GET {site.url('/x')} HTTP/1.1\r\nHost: x\r\n"
+    with _proxy.FilterProxy(guard, max_bytes=1 << 20, connect_timeout=5, idle_timeout=5) as proxy:
+        for _ in range(5):
+            assert b" 407 " in _ask(proxy.port, request + "\r\n")
+        assert b" 404 " in _ask(proxy.port, request + _proxy_auth(proxy))
+        assert b" 404 " not in _ask(proxy.port, request + _proxy_auth(proxy))
+
+
+def test_proxy_caps_concurrent_handlers(site: Site, monkeypatch: pytest.MonkeyPatch) -> None:
+    import socket
+
+    from marauders_map import _proxy
+
+    monkeypatch.setattr(_proxy, "_MAX_HANDLERS", 2, raising=False)
+    guard = _native.Guard(local()._options())
+    request = f"GET {site.url('/x')} HTTP/1.1\r\nHost: x\r\n"
+    with _proxy.FilterProxy(guard, max_bytes=1 << 20, connect_timeout=5, idle_timeout=30) as proxy:
+        before = threading.active_count()
+        silent = [socket.create_connection(("127.0.0.1", proxy.port)) for _ in range(6)]
+        try:
+            time.sleep(0.5)
+            assert threading.active_count() - before <= 2
+            with socket.create_connection(("127.0.0.1", proxy.port), timeout=1) as sock:
+                sock.sendall((request + _proxy_auth(proxy)).encode())
+                with pytest.raises(TimeoutError):
+                    sock.recv(4096)
+        finally:
+            for sock in silent:
+                sock.close()
+        assert b" 404 " in _ask(proxy.port, request + _proxy_auth(proxy))
+
+
+@pytest.mark.parametrize("scheme", ["ws", "wss"])
+@pytest.mark.parametrize("kind", ["url", "blob", "data", "nested", "shared"])
+def test_workers_cannot_open_websockets(site: Site, scheme: str, kind: str) -> None:
+    with running_site() as target:
+        socket_code = (
+            f"try{{const w=new WebSocket('{scheme}://127.0.0.1:{target.port}/ws');"
+            "w.onerror=w.onopen=()=>fetch(BASE+'/done')}catch(e){fetch(BASE+'/done')}"
+        ).replace("BASE", f"'{site.base}'")
+        worker = socket_code
+        if kind == "shared":
+            worker = f"onconnect=()=>{{{socket_code}}}"
+        site.routes["/w.js"] = Reply(worker, content_type="text/javascript")
+        site.routes["/outer.js"] = Reply("new Worker('/w.js')", content_type="text/javascript")
+        start = {
+            "url": "new Worker('/w.js');",
+            "nested": "new Worker('/outer.js');",
+            "shared": "new SharedWorker('/w.js');",
+            "blob": f"new Worker(URL.createObjectURL(new Blob([{socket_code!r}])));",
+            "data": f"new Worker('data:text/javascript,'+encodeURIComponent({socket_code!r}));",
+        }[kind]
+        site.routes["/"] = spa(start + render_into_root(f"<p>{FILLER}</p>"))
+        from marauders_map import browser
+
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(browser, "_WAIT_CAP_SECONDS", 2.0)
+            render(site.url("/"), local(browser_wait_selector="#never"))
+        assert target.connections == 0
+
+
+def test_a_compressed_document_still_renders(site: Site) -> None:
+    import gzip
+
+    raw = str(page(f"<main>{FILLER}<p>caf\u00e9</p></main>").body).encode()
+    site.routes["/gz"] = Reply(
+        gzip.compress(raw),
+        content_type="text/html; charset=utf-8",
+        headers=(("Content-Encoding", "gzip"),),
+    )
+    result = render(site.url("/gz"), local())
+    assert result.body is not None and "caf\u00e9" in result.body
+
+
+@pytest.mark.parametrize("framed", [False, True])
+def test_a_dripping_document_cannot_hold_the_renderer(site: Site, framed: bool) -> None:
+    import socket
+
+    from marauders_map.browser import BrowserSession
+
+    server = socket.create_server(("127.0.0.1", 0))
+    stop = threading.Event()
+
+    def drip(client: socket.socket) -> None:
+        # The other end hangs up whenever it likes.
+        with contextlib.suppress(OSError), client:
+            path = client.recv(4096).split(b" ")[1]
+            if path == b"/robots.txt":
+                client.sendall(b"HTTP/1.1 404 x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                return
+            client.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<p>")
+            while not stop.wait(0.2):
+                client.sendall(b"x")
+
+    def accept() -> None:
+        while not stop.is_set():
+            try:
+                client, _ = server.accept()
+            except OSError:
+                return
+            threading.Thread(target=drip, args=(client,), daemon=True).start()
+
+    threading.Thread(target=accept, daemon=True).start()
+    try:
+        started = time.monotonic()
+        dripping = f"http://127.0.0.1:{server.getsockname()[1]}/"
+        site.routes["/framed"] = spa(
+            f"const f=document.createElement('iframe');f.src='{dripping}';document.body.append(f);"
+            + render_into_root(f"<p>{FILLER}</p>")
+        )
+        site.routes["/after"] = page(f"<main>{FILLER}</main>")
+        with BrowserSession(local(browser_timeout=2)) as session:
+            if framed:
+                assert session.render(site.url("/framed")).plan.kind == "use_http"
+            else:
+                with pytest.raises((BrowserError, FetchError)):
+                    session.render(dripping)
+            after = session.render(site.url("/after"))
+        assert after.plan.kind == "use_http"
+        assert time.monotonic() - started < 40
+    finally:
+        stop.set()
+        server.close()

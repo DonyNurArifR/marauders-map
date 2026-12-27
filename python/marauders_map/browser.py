@@ -24,6 +24,7 @@ response ends the render with a stop; the page is never interacted with.
 from __future__ import annotations
 
 import atexit
+import base64
 import logging
 import os
 import queue
@@ -73,6 +74,33 @@ _HTML_TYPES = frozenset({"", "text/html", "application/xhtml+xml", "application/
 _HOST_STOPS = frozenset(
     {"challenge", "captcha", "login_wall", "rate_limited", "forbidden", "server_error"}
 )
+# Added to what documents and worker scripts are served with: a second policy can
+# only tighten. It refuses `ws:` and `wss:`, which interception does not see.
+_CSP = "connect-src http: https: data: blob:"
+_CSP_TYPES = frozenset({"Document", "Script", "Other"})
+_NO_SANDBOX = "MARAUDERS_BROWSER_NO_SANDBOX"
+_SANDBOX_HINT = (
+    "Chromium cannot start with its sandbox. If it is not installed, "
+    f"{INSTALL_HINT}. If the system blocks the sandbox, enable unprivileged user "
+    "namespaces (Ubuntu: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0), "
+    f"or set {_NO_SANDBOX}=1 to render without it, which leaves web pages one browser "
+    "bug away from your machine"
+)
+# A selector engine in Playwright's isolated world, where page scripts cannot
+# change what it reads. It measures the DOM in the browser, in the same step that
+# hands it over, so an oversize page is never copied out.
+_FITS_ENGINE = """({
+  query(root, limit) { return this.queryAll(root, limit)[0] || null; },
+  queryAll(root, limit) {
+    const page = (root.ownerDocument || root).documentElement;
+    if (!page) return [];
+    if (page.innerHTML.length <= Number(limit)) return [page];
+    const marker = document.createElement("x-too-large");
+    marker.textContent = "too-large";
+    return [marker];
+  }
+})"""
+_TOO_LARGE = "too-large"
 _ARGS = (
     # WebRTC and QUIC use UDP, which does not go through a proxy.
     "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
@@ -124,6 +152,58 @@ class _UnavailableError(BrowserError):
     """No browser can be started at all, so no URL can be rendered."""
 
 
+def _sandboxed() -> bool:
+    """The sandbox is on unless the documented variable opts out."""
+    return os.environ.get(_NO_SANDBOX) != "1"
+
+
+def _host_of(url: str) -> str:
+    return (urlsplit(url).hostname or "").rstrip(".")
+
+
+class _HostStops:
+    """Hosts that answered with a stop. Nothing more is sent to them.
+
+    Kept for the life of a browser session, or of the crawl that owns one. In a
+    crawl, `gate` is the core's own list.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        #: host -> (URL that answered, stop dict)
+        self._hosts: dict[str, tuple[str, dict[str, Any]]] = {}
+        self.gate: Callable[[str], dict[str, Any] | None] | None = None
+
+    def add(self, url: str, stop: dict[str, Any]) -> None:
+        if stop["reason"] in _HOST_STOPS:
+            with self._lock:
+                self._hosts.setdefault(_host_of(url), (url, stop))
+
+    def get(self, url: str) -> dict[str, Any] | None:
+        with self._lock:
+            known = self._hosts.get(_host_of(url))
+        if known is not None:
+            return known[1]
+        return None if self.gate is None else self.gate(url)
+
+    def all(self) -> list[tuple[str, dict[str, Any]]]:
+        with self._lock:
+            return list(self._hosts.values())
+
+
+def _refusal_stop(status: int, headers: dict[str, str]) -> dict[str, Any] | None:
+    """The host stop of any response, the page's own or a subresource's."""
+    if status == 401:
+        return {"reason": "login_wall"}
+    if status == 403:
+        return {"reason": "forbidden"}
+    retry_after = headers.get("retry-after")
+    if status == 429 or (status == 503 and retry_after is not None):
+        seconds = int(retry_after) if retry_after and retry_after.isdecimal() else None
+        return {"reason": "rate_limited", "retry_after_secs": seconds}
+    return None
+
+
 def _import_playwright() -> Any:
     try:
         from playwright import sync_api
@@ -143,8 +223,9 @@ class _Job:
 class _Render:
     """What happens during the render of one URL."""
 
-    def __init__(self, guard: Any) -> None:
+    def __init__(self, guard: Any, stops: _HostStops) -> None:
         self.guard = guard
+        self.stops = stops
         self.main_frame = ""
         #: A stop for the page itself: the render ends with it.
         self.stop: dict[str, Any] | None = None
@@ -170,6 +251,10 @@ class _Render:
             return False
         if urlsplit(url).scheme not in ("http", "https") or request["method"] not in _METHODS:
             return False
+        if (known := self.stops.get(url)) is not None:
+            if navigation:
+                self.stop = known
+            return False
         self.requests += 1
         if self.requests > _MAX_REQUESTS:
             return False
@@ -185,6 +270,9 @@ class _Render:
 class BrowserSession:
     """One headless Chromium, on its own thread, rendering one URL at a time.
 
+    A host that answers 401, 403, 429, a challenge or a server error, to the page
+    or to anything the page loads, gets nothing more from this session.
+
     robots.txt is fetched once per origin for the life of the session. Each URL
     gets a new browser context, so no cookie or storage carries over. A session
     belongs to the process that created it. `close()` ends the browser; a
@@ -194,12 +282,13 @@ class BrowserSession:
     set (the browser cannot chain to it, so rendering would bypass it).
     """
 
-    def __init__(self, config: Config, guard: Any = None) -> None:
+    def __init__(self, config: Config, guard: Any = None, stops: _HostStops | None = None) -> None:
         if config.proxy is not None:
             raise BrowserError("browser rendering does not support Config.proxy")
         _import_playwright()
         self._config = config
         self._guard = guard if guard is not None else _native.Guard(config._options())
+        self._stops = stops if stops is not None else _HostStops()
         self._owner = os.getpid()
         self._jobs: queue.Queue[_Job | None] = queue.Queue()
         self._cancelled = threading.Event()
@@ -266,7 +355,7 @@ class BrowserSession:
     # --- the worker thread: every Playwright call happens here ---------------
 
     def _work(self) -> None:
-        state = _Worker(self._config, self._guard, self._cancelled)
+        state = _Worker(self._config, self._guard, self._cancelled, self._stops)
         try:
             while True:
                 job = self._jobs.get()
@@ -298,7 +387,10 @@ class BrowserSession:
 class _Worker:
     """The Playwright objects of one session, owned by its thread."""
 
-    def __init__(self, config: Config, guard: Any, cancelled: threading.Event) -> None:
+    def __init__(
+        self, config: Config, guard: Any, cancelled: threading.Event, stops: _HostStops
+    ) -> None:
+        self.stops = stops
         self.config = config
         self.guard = guard
         self.cancelled = cancelled
@@ -331,6 +423,7 @@ class _Worker:
             max_bytes=_BYTES_FACTOR * self.config.max_body_bytes,
             connect_timeout=self.config.connect_timeout,
             idle_timeout=self.config.read_idle_timeout,
+            stopped=self.stops.get,
         )
         publish(self.proxy)
         self.playwright = sync_api.sync_playwright().start()
@@ -344,23 +437,30 @@ class _Worker:
                 "password": self.proxy.password,
             },
         }
-        for sandboxed in (True, False):
-            try:
-                self.browser = self.playwright.chromium.launch(
-                    chromium_sandbox=sandboxed, **options
-                )
-            except sync_api.Error:
-                continue
-            self.sandboxed = sandboxed
-            break
-        else:
+        self.sandboxed = _sandboxed()
+        try:
+            self.browser = self.playwright.chromium.launch(
+                chromium_sandbox=self.sandboxed, **options
+            )
+        except sync_api.Error:
             self.discard()
-            raise _UnavailableError(f"Chromium cannot start; {INSTALL_HINT}")
+            hint = _SANDBOX_HINT if self.sandboxed else f"Chromium cannot start; {INSTALL_HINT}"
+            raise _UnavailableError(hint) from None
         if not self.sandboxed:
-            _log.warning("the Chromium sandbox is unavailable; rendering without it")
+            _log.warning("%s=1: rendering without the Chromium sandbox", _NO_SANDBOX)
+        self.playwright.selectors.register("mmfits", _FITS_ENGINE, content_script=True)
         session = self.browser.new_browser_cdp_session()
 
+        def send(method: str, command: dict[str, Any]) -> None:
+            try:
+                session.send(method, command)
+            except Exception:  # the request is already gone
+                _log.debug("a paused request vanished")
+
         def paused(event: dict[str, Any]) -> None:
+            if "responseStatusCode" in event or "responseErrorReason" in event:
+                self.answered(event, session, send)
+                return
             try:
                 allowed = self.current is not None and self.current.allows(event)
             except Exception:  # an unanswered check refuses the request
@@ -370,18 +470,65 @@ class _Worker:
             command = {"requestId": event["requestId"]}
             if not allowed:
                 command["errorReason"] = "BlockedByClient"
-            try:
-                session.send("Fetch.continueRequest" if allowed else "Fetch.failRequest", command)
-            except Exception:  # the request is already gone
-                _log.debug("a paused request vanished")
+            send("Fetch.continueRequest" if allowed else "Fetch.failRequest", command)
 
         session.on("Fetch.requestPaused", paused)
-        session.send("Fetch.enable", {"patterns": [{"urlPattern": "*", "requestStage": "Request"}]})
+        stages = ("Request", "Response")
+        patterns = [{"urlPattern": "*", "requestStage": stage} for stage in stages]
+        session.send("Fetch.enable", {"patterns": patterns})
         return self.browser
 
+    def answered(
+        self, event: dict[str, Any], session: Any, send: Callable[[str, dict[str, Any]], None]
+    ) -> None:
+        """A response that the page has not seen yet."""
+        command: dict[str, Any] = {"requestId": event["requestId"]}
+        status = int(event.get("responseStatusCode") or 0)
+        headers = list(event.get("responseHeaders") or [])
+        try:
+            url = str(event["request"]["url"])
+            lowered = {str(h["name"]).lower(): str(h["value"]) for h in headers}
+            ours = self.proxy is not None and url in self.proxy.refused
+            stop = None if ours else _refusal_stop(status, lowered)
+            if stop is not None:
+                self.stops.add(url, stop)
+                if self.current is not None:
+                    self.current.warn([f"a host answered {status}; nothing more is sent to it"])
+        except Exception:  # unreadable: the page does not get it
+            send("Fetch.failRequest", {**command, "errorReason": "BlockedByResponse"})
+            return
+        redirect = 300 <= status < 400
+        if status in (0, 407) or redirect or event.get("resourceType") not in _CSP_TYPES:
+            send("Fetch.continueRequest", command)
+            return
+        command["responseCode"] = status
+        policy = {"name": "Content-Security-Policy", "value": _CSP}
+        if event.get("resourceType") != "Document":
+            command["responseHeaders"] = [*headers, policy]
+            send("Fetch.continueResponse", command)
+            return
+        # Chromium has read a document's policy by now: only a response served
+        # from here gets the added one.
+        try:
+            # The navigation timeout and the end of the render bound this read.
+            reply = session.send("Fetch.getResponseBody", {"requestId": event["requestId"]})
+        except Exception:  # cut off, too large or too slow
+            send("Fetch.failRequest", {"requestId": event["requestId"], "errorReason": "Failed"})
+            return
+        body = str(reply["body"])
+        if not reply["base64Encoded"]:
+            body = base64.b64encode(body.encode()).decode()
+        # The body is already decoded.
+        framing = ("content-encoding", "content-length", "transfer-encoding")
+        kept = [h for h in headers if str(h["name"]).lower() not in framing]
+        command["responseHeaders"] = [*kept, policy]
+        send("Fetch.fulfillRequest", {**command, "body": body})
+
     def render(self, url: str, publish: Callable[[FilterProxy], None]) -> FetchResult:
+        render = _Render(self.guard, self.stops)
+        if (known := self.stops.get(url)) is not None:  # before robots.txt is asked
+            return self.stopped(url, url, 0, {}, known, render)
         first = self.guard.check(url)  # step 1
-        render = _Render(self.guard)
         render.warn(first["warnings"])
         if first["stop"] is not None:
             return self.stopped(url, url, 0, {}, first["stop"], render)
@@ -393,7 +540,7 @@ class _Worker:
                 assert self.proxy is not None  # noqa: S101 - set by start
                 self.proxy.reset()
                 if not self.sandboxed:
-                    render.warn(["chromium sandbox unavailable; rendered without it"])
+                    render.warn([f"rendered without the Chromium sandbox ({_NO_SANDBOX}=1)"])
                 context = browser.new_context(  # step 4
                     user_agent=self.guard.user_agent,
                     viewport={"width": 1280, "height": 800},
@@ -402,7 +549,10 @@ class _Worker:
                 )
                 self.current = render
                 try:
-                    return self.visit(context, url, render)
+                    result = self.visit(context, url, render)
+                    if isinstance(result.plan, StopPlan):
+                        self.stops.add(result.final_url, {"reason": result.plan.reason})
+                    return result
                 finally:
                     render.halted = True
                     context.close()  # step 9: nothing is kept
@@ -469,9 +619,10 @@ class _Worker:
         media_type = headers.get("content-type", "").split(";")[0].strip().lower()
         if media_type not in _HTML_TYPES:  # step 6
             return self.skipped(url, media_type, render)
+        limit = self.config.max_body_bytes
         try:
-            # Read with a timeout, outside the page's own scripts.
-            inner = page.locator(":root").inner_html(timeout=_WAIT_CAP_SECONDS * 1000)
+            # UTF-8 is never shorter than the character count the engine checks.
+            inner = page.locator(f"mmfits={limit}").inner_html(timeout=_WAIT_CAP_SECONDS * 1000)
         except sync_api.Error:
             if (result := ended()) is not None:
                 return result
@@ -487,6 +638,8 @@ class _Worker:
             return self.stopped(url, final_url, status, headers, last["stop"], render)
         if self.proxy.overflowed:
             raise FetchError("page download too large")
+        if inner == _TOO_LARGE:
+            raise FetchError("rendered body too large")
         html = f"<!DOCTYPE html><html>{inner}</html>"
         if len(html.encode("utf-8", "replace")) > self.config.max_body_bytes:
             raise FetchError("rendered body too large")
@@ -570,22 +723,13 @@ class _Worker:
         stop: dict[str, Any],
         render: _Render,
     ) -> FetchResult:
-        reason = stop_reason_from_native(stop)
-        plan = StopPlan(
-            kind="stop",
-            reason=reason.reason,
-            status=reason.status,
-            signal=reason.signal,
-            provider=reason.provider,
-            retry_after_secs=reason.retry_after_secs,
-            address=reason.address,
-        )
+        plan = _stop_plan(stop)
         kinds: dict[str, SiteKind] = {
             "challenge": "Challenge",
             "captcha": "Captcha",
             "login_wall": "LoginRequired",
         }
-        kind = kinds.get(reason.reason, "Blocked")
+        kind = kinds.get(plan.reason, "Blocked")
         return _result(url, final_url, status, headers, None, kind, plan, self.notes(render))
 
     def skipped(self, url: str, media_type: str | None, render: _Render) -> FetchResult:
@@ -594,6 +738,19 @@ class _Worker:
         return _result(
             url, url, status, headers, None, "UnsupportedContent", plan, self.notes(render)
         )
+
+
+def _stop_plan(stop: dict[str, Any]) -> StopPlan:
+    reason = stop_reason_from_native(stop)
+    return StopPlan(
+        kind="stop",
+        reason=reason.reason,
+        status=reason.status,
+        signal=reason.signal,
+        provider=reason.provider,
+        retry_after_secs=reason.retry_after_secs,
+        address=reason.address,
+    )
 
 
 def _result(

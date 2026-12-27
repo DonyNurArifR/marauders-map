@@ -3,7 +3,7 @@ until then run `python -m marauders_map.doctor`."""
 
 from __future__ import annotations
 
-from marauders_map.browser import INSTALL_HINT
+from marauders_map.browser import _SANDBOX_HINT, INSTALL_HINT, _sandboxed
 
 
 def check_browser() -> tuple[bool, str]:
@@ -12,10 +12,13 @@ def check_browser() -> tuple[bool, str]:
         from playwright.sync_api import Error, sync_playwright
     except ImportError:
         return False, f"browser support is not installed; {INSTALL_HINT}"
+    sandboxed = _sandboxed()
     try:
         with sync_playwright() as playwright:
-            playwright.chromium.launch().close()
+            playwright.chromium.launch(chromium_sandbox=sandboxed).close()
     except (Error, OSError):
+        if sandboxed:
+            return False, _SANDBOX_HINT
         return False, f"Chromium is missing or cannot start; {INSTALL_HINT}"
     return True, "Chromium starts"
 

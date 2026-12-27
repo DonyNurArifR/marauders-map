@@ -47,7 +47,8 @@ def _unavailable() -> str | None:
         os.environ["PLAYWRIGHT_BROWSERS_PATH"] = path
     try:
         with sync_playwright() as p:
-            p.chromium.launch().close()
+            sandbox = os.environ.get("MARAUDERS_BROWSER_NO_SANDBOX") != "1"
+            p.chromium.launch(chromium_sandbox=sandbox).close()
     except Exception as exc:  # any launch failure means no usable browser
         first = str(exc).splitlines()[0] if str(exc) else type(exc).__name__
         return f"chromium cannot start (run `playwright install chromium`): {first}"
@@ -65,7 +66,7 @@ def require_browser() -> None:
 
 @dataclass
 class Reply:
-    body: str = ""
+    body: str | bytes = ""
     status: int = 200
     content_type: str | None = "text/html; charset=utf-8"
     headers: tuple[tuple[str, str], ...] = ()
@@ -129,7 +130,7 @@ def _handler(site: Site) -> type[http.server.BaseHTTPRequestHandler]:
                 time.sleep(reply.delay)
                 with site.lock:
                     site.active -= 1
-            body = reply.body.encode()
+            body = reply.body if isinstance(reply.body, bytes) else reply.body.encode()
             try:
                 self.send_response(reply.status)
                 if reply.content_type:
