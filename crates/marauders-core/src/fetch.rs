@@ -19,7 +19,10 @@ mod tests;
 
 use std::collections::hash_map::RandomState;
 use std::fmt::Write as _;
+use std::future::Future;
 use std::hash::{BuildHasher, Hasher};
+use std::pin::pin;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use time::OffsetDateTime;
@@ -143,38 +146,55 @@ fn stopped(result: FetchResult, hop: &Url) -> Fetched {
 }
 
 /// The one deadline of a fetch call: `total_timeout` from its start. It bounds
-/// the slot wait, spacing, DNS, robots, every hop, retries and body reads
-/// (I3).
-#[derive(Debug, Clone, Copy)]
+/// DNS, robots, every hop, retries and body reads (I3). The wait for the
+/// host's turn (a free slot and the spacing) is not counted: see
+/// [`Deadline::excluding`].
+#[derive(Debug)]
 pub(crate) struct Deadline {
-    at: Instant,
     total: Duration,
+    /// When it falls, and since when it has been paused.
+    state: Mutex<(Instant, Option<Instant>)>,
 }
 
 impl Deadline {
     pub(crate) fn new(total: Duration) -> Self {
         Self {
-            at: Instant::now() + total,
             total,
+            state: Mutex::new((Instant::now() + total, None)),
         }
     }
 
-    pub(crate) fn at(self) -> Instant {
-        self.at
+    /// When it falls, as of now. It only ever moves later.
+    pub(crate) fn at(&self) -> Instant {
+        let (at, paused) = *self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        at + paused.map_or(Duration::ZERO, |since| since.elapsed())
     }
 
-    pub(crate) fn remaining(self) -> Duration {
-        self.at.saturating_duration_since(Instant::now())
+    /// Runs `wait` with the clock stopped. Whatever holds the host has its own
+    /// limit, so the wait ends.
+    pub(crate) async fn excluding<T>(&self, wait: impl Future<Output = T>) -> T {
+        let lock = || self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        lock().1 = Some(Instant::now());
+        let out = wait.await;
+        let mut state = lock();
+        if let Some(since) = state.1.take() {
+            state.0 += since.elapsed();
+        }
+        out
+    }
+
+    pub(crate) fn remaining(&self) -> Duration {
+        self.at().saturating_duration_since(Instant::now())
     }
 
     /// The error for a passed deadline.
-    pub(crate) fn expired(self) -> Error {
+    pub(crate) fn expired(&self) -> Error {
         Error::Timeout(self.total)
     }
 
     /// `true` if a wait of `delay` still leaves `connect` for the next attempt
     /// (4.22, G98).
-    fn allows_sleep(self, delay: Duration, connect: Duration) -> bool {
+    fn allows_sleep(&self, delay: Duration, connect: Duration) -> bool {
         self.remaining()
             .checked_sub(delay)
             .is_some_and(|left| left >= connect)
@@ -274,10 +294,15 @@ async fn fetch_mode(
         plan = tracing::field::Empty,
         elapsed_ms = tracing::field::Empty,
     );
-    let run = fetch_inner(guard, pause, url, deadline, mode, gate).instrument(span.clone());
-    let result = match tokio::time::timeout_at(deadline.at(), run).await {
-        Ok(found) => found,
-        Err(_) => Err(deadline.expired()),
+    let run = fetch_inner(guard, pause, url, &deadline, mode, gate).instrument(span.clone());
+    let mut run = pin!(run);
+    let result = loop {
+        match tokio::time::timeout_at(deadline.at(), run.as_mut()).await {
+            Ok(found) => break found,
+            Err(_) if deadline.remaining().is_zero() => break Err(deadline.expired()),
+            // The clock was stopped meanwhile.
+            Err(_) => {}
+        }
     };
     // Ends the fetch's entry in the crawl's dispatch record, if it never reached
     // its spacing point (cache hit, refusal, stop, error).
@@ -304,7 +329,7 @@ async fn fetch_inner(
     guard: &RunGuard,
     pause: &dyn Pause,
     url: &Url,
-    deadline: Deadline,
+    deadline: &Deadline,
     mode: Mode,
     gate: &HostGate,
 ) -> Result<Fetched, Error> {
@@ -331,7 +356,9 @@ async fn fetch_inner(
         {
             return Ok(hit);
         }
-        let slot = limits::acquire(&current, cfg.per_host_concurrency).await?;
+        let slot = deadline
+            .excluding(limits::acquire(&current, cfg.per_host_concurrency))
+            .await?;
         let decision = check_with_retries(guard, pause, &current, deadline).await?;
         merge(&mut warnings, decision.warnings);
         if let Some(reason) = decision.stop {
@@ -348,7 +375,7 @@ async fn fetch_inner(
         // The spacing point: the crawl may now dispatch the host's next request
         // (fix round 2, A). Nothing awaits between this and the reservation.
         gate.start(url);
-        let sending = slot.space(delay, deadline).await?;
+        let sending = deadline.excluding(slot.space(delay)).await;
         // The host may have stopped while this hop waited for its slot.
         if let Some(refused) = refusal(gate, &request_url, &current, &warnings) {
             return Ok(refused);
@@ -535,7 +562,7 @@ async fn serve_cached(
     pause: &dyn Pause,
     gate: &HostGate,
     request_url: &Url,
-    deadline: Deadline,
+    deadline: &Deadline,
     warnings: &[String],
 ) -> Result<Option<Fetched>, Error> {
     let Some(entry) = cache::lookup(&guard.cfg, request_url).await else {
@@ -854,7 +881,7 @@ async fn check_with_retries(
     guard: &RunGuard,
     pause: &dyn Pause,
     url: &Url,
-    deadline: Deadline,
+    deadline: &Deadline,
 ) -> Result<Decision, Error> {
     let cfg = &guard.cfg;
     let allowed = 1 + u32::from(cfg.retries);
@@ -886,16 +913,15 @@ enum Attempt {
 /// non-zero remaining budget. Retries cover retryable statuses and network
 /// errors, including a reset while the body of a page is read (4.22). Every
 /// retry waits its backoff or `Retry-After`, then the host spacing again, so
-/// `per_host_delay` and Crawl-delay still apply. When a retry cannot run (the
-/// budget or the spacing would pass the deadline), the last response or error
-/// is returned, as 4.22 says; spacing never turns it into `Timeout` (review
-/// round 2).
+/// `per_host_delay` and Crawl-delay still apply. That spacing wait is not part
+/// of the deadline. When a retry cannot run (the backoff would pass the
+/// deadline), the last response or error is returned, as 4.22 says.
 async fn send_with_retries(
     guard: &RunGuard,
     pause: &dyn Pause,
     hop: Slotted<'_>,
     mut sending: Sending,
-    deadline: Deadline,
+    deadline: &Deadline,
     mode: Mode,
     gate: &HostGate,
 ) -> Result<Arrived, Error> {
@@ -940,10 +966,7 @@ async fn send_with_retries(
         }
         tracing::debug!(attempt, delay_ms = delay.as_millis(), "retrying");
         pause.pause(delay).await;
-        let Ok(next) = slot.space(spacing, deadline).await else {
-            return settle(result);
-        };
-        sending = next;
+        sending = deadline.excluding(slot.space(spacing)).await;
         // A retry is a request to the host: not sent once the host has stopped.
         if url.host_str().and_then(|host| gate.get(host)).is_some() {
             return settle(result);

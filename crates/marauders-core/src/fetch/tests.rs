@@ -857,33 +857,23 @@ fn body_hang_is_bounded_by_deadline() {
 }
 
 #[test]
-fn spacing_past_deadline_is_timeout_and_never_sent_with_zero_timeout() {
+fn spacing_longer_than_total_timeout_is_not_counted() {
     let t = Arc::new(FakeTransport::default());
     let r = resolver_for("spacing-deadline.test", "93.184.216.52");
     let cfg = fake_cfg()
-        .per_host_delay(Duration::from_secs(5))
+        .per_host_delay(Duration::from_secs(2))
         .total_timeout(Duration::from_millis(1500))
         .build()
         .unwrap();
     let guard = RunGuard::new(cfg, r, Arc::clone(&t) as Arc<dyn Transport>);
-    let first = "https://spacing-deadline.test/one";
-    let second = "https://spacing-deadline.test/two";
-    t.reply(first, 200, &[("Content-Type", "text/html")], HTML);
-    t.reply(second, 200, &[("Content-Type", "text/html")], HTML);
-    assert!(
-        block_on(fetch_with(&guard, &TokioPause, &Url::parse(first).unwrap()))
+    for path in ["one", "two"] {
+        let url = format!("https://spacing-deadline.test/{path}");
+        t.reply(&url, 200, &[("Content-Type", "text/html")], HTML);
+        block_on(fetch_with(&guard, &TokioPause, &Url::parse(&url).unwrap()))
             .unwrap()
-            .is_ok()
-    );
-    let err = block_on(fetch_with(
-        &guard,
-        &TokioPause,
-        &Url::parse(second).unwrap(),
-    ))
-    .unwrap()
-    .unwrap_err();
-    assert!(matches!(err, Error::Timeout(_)), "got {err:?}");
-    assert_eq!(t.sent().len(), 1, "the second request must not be sent");
+            .unwrap();
+    }
+    assert_eq!(t.sent().len(), 2);
 }
 
 #[test]
@@ -1138,40 +1128,27 @@ fn challenge_503_is_not_retried() {
 }
 
 #[test]
-fn retry_spacing_past_deadline_returns_last_response() {
+fn retry_spacing_longer_than_total_timeout_is_not_counted() {
     let t = Arc::new(FakeTransport::default());
-    t.reply(
-        "https://crawl60.test/robots.txt",
-        200,
-        &[],
-        b"User-agent: *\nCrawl-delay: 60\n",
-    );
-    let url = "https://crawl60.test/page";
+    let url = "https://retry-spacing.test/page";
     t.reply(url, 503, &[("Retry-After", "0")], b"");
     t.reply(url, 200, &[("Content-Type", "text/html")], HTML);
-    let cfg = Config::builder()
+    let cfg = fake_cfg()
+        .per_host_delay(Duration::from_secs(2))
+        .total_timeout(Duration::from_millis(1500))
         .connect_timeout(Duration::from_secs(1))
-        .total_timeout(Duration::from_secs(30))
-        .per_host_delay(Duration::ZERO)
         .build()
         .unwrap();
-    let started = Instant::now();
     let r = run_fake(
         cfg,
         &t,
-        resolver_for("crawl60.test", "93.184.216.71"),
+        resolver_for("retry-spacing.test", "93.184.216.71"),
         &TokioPause,
         url,
-    );
-    let r = r.expect("spacing past the deadline must return the last response, not Err");
-    assert_eq!(r.status, 503);
-    assert!(
-        matches!(r.plan, FetchPlan::StopAndReport { .. }),
-        "plan {:?}",
-        r.plan
-    );
-    assert_eq!(t.sent().iter().filter(|s| s.url == url).count(), 1);
-    assert!(started.elapsed() < Duration::from_secs(5));
+    )
+    .unwrap();
+    assert_eq!(r.status, 200);
+    assert_eq!(t.sent().len(), 2);
 }
 
 #[test]
@@ -1335,4 +1312,86 @@ fn request_on_its_way_holds_back_the_next_one() {
     let delay = Duration::from_millis(400);
     let gap = arrival_gap("slow-concurrent.test", "", delay, true);
     assert!(gap >= delay, "arrived {gap:?} apart");
+}
+
+/// Never answers the first page request; answers the others from `inner`.
+struct FirstSendHangs {
+    inner: Arc<FakeTransport>,
+    sends: Mutex<Vec<Instant>>,
+}
+
+impl Transport for FirstSendHangs {
+    fn get(
+        &self,
+        req: crate::guard::pinning::GetRequest,
+    ) -> BoxFuture<'_, Result<crate::guard::pinning::Head, Error>> {
+        Box::pin(async move {
+            let first = {
+                let mut sends = self.sends.lock().unwrap();
+                sends.push(Instant::now());
+                sends.len() == 1
+            };
+            if first {
+                std::future::pending::<()>().await;
+            }
+            self.inner.get(req).await
+        })
+    }
+
+    fn pin(&self, host: &str, addrs: &[std::net::IpAddr]) {
+        self.inner.pin(host, addrs);
+    }
+}
+
+/// A fetch queued behind one that is never answered. The wait for the host's
+/// turn is not part of its `total_timeout`, so it is still sent.
+fn queued_behind_a_hung_fetch(host: &str, concurrency: u16) {
+    let (delay, total) = (Duration::from_millis(500), Duration::from_secs(10));
+    let fake = Arc::new(FakeTransport::default());
+    let page = format!("https://{host}/p");
+    fake.reply(
+        &page,
+        200,
+        &[("content-type", "text/html")],
+        b"<p>hello</p>",
+    );
+    let hung = Arc::new(FirstSendHangs {
+        inner: fake,
+        sends: Mutex::new(Vec::new()),
+    });
+    let guard = RunGuard::new(
+        Config::builder()
+            .robots(RobotsMode::Ignore)
+            .per_host_delay(delay)
+            .per_host_concurrency(concurrency)
+            .total_timeout(total)
+            .retries(0)
+            .build()
+            .unwrap(),
+        Arc::new(MapResolver::default().with(host, &["93.184.216.34"])),
+        Arc::clone(&hung) as Arc<dyn Transport>,
+    );
+    let url = Url::parse(&page).unwrap();
+    let run = || block_on(fetch_with(&guard, &TokioPause, &url)).unwrap();
+    let (first, second) = std::thread::scope(|scope| {
+        let first = scope.spawn(run);
+        std::thread::sleep(Duration::from_millis(100));
+        let second = run();
+        (first.join().unwrap(), second)
+    });
+    assert!(matches!(first, Err(Error::Timeout(_))), "{first:?}");
+    assert_eq!(second.map(|r| r.status).ok(), Some(200), "queued fetch");
+    let sends = hung.sends.lock().unwrap();
+    let gap = sends[1] - sends[0];
+    assert!(gap + Duration::from_millis(50) >= total + delay, "{gap:?}");
+}
+
+#[test]
+fn waiting_for_an_unanswered_request_is_not_timed() {
+    queued_behind_a_hung_fetch("hung-head.test", 2);
+}
+
+#[test]
+fn waiting_for_a_host_slot_is_not_timed() {
+    queued_behind_a_hung_fetch("hung-slot.test", 1);
 }
