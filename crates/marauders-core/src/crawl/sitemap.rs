@@ -16,7 +16,7 @@ use quick_xml::events::{BytesRef, Event};
 use url::Url;
 
 use crate::config::Scope;
-use crate::crawl::HostGate;
+use crate::crawl::{HostGate, is_host_stop};
 use crate::crawl::links::MAX_URL_LEN;
 use crate::crawl::scope::in_scope;
 use crate::error::Error;
@@ -96,7 +96,7 @@ pub(crate) async fn read_gated(
     }
     while let Some((url, depth)) = run.queue.pop_front() {
         let host = url.host_str().unwrap_or_default().to_owned();
-        if run.stopped_hosts.get(&host).is_some() {
+        if run.stopped_hosts.get(&host).is_some() || run.sitemap_stopped.contains(&host) {
             continue;
         }
         if run.report.requests >= MAX_SITEMAP_REQUESTS {
@@ -114,7 +114,13 @@ pub(crate) async fn read_gated(
                 if !run.report.stops.contains(&reason) {
                     run.report.stops.push(reason.clone());
                 }
-                run.stopped_hosts.insert(&stop_host, reason);
+                // The same filter as for a page: only a host stop ends the
+                // host for the crawl. The others end sitemap reading there.
+                if is_host_stop(&reason) {
+                    run.stopped_hosts.insert(&stop_host, reason);
+                } else {
+                    run.sitemap_stopped.insert(stop_host);
+                }
                 continue;
             }
             Err(Failure::Message(message)) => {
@@ -163,6 +169,8 @@ struct Run<'a> {
     /// Hosts stopped in this run, with the reason. Their sitemap requests,
     /// and redirects into them, are refused.
     stopped_hosts: &'a HostGate,
+    /// Hosts that get no further sitemap requests, but keep their pages.
+    sitemap_stopped: HashSet<String>,
     report: SitemapReport,
 }
 
@@ -176,6 +184,7 @@ impl<'a> Run<'a> {
             visited: HashSet::new(),
             seen_urls: HashSet::new(),
             stopped_hosts: gate,
+            sitemap_stopped: HashSet::new(),
             report: SitemapReport::default(),
         }
     }
