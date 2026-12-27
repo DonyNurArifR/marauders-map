@@ -1,8 +1,8 @@
-//! Extraction (PLAN 4.12 to 4.14). Owner: rust-extract.
+//! Extraction.
 //!
-//! Field resolution (PLAN 4.12.1): a JSON path reads the embedded documents
-//! (T3.3); a CSS selector reads the HTML; a CSS field that matches nothing
-//! uses the adaptive fallback (4.14); a field with no value is required
+//! Field resolution: a JSON path reads the embedded documents
+//!; a CSS selector reads the HTML; a CSS field that matches nothing
+//! uses the adaptive fallback; a field with no value is required
 //! (error), optional with a default (the default), or optional without one
 //! (listed in `missing_optional`). One [`Budget`] covers the whole call.
 
@@ -22,17 +22,17 @@ use crate::types::{
 
 pub(crate) mod budget;
 pub(crate) mod coerce;
-#[allow(dead_code, reason = "helpers for the T3.6 schema and API layer")]
+#[allow(dead_code, reason = "helpers for the schema and API layer")]
 pub(crate) mod embedded_json;
 pub(crate) mod fallback;
 pub(crate) mod jsonpath;
 pub(crate) mod main_content;
 pub(crate) mod schema;
-#[allow(dead_code, reason = "helpers for the T3.6 schema and API layer")]
+#[allow(dead_code, reason = "helpers for the schema and API layer")]
 pub(crate) mod selectors;
 
 /// Extracts every field of `schema` from `html`. `store`, when given, supplies
-/// and keeps the signatures of `(schema.name, host of url)` (4.14). Warnings
+/// and keeps the signatures of `(schema.name, host of url)`. Warnings
 /// are logged with `tracing`; they are not part of the result.
 ///
 /// # Errors
@@ -48,7 +48,7 @@ pub fn extract(
     extract_with_warnings(html, url, schema, store).map(|(extracted, _)| extracted)
 }
 
-/// The main content of `html` as plain text (PLAN 4.13): paragraphs are
+/// The main content of `html` as plain text: paragraphs are
 /// separated by one blank line and `script`, `nav`, `header`, `footer`, `aside`,
 /// `form` and hidden elements are left out.
 ///
@@ -169,7 +169,7 @@ const MAX_WARNINGS: usize = 100;
 
 /// Records a warning, up to [`MAX_WARNINGS`]; one final line says more were dropped.
 /// The type of a field as the schema writes it, for messages. Page values
-/// never go into a message (PLAN 4.12.2, G31-style log hygiene).
+/// never go into a message (-style log hygiene).
 fn type_label(kind: &FieldType) -> String {
     match kind {
         FieldType::Str => "str".to_owned(),
@@ -199,7 +199,7 @@ fn push_warning(warnings: &mut Vec<String>, message: String) {
 /// What one field produced.
 enum Attempt {
     Found(Value, ExtractSource),
-    /// A CSS selector matched no element: the fallback (4.14) may still resolve it.
+    /// A CSS selector matched no element: the fallback may still resolve it.
     NoMatch,
     /// Nothing matched.
     Missing,
@@ -234,7 +234,7 @@ fn resolve(
     match &spec.selector {
         Selector::Css(css) => css_field(doc, url, spec, css, warnings, learning, budget),
         Selector::JsonPath(path) => {
-            // Parsed once per page, and only when a JSON field needs it (4.12.1).
+            // Parsed once per page, and only when a JSON field needs it.
             let found = match embedded {
                 Some(found) => found,
                 None => embedded.insert(Embedded::find(doc)?),
@@ -327,7 +327,7 @@ fn css_field(
 }
 
 /// A JSON path field. The first embedded document with a match is used.
-/// A JSON path never falls back to HTML (4.12.1 step 3).
+/// A JSON path never falls back to HTML.
 fn json_field(
     found: &Embedded,
     url: &Url,
@@ -348,7 +348,7 @@ fn json_field(
     }
     if matches.is_empty() {
         // A source that looked like a payload but did not parse may have held
-        // the value: report that rather than a silent miss (PLAN 4.6.1).
+        // the value: report that rather than a silent miss.
         // A required field must not be silently lost, so it reports the
         // parse error. An optional field is listed as missing with a warning,
         // so one bad marker never fails the whole extraction.

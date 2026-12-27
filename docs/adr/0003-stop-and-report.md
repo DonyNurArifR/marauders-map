@@ -4,7 +4,7 @@
 Accepted (2026-12-26).
 
 ## Context
-Sites may answer with bot challenges, CAPTCHAs, login walls, rate limits or refusals. The library does not evade them (PLAN 4.7).
+Sites may answer with bot challenges, CAPTCHAs, login walls, rate limits or refusals. The library does not evade them.
 
 ## Decision
 - Challenge signals are checked in order: challenge header, challenge interstitial, CAPTCHA marker. The first match names the signal.

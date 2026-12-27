@@ -1,8 +1,8 @@
-//! Fetch pipeline (PLAN 4.5 steps 1 and 3 to 9; 4.21; 4.22). Steps 2 and 10
-//! (the cache) come with T4.7.
+//! Fetch pipeline (steps 1 3 to 9). Steps 2 and 10
+//! (the cache) come with.
 //!
 //! [`fetch`] is the public entry for one call: it builds one client, cookie
-//! jar and robots cache, and drops them when the call ends (4.4.3).
+//! jar and robots cache, and drops them when the call ends.
 //! [`fetch_with`] is the internal form that takes a guard, so crawl can share
 //! one client, jar and robots cache across many URLs.
 //!
@@ -47,11 +47,11 @@ use crate::types::{
     CacheEntry, FetchPlan, FetchResult, ResponseParts, Signals, SiteKind, SkipReason, StopReason,
 };
 
-/// Media types that are read as pages (4.5 step 6).
+/// Media types that are read as pages.
 const SUPPORTED_MEDIA: [&str; 3] = ["text/html", "application/xhtml+xml", "application/json"];
-/// Warning when a response has no `Content-Type` (4.5 step 6, G49).
+/// Warning when a response has no `Content-Type`.
 const MISSING_CONTENT_TYPE: &str = "missing content-type assumed text/html";
-/// Largest wait taken from `Retry-After` (4.22). Also used for a `Retry-After`
+/// Largest wait taken from `Retry-After`. Also used for a `Retry-After`
 /// that cannot be parsed.
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
 
@@ -74,8 +74,8 @@ impl Pause for TokioPause {
 type Hop = (Url, u16, Vec<(String, String)>);
 
 /// What a pipeline call is for. `Page` classifies the body by media type
-/// (4.5 step 6). `Raw` reads any non-stop, non-redirect body as bytes for
-/// sitemaps (4.8.2); guard, redirects, retries, caps and deadline are the same.
+///. `Raw` reads any non-stop, non-redirect body as bytes for
+/// sitemaps; guard, redirects, retries, caps and deadline are the same.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Mode {
     Page,
@@ -111,7 +111,7 @@ fn stop_at(gate: &HostGate, result: FetchResult, hop: &Url) -> Fetched {
     stopped(result, hop)
 }
 
-/// A 401 on a page request: a login wall that ends the host (D-105).
+/// A 401 on a page request: a login wall that ends the host.
 fn login_stop(
     gate: &HostGate,
     request_url: &Url,
@@ -234,7 +234,7 @@ impl Deadline {
     }
 
     /// `true` if a wait of `delay` still leaves `connect` for the next attempt
-    /// (4.22, G98).
+    ///.
     fn allows_sleep(&self, delay: Duration, connect: Duration) -> bool {
         self.remaining()
             .checked_sub(delay)
@@ -242,11 +242,11 @@ impl Deadline {
     }
 }
 
-/// Fetches one URL (PLAN 4.2). Blocking.
+/// Fetches one URL. Blocking.
 ///
 /// Validates `cfg`, logs one `warn` line when the policy weakens a guard, and
 /// returns a result whose `warnings` carry the same policy warnings. A stop
-/// (SSRF, robots, challenge, rate limit, ...) is `Ok` with `body = None`.
+/// (SSRF, robots, challenge, rate limit,...) is `Ok` with `body = None`.
 ///
 /// # Errors
 /// [`Error::Config`] for an invalid config, [`Error::InvalidUrl`] for a
@@ -264,7 +264,7 @@ pub fn fetch(url: &Url, cfg: &Config) -> Result<FetchResult, Error> {
     })?
 }
 
-/// Logs one `warn` line for a run whose guards are weakened (4.4.1).
+/// Logs one `warn` line for a run whose guards are weakened.
 pub(crate) fn log_run_warnings(cfg: &Config) {
     let warnings = cfg.policy_warnings();
     if !warnings.is_empty() {
@@ -272,7 +272,7 @@ pub(crate) fn log_run_warnings(cfg: &Config) {
     }
 }
 
-/// Internal form: the pipeline for one URL with a shared guard (4.5). One
+/// Internal form: the pipeline for one URL with a shared guard. One
 /// deadline covers the whole call; one span covers the request.
 ///
 /// # Errors
@@ -287,14 +287,14 @@ pub(crate) async fn fetch_with(
         .map(|fetched| fetched.result)
 }
 
-/// The raw form used for sitemaps (4.8.2). Same pipeline as [`fetch_with`];
+/// The raw form used for sitemaps. Same pipeline as [`fetch_with`];
 /// the body comes back as bytes in [`Fetched::raw`].
 ///
 /// # Errors
 /// As [`fetch_with`].
 ///
 /// `gate` holds hosts already stopped in this run. A hop to one of them is
-/// refused at that hop, before any request is sent (4.8.2).
+/// refused at that hop, before any request is sent.
 pub(crate) async fn fetch_raw_with(
     guard: &RunGuard,
     pause: &dyn Pause,
@@ -304,7 +304,7 @@ pub(crate) async fn fetch_raw_with(
     fetch_mode(guard, pause, url, Mode::Raw, gate).await
 }
 
-/// A page fetch for crawl (4.10): the same pipeline as [`fetch_with`], with the
+/// A page fetch for crawl: the same pipeline as [`fetch_with`], with the
 /// run's gate of hosts stopped so far.
 ///
 /// # Errors
@@ -385,11 +385,11 @@ async fn fetch_inner(
     let mut previous: Option<Hop> = None;
     loop {
         // Per-hop gate: a hop to a host stopped earlier in the run is refused
-        // here, before the slot wait and before any request (4.8.2).
+        // here, before the slot wait and before any request.
         if let Some(refused) = refusal(gate, &request_url, &current, &warnings) {
             return Ok(refused);
         }
-        // Step 2 (4.5): a fresh cache hit on the first hop sends nothing.
+        // Step 2: a fresh cache hit on the first hop sends nothing.
         if redirects == 0
             && mode == Mode::Page
             && let Some(hit) =
@@ -443,7 +443,7 @@ async fn fetch_inner(
                 stop_response(&request_url, &current, head, warnings, cfg.max_dom_nodes).await?;
             return Ok(stop_at(gate, result, &current));
         }
-        // 401 is a login wall for a page crawl (conservative ruling, D-105).
+        // 401 is a login wall for a page crawl (conservative ruling).
         if mode == Mode::Page && head.status == 401 {
             return Ok(login_stop(gate, &request_url, &current, head, warnings));
         }
@@ -573,7 +573,7 @@ struct Slotted<'a> {
     spacing: Duration,
 }
 
-/// Refusal for a hop to a host stopped earlier in the run (4.8.2): a stop
+/// Refusal for a hop to a host stopped earlier in the run: a stop
 /// result with no request sent.
 fn refusal(
     gate: &HostGate,
@@ -593,8 +593,8 @@ fn refusal(
     Some(stopped(result, current))
 }
 
-/// Step 2 (4.5): a fresh cache hit. The hit sends nothing, but SSRF and robots
-/// still apply (reviewer rule), so they run again here. `None` on a miss or
+/// Step 2: a fresh cache hit. The hit sends nothing, but SSRF and robots
+/// still apply (a review finding), so they run again here. `None` on a miss or
 /// when the stored page no longer plans as `UseHttp`.
 async fn serve_cached(
     guard: &RunGuard,
@@ -618,7 +618,7 @@ async fn serve_cached(
 }
 
 /// A stored page as a result: kind and plan recomputed from the stored
-/// response (G48). `None` unless the plan is `UseHttp`.
+/// response. `None` unless the plan is `UseHttp`.
 fn from_entry(url: &Url, entry: CacheEntry, warnings: Vec<String>) -> Option<FetchResult> {
     let media = header_of(&entry.headers, "content-type")
         .map_or_else(|| "text/html".to_owned(), decode::media_type);
@@ -651,7 +651,7 @@ fn from_entry(url: &Url, entry: CacheEntry, warnings: Vec<String>) -> Option<Fet
     })
 }
 
-/// The entry to store for a result (4.5 step 10, 4.15): a 2xx `UseHttp` page
+/// The entry to store for a result: a 2xx `UseHttp` page
 /// fetched from the network, not redirected, with no `Set-Cookie` header.
 /// Stops, skips and errors are never stored.
 fn cacheable(fetched: &Fetched) -> Option<CacheEntry> {
@@ -713,7 +713,7 @@ enum Arrived {
     Body(RawResponse),
 }
 
-/// A skipped response (unsupported media type): no body read (4.5 step 6).
+/// A skipped response (unsupported media type): no body read.
 fn skipped_response(
     request_url: &Url,
     current: &Url,
@@ -740,7 +740,7 @@ fn skipped_response(
 }
 
 /// A page whose body was read under the retry loop: size, emptiness, then
-/// analysis (4.5 steps 7 to 9).
+/// analysis (steps 7 to 9).
 async fn page_body(
     request_url: &Url,
     current: &Url,
@@ -797,7 +797,7 @@ async fn page_body(
     ))
 }
 
-/// Media type for the response, adding the missing-type warning (4.5 step 6).
+/// Media type for the response, adding the missing-type warning.
 fn media_for(content_type: Option<&str>, warnings: &mut Vec<String>) -> String {
     if let Some(value) = content_type {
         decode::media_type(value)
@@ -841,7 +841,7 @@ pub fn check_dom_nodes(signals: &Signals, max_dom_nodes: u32) -> Result<(), Erro
     Ok(())
 }
 
-/// Steps 8 and 9 (4.5): decode, measure, classify, plan. Runs on the blocking
+/// Steps 8 and 9: decode, measure, classify, plan. Runs on the blocking
 /// pool (I6).
 fn analyze(page: &Page) -> Result<Outcome, Error> {
     let mut warnings = Vec::new();
@@ -923,7 +923,7 @@ fn stop_result(
     }
 }
 
-/// Runs the SSRF and robots check, retrying a transient DNS failure per 4.22.
+/// Runs the SSRF and robots check, retrying a transient DNS failure 4.22.
 /// A refusal is a stop, not an error, so it is never retried.
 async fn check_with_retries(
     guard: &RunGuard,
@@ -957,9 +957,9 @@ enum Attempt {
     Done(Arrived),
 }
 
-/// Sends one hop, retrying per 4.22. Each attempt is sent only with a
+/// Sends one hop, retrying 4.22. Each attempt is sent only with a
 /// non-zero remaining budget. Retries cover retryable statuses and network
-/// errors, including a reset while the body of a page is read (4.22). Every
+/// errors, including a reset while the body of a page is read. Every
 /// retry waits its backoff or `Retry-After`, then the host spacing again, so
 /// `per_host_delay` and Crawl-delay still apply. When a retry cannot run (the
 /// budget or the spacing would pass the deadline), the last response or error
@@ -1003,7 +1003,7 @@ async fn send_with_retries(
             Err(Error::Network(_)) => backoff(cfg.retry_backoff, attempt),
             _ => return settle(result),
         };
-        // Retry-After (4.22) delays the whole host, not only this request.
+        // Retry-After delays the whole host, not only this request.
         if let Ok(Attempt::Retry(head)) = &result
             && head.status == 503
             && head.header("retry-after").is_some()
@@ -1028,7 +1028,7 @@ async fn send_with_retries(
 }
 
 /// Decides what a received head becomes: a retry, or a response whose body is
-/// read only when it is a page (4.5 steps 5 and 6, I5).
+/// read only when it is a page (steps 5 6 I5).
 async fn arrive(url: &Url, head: Head, cfg: &Config, mode: Mode) -> Result<Attempt, Error> {
     if is_retryable_status(head.status) && !challenge_headers(url, &head) {
         return Ok(Attempt::Retry(head));
@@ -1050,7 +1050,7 @@ fn settle(result: Result<Attempt, Error>) -> Result<Arrived, Error> {
     }
 }
 
-/// `true` when the head carries a challenge (4.7 item 1): such a response is
+/// `true` when the head carries a challenge (item 1): such a response is
 /// a stop and is never retried (review round 2).
 fn challenge_headers(url: &Url, head: &Head) -> bool {
     let parts = ResponseParts {
@@ -1102,7 +1102,7 @@ fn retry_after_delay(value: &str) -> Duration {
     MAX_RETRY_AFTER
 }
 
-/// `retry_backoff × 2^(attempt−1)` with ±20% jitter (4.22).
+/// `retry_backoff × 2^(attempt−1)` with ±20% jitter.
 fn backoff(base: Duration, attempt: u32) -> Duration {
     let exp = attempt.saturating_sub(1).min(16);
     let raw = base.saturating_mul(1u32 << exp);
@@ -1118,7 +1118,7 @@ fn unit_random() -> f64 {
     f64::from(high) / f64::from(u32::MAX)
 }
 
-/// The location of a redirect that the pipeline follows (4.5 step 5).
+/// The location of a redirect that the pipeline follows.
 fn redirect_location(head: &Head) -> Option<String> {
     if matches!(head.status, 301 | 302 | 303 | 307 | 308) {
         head.header("location").map(str::to_owned)

@@ -1,5 +1,5 @@
 //! Runs the C smoke program (`tests/rust/ffi_smoke.c`) against the built
-//! library and checks that every allocation the ABI hands out is freed .
+//! library and checks that every allocation the ABI hands out is freed.
 //!
 //! Where it runs: Linux under valgrind (memcheck, leak check on definite leaks),
 //! and macOS under `leaks`. Windows, and any machine without a C compiler or

@@ -53,7 +53,7 @@ _LOG_LEVELS = {
 
 
 def _configure_logging() -> None:
-    """Apply MARAUDERS_LOG (PLAN 4.18) to the `marauders_map` logger."""
+    """Apply MARAUDERS_LOG to the `marauders_map` logger."""
     raw = os.environ.get("MARAUDERS_LOG")
     if raw is None:
         return

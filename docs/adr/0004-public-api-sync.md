@@ -4,7 +4,7 @@
 Accepted (2026-12-26).
 
 ## Context
-The users are Python developers who want one library to fetch, classify, extract and crawl (PLAN 1.1, 4.16).
+The users are Python developers who want one library to fetch, classify, extract and crawl.
 
 ## Decision
 - v1 has a synchronous API: `Config`, `fetch`, `classify`, `plan`, `extract`, `main_content`, `crawl` (an iterator with `.summary`), `check_request`, `Schema`.

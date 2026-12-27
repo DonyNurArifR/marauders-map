@@ -1,4 +1,4 @@
-"""Public result types (PLAN 4.2, 4.16).
+"""Public result types.
 
 Every class is a frozen dataclass. `from_native` helpers build them from the
 plain dicts that the native module returns.
@@ -128,7 +128,7 @@ class Extracted:
     `float`, `bool`, `str` for a URL (absolute, http or https), or a list. An
     optional field with no value and no default is not in `fields`; its name
     is in `missing_optional`. `fallback_used` names the fields that were
-    resolved by the adaptive fallback (PLAN 4.14). `source` is the strongest
+    resolved by the adaptive fallback. `source` is the strongest
     origin used: `EmbeddedJson`, then `Selector`, else `MainContent`.
     """
 
@@ -217,7 +217,7 @@ def fetch_result_from_native(data: dict[str, Any]) -> FetchResult:
 @dataclass(frozen=True)
 class CrawlError:
     """An item of a crawl that failed: a network error, a timeout, an oversize
-    body or an internal error (PLAN 4.10.5). Stops are never errors; they are
+    body or an internal error. Stops are never errors; they are
     `StopPlan` results. `error` carries the message, which never holds a URL's
     userinfo or a page body.
     """
@@ -228,9 +228,9 @@ class CrawlError:
 
 @dataclass(frozen=True)
 class CrawlSummary:
-    """Counts for a finished crawl (PLAN 4.10.6).
+    """Counts for a finished crawl.
 
-    `pages_ok + sum(pages_stopped.values()) + pages_skipped + pages_needs_browser
+    `pages_ok + sum(pages_stopped.values) + pages_skipped + pages_needs_browser
     + errors` equals the number of items the crawl yielded. `pages_stopped` counts
     stops per reason name (for example `RobotsDisallowed`). `from_cache` counts
     the `pages_ok` served from the cache. `elapsed` is in seconds.

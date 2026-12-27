@@ -1,15 +1,15 @@
-//! Fetch plan from a classified response (PLAN 4.6.2, plan column). Owner: rust-extract.
+//! Fetch plan from a classified response (plan column).
 //!
 //! The kind comes from [`crate::classify`]. This module turns it into the
-//! next step. A stop never returns a body (4.7), and a body the browser
-//! rendered is never sent to the browser again (G67).
+//! next step. A stop never returns a body, and a body the browser
+//! rendered is never sent to the browser again.
 
 use crate::challenge::{self, Detection};
 use crate::classify::{LITTLE_TEXT, header_value};
 use crate::types::{FetchPlan, ResponseParts, Signals, SiteKind, StopReason};
 
 /// Warning added when the browser's rendered page still has little text.
-#[allow(dead_code)] // used by the fetch pipeline (T2.3)
+#[allow(dead_code)] // used by the fetch pipeline
 pub(crate) const LITTLE_TEXT_WARNING: &str = "page has little text after rendering";
 
 /// Returns the next step for a response of `kind`.
@@ -47,8 +47,8 @@ pub fn plan(kind: SiteKind, parts: &ResponseParts, signals: &Signals, rendered: 
 }
 
 /// Warning for a page the browser rendered that still has little text. The
-/// caller adds it to the result (rule 11, 4.6.2).
-#[allow(dead_code)] // used by the fetch pipeline (T2.3)
+/// caller adds it to the result (rule 11).
+#[allow(dead_code)] // used by the fetch pipeline
 pub(crate) fn little_text_warning(
     kind: SiteKind,
     signals: &Signals,

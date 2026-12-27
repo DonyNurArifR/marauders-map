@@ -1,5 +1,5 @@
-//! Fetch pipeline tests (PLAN 4.5, 4.9.5, 4.21, 4.22). Loopback tests run
-//! against the Python test server (PLAN 9.5) with SSRF allowed and robots
+//! Fetch pipeline tests. Loopback tests run
+//! against the Python test server with SSRF allowed and robots
 //! ignored; that is the only place these settings are used. The rest inject
 //! a fake resolver and transport, so they touch no network.
 

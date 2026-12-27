@@ -1,5 +1,4 @@
-# owner: py-bindings
-"""Crawl iterator, `_enqueue` and `CrawlSummary` (PLAN 4.10, 4.16, 4.21).
+"""Crawl iterator, `_enqueue` and `CrawlSummary`.
 
 A small loopback site is served from this file so every link is known. The
 config allows loopback (`ssrf="allow"`) and skips robots and spacing, so the
@@ -272,7 +271,7 @@ def _interrupt_main() -> None:
 
 def test_close_cancels_crawl_and_stops_requests(site: Site) -> None:
     # 300 slow pages. Cancelling after the first item must leave most of them
-    # unrequested, and nothing new may be requested once close() returns.
+    # unrequested, and nothing new may be requested once close returns.
     crawler = crawl([site.base + "/wide"], _cfg(max_depth=1, per_host_concurrency=4))
     next(crawler)
     time.sleep(0.3)  # let the first slow pages get in flight
@@ -418,7 +417,7 @@ def test_invalid_seed_error_does_not_echo_url() -> None:
 
 
 def test_crawl_error_item_is_a_value(site: Site) -> None:
-    # A stopped page is a value, not an error (4.10.5): nothing raises.
+    # A stopped page is a value, not an error: nothing raises.
     crawler = crawl([site.base + "/missing"], _cfg())
     items = list(crawler)
     assert len(items) == 1
@@ -442,7 +441,7 @@ def test_crawl_is_exported() -> None:
 
 
 def test_closed_port_is_a_crawl_error() -> None:
-    # A refused connection is a failure, so the item is a CrawlError (4.10.5).
+    # A refused connection is a failure, so the item is a CrawlError.
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     listener.bind(("127.0.0.1", 0))
     port = listener.getsockname()[1]

@@ -12,7 +12,7 @@ edition = "2024"
 rust-version = "1.98.0"
 license = "MIT OR Apache-2.0"
 
-# Versions from PLAN Section 3. A crate uses one with `workspace = true`;
+# Versions. A crate uses one with `workspace = true`;
 # Cargo.lock records it once a member does.
 [workspace.dependencies]
 marauders-core = { path = "crates/marauders-core", version = "0.1.0" }
@@ -65,5 +65,5 @@ pedantic = { level = "warn", priority = -1 }
 unwrap_used = "deny"
 expect_used = "deny"
 # Allow-list for pedantic lints.
-# `Signals` is a flat record of independent measurements (PLAN 4.2).
+# `Signals` is a flat record of independent measurements.
 struct_excessive_bools = "allow"

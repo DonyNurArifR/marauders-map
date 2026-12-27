@@ -1,4 +1,4 @@
-//! Loader for the synthetic fixtures under `tests/fixtures/` (PLAN 9.3).
+//! Loader for the synthetic fixtures under `tests/fixtures/`.
 //! Test-only. Each fixture is a directory with `response.json`, `body.html`
 //! and `expected.json`. Fixtures are synthetic; they are never copies of
 //! third-party pages.

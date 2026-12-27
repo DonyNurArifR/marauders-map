@@ -1,5 +1,4 @@
-# owner: py-layer
-"""Logging and the crawl summary line (PLAN 4.18, T5.2)."""
+"""Logging and the crawl summary line."""
 
 from __future__ import annotations
 

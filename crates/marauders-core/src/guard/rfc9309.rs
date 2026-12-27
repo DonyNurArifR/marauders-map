@@ -1,4 +1,4 @@
-//! In-house robots.txt parser and matcher, a subset of RFC 9309 (PLAN 3
+//! In-house robots.txt parser and matcher, a subset of RFC 9309 (
 //! fallback for the `robotstxt` crate). Pure functions, no I/O. Every loop is
 //! linear in the input, and the input is bounded: a file over a bound fails
 //! closed (the caller disallows the host).
@@ -48,7 +48,7 @@ struct Rule {
     specificity: usize,
 }
 
-/// One token of a pattern or a path (RFC 9309 2.2.2 and 2.2.3).
+/// One token of a pattern or a path.
 /// `Lit` is one literal byte. `Esc` is one percent-escape that is not an
 /// unreserved byte, kept as its byte value (so `%2F` is never `/`). `Star` is a
 /// raw `*` wildcard, present only in patterns.
@@ -79,7 +79,7 @@ enum Key {
 }
 
 /// Product token of a User-agent value or configured user agent: the leading
-/// run of `[A-Za-z0-9_-]`, lowercased (RFC 9309 2.2.1). Empty if there is none.
+/// run of `[A-Za-z0-9_-]`, lowercased. Empty if there is none.
 pub(crate) fn product_token(user_agent: &str) -> String {
     let trimmed = user_agent.trim_start();
     if trimmed.starts_with('*') {
@@ -288,14 +288,14 @@ fn hex_value(b: u8) -> Option<u8> {
 
 /// Printable bytes that `url::Url` escapes in a path or query. Raw and
 /// escaped forms of these are the same token. `#`, `?` and other reserved
-/// bytes are not listed: they stay distinct from their escapes (2.2.2).
+/// bytes are not listed: they stay distinct from their escapes.
 fn url_escapes(c: u8) -> bool {
     matches!(c, b'"' | b'\'' | b'<' | b'>' | b'^' | b'`' | b'{' | b'}')
 }
 
 /// Tokens of a path or pattern body. Unreserved escapes decode to `Lit`;
 /// other escapes and raw bytes that must be escaped (space, controls,
-/// non-ASCII, `url_escapes`) become `Esc`, so both sides compare the same encoded form (2.2.2).
+/// non-ASCII, `url_escapes`) become `Esc`, so both sides compare the same encoded form.
 /// `*` is a wildcard only when `star_is_wildcard` (patterns).
 fn tokenize(bytes: &[u8], star_is_wildcard: bool) -> Vec<Tok> {
     let mut out = Vec::with_capacity(bytes.len());

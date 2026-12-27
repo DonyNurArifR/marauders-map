@@ -1,4 +1,4 @@
-//! Site classification (PLAN 4.6.2 rule table, first match wins). Owner: rust-extract.
+//! Site classification (rule table first match wins).
 //!
 //! [`classify`] builds a [`Facts`] record from the response and its measured
 //! signals, then [`matched_rule`] walks the table in order. The rule number
@@ -7,7 +7,7 @@
 use crate::challenge::{self, Detection};
 use crate::types::{ResponseParts, Signals, SiteKind};
 
-/// Visible text below this many characters counts as "little text" (4.6.1).
+/// Visible text below this many characters counts as "little text".
 pub(crate) const LITTLE_TEXT: usize = 200;
 
 /// Rule numbers of the 4.6.2 table. `R04b` is row 4b.
@@ -119,7 +119,7 @@ pub(crate) fn facts(parts: &ResponseParts, signals: &Signals) -> Facts {
     }
 }
 
-/// Classifies a response (4.6.2). Call after `measure`.
+/// Classifies a response. Call after `measure`.
 #[must_use]
 pub fn classify(parts: &ResponseParts, signals: &Signals) -> SiteKind {
     kind_for(matched_rule(&facts(parts, signals)))

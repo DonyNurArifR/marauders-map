@@ -1,4 +1,3 @@
-# owner: py-layer
 """Loopback sites for the browser tests, and the skip rule for them.
 
 A browser test skips when Playwright or Chromium is missing. With

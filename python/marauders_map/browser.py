@@ -1,4 +1,4 @@
-"""Headless Chromium rendering for pages that need a browser (PLAN 4.11).
+"""Headless Chromium rendering for pages that need a browser.
 
 Playwright is imported only when a browser is started, so the base install
 works without it.
@@ -63,7 +63,7 @@ INSTALL_HINT = (
     "install it with: pip install 'marauders-map[browser]' && playwright install chromium"
 )
 
-# Fixed cap on the wait after navigation (PLAN 4.11 step 5), and on reading the
+# Fixed cap on the wait after navigation, and on reading the
 # rendered page.
 _WAIT_CAP_SECONDS = 10.0
 _MAX_REQUESTS = 500
@@ -200,7 +200,7 @@ def _response_stop(url: str, status: int, headers: dict[str, str]) -> dict[str, 
     """The host stop of any response, the page's own or a subresource's.
 
     The core's rules, applied to the status and headers: the body is not read.
-    A login wall needs a body, so only 401 counts as one here (D-105).
+    A login wall needs a body, so only 401 counts as one here.
     """
     if status == 401:
         return {"reason": "login_wall"}
@@ -299,7 +299,7 @@ class BrowserSession:
 
     robots.txt is fetched once per origin for the life of the session. Each URL
     gets a new browser context, so no cookie or storage carries over. A session
-    belongs to the process that created it. `close()` ends the browser; a
+    belongs to the process that created it. `close` ends the browser; a
     `with` block does that too.
 
     Raises `BrowserError` when Playwright is not installed or `Config.proxy` is
@@ -818,7 +818,7 @@ def _result(
 
 
 class CrawlFallback:
-    """The Python side of the crawl's browser fallback (PLAN 4.10.4)."""
+    """The Python side of the crawl's browser fallback."""
 
     def __init__(self, config: Config) -> None:
         self.config = config

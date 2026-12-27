@@ -1,5 +1,4 @@
-# owner: py-layer
-"""The browser check behind `marauders doctor` (PLAN 4.11)."""
+"""The browser check behind `marauders doctor`."""
 
 from __future__ import annotations
 

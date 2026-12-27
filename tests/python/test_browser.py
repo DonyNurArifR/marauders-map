@@ -1,5 +1,4 @@
-# owner: py-layer
-"""Browser adapter (PLAN 4.11) and crawl fallback (4.10.4), with real Chromium.
+"""Browser adapter and crawl fallback, with real Chromium.
 
 Every server is on loopback. Tests that are not about the SSRF guard set
 `ssrf="allow"` and `robots="ignore"` and assert the warnings. The guard tests
@@ -114,7 +113,7 @@ def site() -> Iterator[Site]:
         yield handle
 
 
-# --- T4.9 -----------------------------------------------------------------
+# --- -----------------------------------------------------------------
 
 
 def test_spa_shell_rendered_and_extracted(site: Site) -> None:
@@ -728,7 +727,7 @@ def test_browser_session_in_forked_child_raises(site: Site) -> None:
         assert session.render(site.url("/")).plan.kind == "use_http"
 
 
-# --- T4.10 ----------------------------------------------------------------
+# --- ----------------------------------------------------------------
 
 
 def _spa_site(site: Site, leaves: int) -> None:

@@ -1,9 +1,9 @@
-"""The `marauders` command line (PLAN 4.17).
+"""The `marauders` command line.
 
 Needs the `cli` extra, which installs typer. typer is imported only when the
 command runs, so without it `marauders` prints how to install and exits 1.
 
-Exit codes (PLAN 4.17.3): 0 every requested URL gave a usable result; 1 an
+Exit codes: 0 every requested URL gave a usable result; 1 an
 error (network, extraction, schema file, internal) or a `server_error` stop;
 2 a usage error (bad flag, refused `--out`); 3 a site stopped a request with
 no error. When several apply, 2 beats 1, 1 beats 3 and 3 beats 0. Ctrl-C exits
@@ -11,7 +11,7 @@ no error. When several apply, 2 beats 1, 1 beats 3 and 3 beats 0. Ctrl-C exits
 
 Page data is never written raw to the terminal: human output and error text
 drop control and bidi characters, CSV cells are neutralised against formula
-injection (PLAN 4.17.2), and JSON output is always valid JSON.
+injection, and JSON output is always valid JSON.
 """
 
 from __future__ import annotations
@@ -43,8 +43,8 @@ USAGE = 2
 STOPPED = 3
 INTERRUPTED = 130
 
-# Higher rank wins when several results apply (PLAN 4.17.3).
-# Flag limits (PLAN 4.17.1). Values past these are usage errors, not core errors.
+# Higher rank wins when several results apply.
+# Flag limits. Values past these are usage errors, not core errors.
 _MAX_PAGES = 2**31 - 1
 _MAX_DEPTH = 65_535
 _MAX_SECONDS = 3600.0
@@ -57,7 +57,7 @@ _LOG_LEVELS = {
     "info": logging.INFO,
     "debug": logging.DEBUG,
 }
-# Cell starts that spreadsheets read as formulas (PLAN 4.17.2). Tab and CR too.
+# Cell starts that spreadsheets read as formulas. Tab and CR too.
 _CSV_TRIGGERS = ("=", "+", "-", "@", "\t", "\r", "\n")
 _CSV_COLUMNS = (
     "url",
@@ -618,7 +618,7 @@ def _execute(command: Callable[..., int], /, **kwargs: Any) -> None:
         _note(f"error: {exc}")
         code = ERROR
     except BrokenPipeError:
-        # The reader went away (`marauders ... | head`). Nothing to report.
+        # The reader went away (`marauders... | head`). Nothing to report.
         _silence_stdout()
         code = ERROR
     except OSError as exc:
@@ -641,6 +641,24 @@ def _build_app() -> Any:
         pretty_exceptions_enable=False,
         help="Fetch, extract and crawl public web pages politely.",
     )
+
+    def _print_version(value: bool) -> None:
+        # Same output as `marauders version`. Eager, so it runs before any command.
+        if value:
+            _say(__version__)
+            raise typer.Exit(OK)
+
+    @app.callback()
+    def root(
+        version_flag: bool = typer.Option(
+            False,
+            "--version",
+            callback=_print_version,
+            is_eager=True,
+            help="Print the version and exit.",
+        ),
+    ) -> None:
+        """Fetch, extract and crawl public web pages politely."""
 
     @app.command()
     def fetch(

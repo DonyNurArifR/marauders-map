@@ -1,4 +1,4 @@
-//! Conversions between Python values and core types (PLAN 4.16, 4.4.1).
+//! Conversions between Python values and core types.
 //!
 //! Option dicts come from the Python `Config` class. Every value is checked
 //! here, so a bad value is a `ConfigError` and never a panic or an
@@ -46,14 +46,14 @@ pub(crate) fn config_from_options(options: &Bound<'_, PyDict>) -> Result<Config,
     builder.build()
 }
 
-/// Entry cap of the in-memory store (PLAN 4.15). Bytes are capped by
+/// Entry cap of the in-memory store. Bytes are capped by
 /// `cache_max_bytes`.
 const MEMORY_CACHE_ENTRIES: usize = 1_000;
-/// Default `cache_max_bytes` (PLAN 4.4.1).
+/// Default `cache_max_bytes`.
 const DEFAULT_CACHE_MAX_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Process-wide in-memory caches, one per `cache_max_bytes` value. Sharing the
-/// store is what lets a later call hit an earlier call's entries (PLAN 4.15).
+/// store is what lets a later call hit an earlier call's entries.
 /// Entries stay until evicted; each store is capped at its byte limit.
 /// The registry and the process that created it. A forked child must not lock
 /// it: the parent may have held the lock at the moment of the fork.
@@ -83,7 +83,7 @@ fn memory_store(max_bytes: u64) -> Result<Arc<dyn Cache>, Error> {
     })))
 }
 
-#[allow(clippy::too_many_lines)] // one arm per option, in PLAN 4.4.1 order
+#[allow(clippy::too_many_lines)] // one arm per option, in field order
 fn apply(b: ConfigBuilder, name: &str, v: &Bound<'_, PyAny>) -> Result<ConfigBuilder, Error> {
     Ok(match name {
         "connect_timeout" => b.connect_timeout(secs(name, v)?),
@@ -117,7 +117,7 @@ fn apply(b: ConfigBuilder, name: &str, v: &Bound<'_, PyAny>) -> Result<ConfigBui
         }),
         "follow_nofollow" => b.follow_nofollow(flag(name, v)?),
         "sitemaps" => b.sitemaps(flag(name, v)?),
-        // The cache is T4.7. Until it exists, `cache = False` is the only value.
+        // The cache is. Until it exists, `cache = False` is the only value.
         // Read in `config_from_options`, which attaches the shared store.
         "cache" => {
             flag(name, v)?;
@@ -294,7 +294,7 @@ pub(crate) fn plan_dict<'py>(py: Python<'py>, plan: &FetchPlan) -> PyResult<Boun
     Ok(d)
 }
 
-/// `SiteKind` names are `PascalCase` in every output (PLAN 4.16, G73).
+/// `SiteKind` names are `PascalCase` in every output.
 pub(crate) fn site_kind_name(kind: SiteKind) -> &'static str {
     match kind {
         SiteKind::Static => "Static",

@@ -1,4 +1,4 @@
-//! Sitemap tests (PLAN 4.8.2). They run on the fake transport: no network,
+//! Sitemap tests. They run on the fake transport: no network,
 //! no loopback server, no timing assumptions.
 
 use std::io::Write;

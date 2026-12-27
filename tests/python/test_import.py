@@ -1,4 +1,3 @@
-# owner: py-bindings
 import importlib.metadata
 
 from marauders_map import __version__, _native

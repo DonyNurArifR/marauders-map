@@ -1,4 +1,4 @@
-"""Checks behind `marauders doctor` (PLAN 4.11, 4.17.1).
+"""Checks behind `marauders doctor`.
 
 The checks only read the system. They never start a download and never create
 a directory.

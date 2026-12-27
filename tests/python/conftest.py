@@ -1,4 +1,3 @@
-# owner: qa
 """Pytest fixtures for the fetch test server and home-directory isolation."""
 
 from __future__ import annotations
@@ -9,7 +8,7 @@ from collections.abc import Iterator
 import pytest
 from _server_harness import ServerHandle, running_server
 
-# Every environment variable that Path.home(), os.path.expanduser() or the
+# Every environment variable that Path.home, os.path.expanduser or the
 # platform data-directory code reads, on any OS. HOME is POSIX-only and
 # USERPROFILE / HOMEDRIVE / HOMEPATH are what ntpath uses on Windows.
 _HOME_VARS = (

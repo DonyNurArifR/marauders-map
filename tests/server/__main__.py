@@ -1,4 +1,3 @@
-# owner: qa
 """Entry point: `python -m tests.server`.
 
 Prints `LISTEN=127.0.0.1:<port>` and `PORT=<port>` on stdout, then serves

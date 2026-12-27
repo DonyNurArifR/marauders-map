@@ -1,4 +1,4 @@
-//! Bounded HTML parsing (PLAN 4.5 step 8, 4.6.1). Owner: rust-extract.
+//! Bounded HTML parsing.
 //!
 //! Every parse in the crate goes through [`parse_bounded`]. Two layers bound
 //! time and memory:
@@ -225,7 +225,7 @@ fn chunk_end(rest: &str, size: usize) -> usize {
 }
 
 /// Element nodes of a parsed document in document order, skipping the
-/// subtree of every `<template>` (its content is inert, 4.7). Walks every node,
+/// subtree of every `<template>` (its content is inert). Walks every node,
 /// not only elements: template content sits under a `Fragment` node. Iterative.
 pub(crate) fn elements_outside_template(doc: &Html) -> Vec<scraper::ElementRef<'_>> {
     let mut out = Vec::new();

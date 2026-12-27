@@ -4,7 +4,7 @@
 Accepted (2026-12-26).
 
 ## Context
-The library is a Rust core used from Python, and later possibly from other languages (PLAN 1.1, 4.1).
+The library is a Rust core used from Python, and later possibly from other languages.
 
 ## Decision
 - `python/marauders_map`: typed API, errors, CLI, Playwright adapter.

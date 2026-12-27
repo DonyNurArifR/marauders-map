@@ -1,10 +1,10 @@
-//! URL normalization (PLAN 4.8.3).
+//! URL normalization.
 
 use url::Url;
 
 use crate::error::Error;
 
-/// Normalizes a URL string for requests, dedup and cache keys (4.8.3).
+/// Normalizes a URL string for requests, dedup and cache keys.
 ///
 /// # Errors
 /// [`Error::InvalidUrl`] if `input` does not parse as an absolute URL.
@@ -32,7 +32,7 @@ pub fn normalize(input: &str) -> Result<Url, Error> {
         if url.path().is_empty() {
             url.set_path("/");
         }
-        // Step 6: resolve "." and ".." segments (RFC 3986, section 5.2.4).
+        // Step 6: resolve "." and ".." segments.
         let path = url.path().to_owned();
         let resolved = remove_dot_segments(&path);
         if resolved != path {
@@ -121,7 +121,7 @@ fn default_port(scheme: &str) -> Option<u16> {
     }
 }
 
-/// `utm_*`, `fbclid`, `gclid`, `mc_cid`, `mc_eid` (PLAN 4.8.3). The match is
+/// `utm_*`, `fbclid`, `gclid`, `mc_cid`, `mc_eid`. The match is
 /// case-sensitive, as the plan states the names in lowercase.
 fn is_tracking_param(decoded_name: &[u8]) -> bool {
     decoded_name.starts_with(b"utm_")

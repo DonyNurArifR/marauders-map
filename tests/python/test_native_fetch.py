@@ -1,5 +1,4 @@
-# owner: py-bindings
-"""Binding behaviour of the native extension (T2.7): GIL release, error mapping, logging."""
+"""Binding behaviour of the native extension: GIL release, error mapping, logging."""
 
 from __future__ import annotations
 
@@ -92,7 +91,7 @@ def test_log_records_reach_marauders_map_logger(
     server: ServerHandle, caplog: pytest.LogCaptureFixture
 ) -> None:
     caplog.set_level(logging.DEBUG, logger="marauders_map")
-    # robots = ignore logs one warn line per run (4.4.1, 4.18).
+    # robots = ignore logs one warn line per run.
     _native.fetch(f"{server.base}/f/static/", LOCAL)
     ours = [r for r in caplog.records if r.name.startswith("marauders_map")]
     assert any(r.levelno == logging.WARNING and "robots" in r.getMessage() for r in ours)

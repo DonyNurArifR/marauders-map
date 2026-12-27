@@ -1,4 +1,4 @@
-//! Core data model (PLAN 4.2).
+//! Core data model.
 
 use time::OffsetDateTime;
 use url::Url;
@@ -20,7 +20,7 @@ pub struct ResponseParts<'a> {
     pub content_type: Option<&'a str>,
 }
 
-/// Measured once per body (4.6.1). Passed to classify and plan; never recomputed.
+/// Measured once per body. Passed to classify and plan; never recomputed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Signals {
     /// Visible text length in characters, with whitespace runs collapsed.
@@ -140,7 +140,7 @@ pub enum StopReason {
     },
     /// More redirects than `max_redirects` allows.
     RedirectLimit,
-    /// 5xx still present after the retry budget (4.22, rule 4b).
+    /// 5xx still present after the retry budget (rule 4b).
     ServerError {
         /// HTTP status of the last response.
         status: u16,
@@ -169,7 +169,7 @@ impl StopReason {
 /// The outcome of fetching one URL.
 #[derive(Debug, Clone)]
 pub struct FetchResult {
-    /// Normalized request URL (4.8.3).
+    /// Normalized request URL.
     pub url: Url,
     /// After redirects.
     pub final_url: Url,
@@ -218,7 +218,7 @@ pub enum LinkKind {
 /// A link discovered in a page.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Link {
-    /// Normalized (4.8.3).
+    /// Normalized.
     pub url: Url,
     /// How the link was found.
     pub kind: LinkKind,
@@ -251,7 +251,7 @@ pub struct CrawlError {
 /// A named set of fields to extract.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Schema {
-    /// Used to key signatures (4.14).
+    /// Used to key signatures.
     pub name: String,
     /// Fields to extract, in schema order.
     pub fields: Vec<FieldSpec>,
@@ -270,7 +270,7 @@ pub struct FieldSpec {
     pub required: bool,
     /// Value used when the field is absent and not required.
     pub default: Option<serde_json::Value>,
-    /// Fallback anchor (4.14).
+    /// Fallback anchor.
     pub text_anchor: Option<String>,
 }
 
@@ -281,7 +281,7 @@ pub enum Selector {
     Css(String),
     /// An `XPath` expression. Not supported in v1: extraction rejects it with `Error::Config`.
     XPath(String),
-    /// Subset in 4.12.3.
+    /// Subset 4.12.3.
     JsonPath(String),
 }
 
@@ -302,7 +302,7 @@ pub enum FieldType {
     List(Box<FieldType>),
 }
 
-/// Cache key: sha256 hex (4.15).
+/// Cache key: sha256 hex.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey(pub String);
 
@@ -345,7 +345,7 @@ pub trait Cache: Send + Sync {
     fn put(&self, key: &CacheKey, entry: CacheEntry) -> Result<(), CacheError>;
 }
 
-/// Storage for selector fallback signatures (4.14); separate from [`Cache`].
+/// Storage for selector fallback signatures; separate from [`Cache`].
 pub trait SignatureStore: Send + Sync {
     /// Returns the signatures for a schema and host, or `None` if there are none.
     ///

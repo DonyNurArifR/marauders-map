@@ -1,4 +1,4 @@
-"""Public functions and `Config` (PLAN 4.16).
+"""Public functions and `Config`.
 
 Stop outcomes are values: `fetch` returns a `FetchResult` whose plan is a
 `StopPlan`, and `check_request` returns a `StopReason`. Neither raises.
@@ -71,29 +71,28 @@ _FIELDS = (
     "browser_wait_selector",
 )
 
-
 # Fields where `None` means "use the core default". Every other field rejects
 # `None` with a ConfigError.
 _OPTIONAL = frozenset({"user_agent", "accept", "proxy", "browser_wait_selector", "signature_dir"})
 
 # Fields the native layer never sees. The signature store is chosen per
-# `extract` call (PLAN 4.14), so these only shape what `extract` does.
+# `extract` call, so these only shape what `extract` does.
 _PYTHON_ONLY = frozenset({"signatures", "signature_dir"})
 
 
 class Config:
-    """Settings for fetch and check_request (PLAN 4.4.1).
+    """Settings for fetch and check_request.
 
     Durations are float seconds. `None` for `user_agent`, `accept`, `proxy`
     or `browser_wait_selector` means the core default; `None` for any other
     field is a `ConfigError`. Assigning an unknown attribute is a `ConfigError`.
 
-    `signatures=True` turns on the signature store for `extract` (PLAN 4.14):
+    `signatures=True` turns on the signature store for `extract`:
     learned selectors are kept in `signature_dir`, or in the platform data
     directory when that is `None` (see `_default_signature_dir`). `fetch` and
     `check_request` ignore it.
 
-    `cache=True` attaches the process-wide in-memory store (PLAN 4.15). Stores
+    `cache=True` attaches the process-wide in-memory store. Stores
     are shared by `cache_max_bytes`, so calls with the same limit see each other's
     entries. Entries expire after `cache_ttl` (0 disables reads). Only plain
     successful pages are stored; a response that sets cookies, a stop and a skip
@@ -102,7 +101,7 @@ class Config:
     Raises `ConfigError` for an unknown name, a value of the wrong type, a value
     out of range, or a non-finite duration.
 
-    `repr()` shows the proxy without its credentials.
+    `repr` shows the proxy without its credentials.
     """
 
     def __init__(
@@ -240,7 +239,7 @@ def fetch(url: str, config: Config | None = None, *, browser: bool = False) -> F
     to decide what to do with it.
 
     With `browser=True`, a `needs_browser` result is rendered with headless
-    Chromium (PLAN 4.11, needs the `browser` extra) and the rendered page is
+    Chromium (needs the `browser` extra) and the rendered page is
     returned. Every request the page makes passes the SSRF and robots rules,
     within the limits listed in the README.
 
@@ -303,7 +302,7 @@ def check_request(url: str, config: Config | None = None) -> StopReason | None:
 
 
 def _default_signature_dir() -> pathlib.Path:
-    """The platform data directory for signatures (PLAN 15).
+    """The platform data directory for signatures.
 
     macOS: `~/Library/Application Support`; Windows: `%APPDATA%`; elsewhere:
     `$XDG_DATA_HOME` when it is absolute, else `~/.local/share`. This only
@@ -348,7 +347,7 @@ def _body_of(result: FetchResult, function: str) -> str:
     """The body of a result that is complete as text.
 
     Only the `use_http` plan qualifies. A `needs_browser` body is partial, and a
-    stop or skip has no body; each raises `ExtractionError` (PLAN 4.16, G101).
+    stop or skip has no body; each raises `ExtractionError`.
     """
     kind = result.plan.kind
     if result.body is None or kind != "use_http":
@@ -372,7 +371,7 @@ def extract(
     naming the plan kind.
 
     `config` matters only for `signatures`: with it on, learned selectors are
-    read and written in the signature store (PLAN 4.14). With no config, nothing
+    read and written in the signature store. With no config, nothing
     is learned.
 
     Raises `RequiredFieldMissing` when a required field is not found,
@@ -399,7 +398,7 @@ def extract(
 
 
 def main_content(result_or_html: FetchResult | str, *, url: str | None = None) -> str:
-    """Return the main content of a fetch result or raw HTML as plain text (PLAN 4.13).
+    """Return the main content of a fetch result or raw HTML as plain text.
 
     Paragraphs are separated by one blank line. `url` is accepted for symmetry
     with `extract`; the text does not depend on it. Only a `use_http` result is
@@ -427,35 +426,35 @@ _POLL_SECONDS = 0.1
 
 
 class CrawlIterator:
-    """Iterator over the results of a crawl (PLAN 4.10, 4.16).
+    """Iterator over the results of a crawl.
 
     Each item is a `FetchResult` or a `CrawlError`. Stops and skips are
     `FetchResult` values, not errors. The order is completion order and is not
     stable between runs. `summary` is `None` until the iterator is exhausted.
 
     The crawl runs in the background while you iterate. Closing the iterator
-    (`close()`, leaving a `with` block, or garbage collection) cancels it: no new
+    (`close`, leaving a `with` block, or garbage collection) cancels it: no new
     request starts and the in-flight tasks are aborted. A second thread that
-    calls `next()` while another is waiting gets `MaraudersError`.
+    calls `next` while another is waiting gets `MaraudersError`.
 
-    Ctrl-C interrupts a waiting `next()`. Iterators do not survive a fork: after
-    `os.fork()`, `next()` raises `MaraudersError`, and `close()` and `_enqueue`
+    Ctrl-C interrupts a waiting `next`. Iterators do not survive a fork: after
+    `os.fork`, `next` raises `MaraudersError`, and `close` and `_enqueue`
     do not hang.
 
-    Idle protocol (PLAN 4.10.4). When nothing is queued or in flight the crawl
+    Idle protocol. When nothing is queued or in flight the crawl
     waits for you. It ends only when you ask for the next item and nothing was
     enqueued since the last time it waited. So while you hold an item, the crawl
     cannot end; URLs you enqueue for that item are fetched before it does.
 
     `_enqueue` is private. It offers URLs to the running crawl, which applies
     scope, dedup, `max_depth`, `max_pages`, robots and SSRF exactly as for links
-    it found itself (PLAN 4.10.4).
+    it found itself.
 
     With `browser=True`, a `needs_browser` page is rendered while you wait in
-    `next()`, one page at a time, and you get the rendered result instead of
+    `next`, one page at a time, and you get the rendered result instead of
     the placeholder. A render that fails is a `CrawlError` item. The links of a
     rendered page are offered back to the crawl. A missing or broken browser
-    raises `BrowserError` from `next()`.
+    raises `BrowserError` from `next`.
     """
 
     __slots__ = ("__weakref__", "_depth", "_fallback", "_native", "_summarised")
@@ -465,7 +464,7 @@ class CrawlIterator:
         self._fallback = fallback
         if fallback is not None:
             weakref.finalize(self, fallback.close, wait=False)
-        # Depth of the item `__next__` returned last (PLAN 4.10.4). Private: the
+        # Depth of the item `__next__` returned last. Private: the
         # browser fallback enqueues its links at this depth + 1.
         self._depth = 0
         self._summarised = False
@@ -503,7 +502,7 @@ class CrawlIterator:
             # "pending": nothing yet. Returning to Python here lets Ctrl-C run.
 
     def _log_summary(self) -> None:
-        """Emit the summary of a finished crawl as one info line (PLAN 4.18). Once per crawl."""
+        """Emit the summary of a finished crawl as one info line. Once per crawl."""
         if self._summarised:
             return
         self._summarised = True
@@ -541,7 +540,7 @@ class CrawlIterator:
         return None if self._fallback is None else self._fallback.session
 
     def close(self) -> None:
-        """Cancel the crawl. Later calls to `next()` end the iteration."""
+        """Cancel the crawl. Later calls to `next` end the iteration."""
         self._native.close()
         if self._fallback is not None:
             self._fallback.close()
@@ -586,7 +585,7 @@ def crawl(
     """Start a crawl from `seeds` and return an iterator over its results.
 
     Seeds are depth 0 and set the scope origin (the first seed). The crawl starts
-    when `crawl()` is called: its first requests begin at once. Finished results
+    when `crawl` is called: its first requests begin at once. Finished results
     wait in a short buffer until you iterate, so a slow consumer slows the crawl
     down rather than losing results. It follows links within `config.follow_scope`,
     `max_depth` and `max_pages`. Each URL goes through the same robots, SSRF and

@@ -1,4 +1,4 @@
-//! Checks that the Python test server (PLAN 9.5) starts from `cargo test` and
+//! Checks that the Python test server starts from `cargo test` and
 //! serves the fixtures. The helper is `tests/rust/server.rs`.
 
 #[path = "../../../tests/rust/server.rs"]

@@ -1,4 +1,4 @@
-//! C ABI for marauders-core .
+//! C ABI for marauders-core.
 //!
 //! Every function returns an `int` status (`MM_OK` is 0) or, for the free
 //! functions, nothing. Results come back through out-parameters. Input strings

@@ -1,4 +1,4 @@
-//! Crawl loop tests (PLAN 4.10, 4.21). Fake resolver and transport only; no
+//! Crawl loop tests. Fake resolver and transport only; no
 //! network. Hosts are unique per test because the per-host registry is
 //! process-wide.
 
@@ -1065,7 +1065,7 @@ fn stalled_consumer_ends_crawl_at_time_limit() {
 #[test]
 fn sitemap_drops_reach_the_summary() {
     // One sitemap URL is out of scope: it is dropped before the frontier and must
-    // still be counted in the summary (PLAN 4.8.2).
+    // still be counted in the summary.
     let fake = Arc::new(FakeTransport::default());
     page(&fake, "https://sm-drop.test/", &[]);
     fake.reply(
@@ -1087,7 +1087,7 @@ fn sitemap_drops_reach_the_summary() {
 #[test]
 fn enqueue_after_first_item_is_fetched_before_end() {
     // The loop has no work left after the seed, so it goes idle. An enqueue made
-    // while the consumer holds the seed must still be fetched (PLAN 4.10.4).
+    // while the consumer holds the seed must still be fetched.
     let fake = Arc::new(FakeTransport::default());
     page(&fake, "https://enqueue.test/", &[]);
     page(&fake, "https://enqueue.test/late", &[]);
@@ -1191,7 +1191,7 @@ fn enqueue_respects_max_pages_and_skips_bad_input() {
 #[test]
 fn enqueue_strips_credentials_so_variants_are_one_page() {
     // `user:pw@` variants of one page are one page: they are deduplicated and
-    // the request never carries the credentials (PLAN 4.10.1).
+    // the request never carries the credentials.
     let fake = Arc::new(FakeTransport::default());
     page(&fake, "https://enqueue-cred.test/", &[]);
     page(&fake, "https://enqueue-cred.test/a", &[]);

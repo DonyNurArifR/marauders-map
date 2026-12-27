@@ -1,4 +1,4 @@
-//! Type coercion (PLAN 4.12.2). Owner: rust-extract.
+//! Type coercion.
 //!
 //! Every function bounds its input before it scans it: non-`str` text longer
 //! than [`MAX_VALUE_BYTES`] is refused. Error messages echo at most 64
@@ -144,8 +144,8 @@ fn int(raw: &str) -> Result<i64, String> {
 /// `None` when the separators do not form a valid number.
 ///
 /// - A lone `.` or `,` is a thousands separator only when it leaves exactly
-///   three digits after it and one to three before it (`1,234`, `1.234`).
-///   Otherwise it is the decimal point (`4.5`, `1,5`, `.5`).
+///   three digits after it and one to three before it.
+///   Otherwise it is the decimal point.
 /// - Repeated single separators must be valid thousands groups.
 /// - With both separators, the rightmost is the decimal point and the other
 ///   must form valid thousands groups on its own.

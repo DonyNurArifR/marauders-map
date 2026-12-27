@@ -1,4 +1,4 @@
-"""Listing and clearing the signature store from Python (PLAN 4.14, 4.17.1).
+"""Listing and clearing the signature store from Python.
 
 The Rust store (`signatures.rs`) writes one JSON file per (schema, host), named
 by the SHA-256 of the length-prefixed schema name and host. The CLI reads that

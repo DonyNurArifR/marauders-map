@@ -1,4 +1,4 @@
-//! Cache tests (PLAN 4.15, 4.5 steps 2 and 10). Temp dirs only; no network.
+//! Cache tests (steps 2 10). Temp dirs only; no network.
 //! Fetch-level tests inject a fake resolver and transport.
 
 use std::sync::Arc;

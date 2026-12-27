@@ -1,4 +1,4 @@
-//! Main content extraction (PLAN 4.13). Owner: rust-extract.
+//! Main content extraction.
 //!
 //! Steps: drop the excluded subtrees, prefer an `article` or `main` with
 //! enough text, otherwise take the best-scoring `div`, `section` or `td`, and
@@ -10,19 +10,19 @@ use scraper::{ElementRef, Html};
 use crate::error::Error;
 use crate::extract::budget::Budget;
 
-/// Non-whitespace characters a candidate needs (4.13 steps 2 and 4).
+/// Non-whitespace characters a candidate needs (steps 2 4).
 pub(crate) const MIN_CONTENT_CHARS: usize = 300;
 
-/// Elements removed with their whole subtree (4.13 step 1). `hidden` and
+/// Elements removed with their whole subtree. `hidden` and
 /// `aria-hidden="true"` are checked separately.
 const DROPPED_TAGS: &[&str] = &[
     "script", "style", "noscript", "template", "nav", "header", "footer", "aside", "form",
 ];
 
-/// Elements that may hold the main content before scoring (4.13 step 2).
+/// Elements that may hold the main content before scoring.
 const LANDMARK_TAGS: &[&str] = &["article", "main"];
 
-/// Elements scored by link density (4.13 step 3).
+/// Elements scored by link density.
 const SCORED_TAGS: &[&str] = &["div", "section", "td"];
 
 /// Block-level elements that start and end a paragraph in the output.
@@ -68,7 +68,7 @@ pub(crate) fn is_dropped(el: ElementRef<'_>) -> bool {
         || value.attr("aria-hidden") == Some("true")
 }
 
-/// Main content of a parsed page as plain text (4.13).
+/// Main content of a parsed page as plain text.
 pub(crate) fn main_content(doc: &Html, budget: &Budget) -> Result<String, Error> {
     let entries = measure(doc, budget)?;
     let root = match choose(&entries) {
@@ -350,7 +350,7 @@ mod tests {
 
     /// Words for a text of about `n` non-whitespace characters.
     fn filler(tag: &str, n: usize) -> String {
-        // Each word has `tag.len() + 1` non-whitespace characters.
+        // Each word has `tag.len + 1` non-whitespace characters.
         let words = n / (tag.len() + 1) + 1;
         format!("{tag}w ").repeat(words)
     }

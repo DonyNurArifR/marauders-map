@@ -1,4 +1,4 @@
-//! Crawl frontier (PLAN 4.10.1): URLs waiting to be fetched, kept per host.
+//! Crawl frontier: URLs waiting to be fetched, kept per host.
 //! Dedup, scope and limits apply on enqueue. Memory is bounded by `max_pages`,
 //! whatever the pages contain: only enqueued URLs enter the seen set and the
 //! queues. The loop picks, round-robin, the first host whose next URL is ready,

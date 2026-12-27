@@ -1,4 +1,4 @@
-# Embedded-JSON schema for the nextjs_pages fixture (PLAN 4.12.3, T3.7 fix round 1).
+# Embedded-JSON schema for the nextjs_pages fixture.
 # Every field is a JSON path into the __NEXT_DATA__ payload.
 name: product
 fields:

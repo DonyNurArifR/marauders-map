@@ -1,4 +1,4 @@
-//! File-backed signature store (PLAN 4.14). Owner: rust-crawl; written for T3.5 by rust-extract.
+//! File-backed signature store.
 //!
 //! One JSON file per (schema, host) under the configured directory. The file
 //! name is the SHA-256 of the length-prefixed schema name and host, so no
@@ -26,7 +26,7 @@ use crate::types::{CacheError, Signature, SignatureStore, Signatures};
 /// Largest signature file read or written, in bytes.
 pub const MAX_FILE_BYTES: u64 = 256 * 1024;
 
-/// Longest learned text anchor, in characters (4.14).
+/// Longest learned text anchor, in characters.
 const MAX_ANCHOR_CHARS: usize = 40;
 
 const FORMAT_VERSION: u32 = 1;
@@ -176,7 +176,7 @@ fn digest_hex(schema: &str, host: &str) -> String {
     out
 }
 
-/// Entries are bounded like the values learned from a page (4.14).
+/// Entries are bounded like the values learned from a page.
 fn within_bounds(entry: &Entry) -> bool {
     let anchor_ok = entry
         .text_anchor

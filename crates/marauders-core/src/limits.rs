@@ -1,8 +1,8 @@
-//! Per-host limits (PLAN 4.21): in-flight requests and request spacing.
+//! Per-host limits: in-flight requests and request spacing.
 //!
 //! One process-wide registry keyed by scheme, host and port, in memory only
-//! (G70). `fetch` and `crawl` share it, so repeated fetches to one host are
-//! spaced like crawl requests. Crawl-delay (4.8.1) raises the spacing through
+//!. `fetch` and `crawl` share it, so repeated fetches to one host are
+//! spaced like crawl requests. Crawl-delay raises the spacing through
 //! the caller's `delay` argument; it never lowers it.
 //!
 //! The spacing is kept between request starts as the server sees them. A
@@ -84,8 +84,8 @@ pub(crate) struct HostSlot {
 }
 
 /// Waits for a free slot for `url`'s host, with at most `concurrency`
-/// requests in flight (4.21). The limit is the value of the caller's config.
-/// Retries of one URL keep this slot (4.22). The wait counts against
+/// requests in flight. The limit is the value of the caller's config.
+/// Retries of one URL keep this slot. The wait counts against
 /// `deadline`, except while a request ahead has no response head yet.
 ///
 /// # Errors
@@ -144,7 +144,7 @@ pub(crate) fn next_start(url: &Url) -> Option<Instant> {
     state.next_start
 }
 
-/// Pushes the host's next start to at least `until` (Retry-After, 4.22). Every
+/// Pushes the host's next start to at least `until` (Retry-After). Every
 /// later request to the host, queued or new, starts no earlier than that.
 pub(crate) fn defer(url: &Url, until: Instant) {
     if let Ok(key) = key(url) {
@@ -227,7 +227,7 @@ impl HostSlot {
     /// Waits until this host's spacing allows the next request start. The
     /// caller sends at once and drops the returned [`Sending`] when the
     /// response head arrives. A zero `delay` does not space, but still honours
-    /// a Retry-After deferral (4.22). Time spent behind a request that has no
+    /// a Retry-After deferral. Time spent behind a request that has no
     /// response head yet does not count against `deadline`; spacing and
     /// deferral do (I3).
     ///

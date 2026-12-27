@@ -1,4 +1,4 @@
-# Shared extraction schema for the synthetic framework fixtures (PLAN 9.3, T3.7).
+# Shared extraction schema for the synthetic framework fixtures.
 # Every field is a CSS selector, so one schema reads each fixture's rendered markup.
 name: product
 fields:

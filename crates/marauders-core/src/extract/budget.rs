@@ -1,4 +1,4 @@
-//! Time budget of one extraction (PLAN 4.12.1). Owner: rust-extract.
+//! Time budget of one extraction.
 //!
 //! One [`Budget`] is made per `extract` call and shared by every field, so the
 //! number of fields does not multiply the time a page can take. Matching and

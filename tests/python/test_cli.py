@@ -1,5 +1,4 @@
-# owner: py-layer
-"""The `marauders` command line (PLAN 4.17, T5.1). Run in-process through `cli.main`."""
+"""The `marauders` command line. Run in-process through `cli.main`."""
 
 from __future__ import annotations
 
@@ -37,7 +36,7 @@ def server() -> Iterator[ServerHandle]:
 
 @pytest.fixture
 def local_config(monkeypatch: pytest.MonkeyPatch) -> None:
-    """`crawl`, `extract` and `main` take no SSRF or robots flags (PLAN 4.17.1).
+    """`crawl`, `extract` and `main` take no SSRF or robots flags.
 
     These tests point the server at loopback, so the CLI's Config is built
     with `ssrf="allow"` and `robots="ignore"`. Flags on `fetch` do the same.
@@ -229,6 +228,21 @@ def test_missing_typer_prints_install_hint(
 
 def test_version_prints_package_version(capsys: pytest.CaptureFixture[str]) -> None:
     code, out, _ = run(["version"], capsys)
+    assert code == 0
+    assert out.strip() == __version__
+
+
+def test_version_flag_matches_version_command(capsys: pytest.CaptureFixture[str]) -> None:
+    code_cmd, out_cmd, _ = run(["version"], capsys)
+    code_flag, out_flag, err_flag = run(["--version"], capsys)
+    assert code_flag == 0 == code_cmd
+    assert out_flag == out_cmd == f"{__version__}\n"
+    assert err_flag == ""
+
+
+def test_version_flag_is_eager(capsys: pytest.CaptureFixture[str]) -> None:
+    # The flag prints and exits before the command after it runs.
+    code, out, _ = run(["--version", "doctor"], capsys)
     assert code == 0
     assert out.strip() == __version__
 

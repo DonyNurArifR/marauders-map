@@ -1,4 +1,4 @@
-//! Public suffix list (PLAN 4.10.3, cookie guard). The Mozilla list is
+//! Public suffix list (cookie guard). The Mozilla list is
 //! vendored at `data/public_suffix_list.dat` and parsed once with the
 //! `publicsuffix` crate. The full list is used, private section included, so
 //! names such as `github.io` count as public suffixes.
@@ -8,7 +8,7 @@ use std::sync::OnceLock;
 
 use publicsuffix::{List, Psl};
 
-/// The vendored list (MPL-2.0 data; see `data/NOTICE.txt`).
+/// The vendored list (MPL- data see `data/NOTICE.txt`).
 const LIST_DATA: &[u8] = include_bytes!("../data/public_suffix_list.dat");
 
 static LIST: OnceLock<Option<List>> = OnceLock::new();

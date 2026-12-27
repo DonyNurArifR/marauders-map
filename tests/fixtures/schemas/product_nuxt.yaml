@@ -1,4 +1,4 @@
-# Embedded-JSON schema for the nuxt fixture (PLAN 4.12.3, T3.7 fix round 1).
+# Embedded-JSON schema for the nuxt fixture.
 # Every field is a JSON path into the window.__NUXT__ payload.
 name: product
 fields:

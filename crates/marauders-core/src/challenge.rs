@@ -1,4 +1,4 @@
-//! Challenge and CAPTCHA signals (PLAN 4.7). Owner: rust-extract.
+//! Challenge and CAPTCHA signals.
 //!
 //! [`detect`] checks, in this order, and the first match gives the result:
 //! 1. a challenge header from [`CHALLENGE_HEADERS`];
@@ -16,13 +16,13 @@ use crate::types::{ResponseParts, Signals};
 /// Result of [`detect`]. Signal and provider names come from the tables below.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Detection {
-    /// Header or interstitial match (4.7 items 1 and 2; rule 1).
+    /// Header or interstitial match (items 1 2 rule 1).
     Challenge { signal: &'static str },
-    /// CAPTCHA marker match (4.7 item 3; rule 2).
+    /// CAPTCHA marker match (item 3 rule 2).
     Captcha { provider: &'static str },
 }
 
-/// One row of the challenge header table (4.7 item 1).
+/// One row of the challenge header table (item 1).
 ///
 /// `name` is the lowercase header name. `value` is compared to the header
 /// value after trimming, ASCII case-insensitively, and must match exactly.
@@ -35,7 +35,7 @@ pub(crate) struct HeaderRule {
     pub source: &'static str,
 }
 
-/// Challenge header table (4.7 item 1). Each row was checked against the
+/// Challenge header table (item 1). Each row was checked against the
 /// vendor document named in `source`, and each has one fixture.
 pub(crate) const CHALLENGE_HEADERS: &[HeaderRule] = &[
     HeaderRule {
@@ -58,10 +58,10 @@ pub(crate) const CHALLENGE_HEADERS: &[HeaderRule] = &[
     },
 ];
 
-/// Signal name for the interstitial check (4.7 item 2).
+/// Signal name for the interstitial check (item 2).
 pub(crate) const INTERSTITIAL_SIGNAL: &str = "challenge-interstitial";
 
-/// Challenge wording for the interstitial check (4.7 item 2). Lowercase; the
+/// Challenge wording for the interstitial check (item 2). Lowercase; the
 /// body is lowercased before the match. Only phrases that a challenge page
 /// uses are listed. Ordinary words such as "access denied" are left out,
 /// because they appear on normal 403 pages.
@@ -75,7 +75,7 @@ pub(crate) const INTERSTITIAL_WORDING: &[&str] = &[
     "please complete the security check",
 ];
 
-/// CAPTCHA script and iframe hosts (4.7 item 3). Each row is
+/// CAPTCHA script and iframe hosts (item 3). Each row is
 /// (host, required path prefix, provider). A host matches itself and its
 /// subdomains. A row with a path prefix matches only URLs under that path,
 /// so an unrelated script on the same domain does not match.
@@ -88,7 +88,7 @@ pub(crate) const CAPTCHA_SCRIPT_HOSTS: &[(&str, Option<&str>, &str)] = &[
     ("geetest.com", None, "geetest"),
 ];
 
-/// CAPTCHA element class names (4.7 item 3), matched as whole class tokens.
+/// CAPTCHA element class names (item 3), matched as whole class tokens.
 pub(crate) const CAPTCHA_CLASSES: &[(&str, &str)] = &[
     ("g-recaptcha", "recaptcha"),
     ("h-captcha", "hcaptcha"),
@@ -514,7 +514,7 @@ mod tests {
 
     #[test]
     fn recaptcha_on_contact_form_stops_by_spec() {
-        // Spec consequence (4.7 item 3): a normal page with a reCAPTCHA
+        // Spec consequence (item 3): a normal page with a reCAPTCHA
         // widget on its form matches and stops. This documents the rule.
         let u = url();
         let body = "<article><p>Contact us.</p>\

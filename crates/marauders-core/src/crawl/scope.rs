@@ -1,4 +1,4 @@
-//! Crawl scope (PLAN 4.10.3). Decides whether a candidate URL may be followed
+//! Crawl scope. Decides whether a candidate URL may be followed
 //! from a crawl that started at an origin.
 
 use url::Url;

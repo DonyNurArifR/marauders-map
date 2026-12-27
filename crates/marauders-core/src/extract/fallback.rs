@@ -1,9 +1,9 @@
-//! Adaptive selector fallback and learned signatures (PLAN 4.14). Owner: rust-extract.
+//! Adaptive selector fallback and learned signatures.
 //!
 //! When a `Css` field matches nothing, two strategies run in order: the text
 //! anchor (a label such as `Price:` whose next visible element sibling holds
 //! the value) and the saved attribute signature (`data-testid="price"` and the
-//! like). A `JsonPath` field never uses this (G63). Every primary match and
+//! like). A `JsonPath` field never uses this. Every primary match and
 //! every fallback hit teaches a [`Signature`] for the field. The signatures of
 //! one schema and host are saved at the end of a successful extraction.
 
@@ -19,7 +19,7 @@ use crate::extract::main_content::{is_dropped, visible_elements};
 use crate::extract::selectors;
 use crate::types::{FieldSpec, FieldType, Selector, Signature, SignatureStore, Signatures};
 
-/// Attributes that identify an element when learning, first present wins (4.14).
+/// Attributes that identify an element when learning, first present wins.
 pub(crate) const LEARN_ATTRS: [&str; 6] = [
     "data-testid",
     "data-test",
@@ -32,7 +32,7 @@ pub(crate) const LEARN_ATTRS: [&str; 6] = [
 /// Longest page-derived attribute value kept in a signature, in bytes.
 pub(crate) const MAX_SIGNATURE_VALUE: usize = 256;
 
-/// Longest learned text anchor, in characters (4.14: 1 to 40).
+/// Longest learned text anchor, in characters.
 pub(crate) const MAX_ANCHOR_CHARS: usize = 40;
 
 /// How a signature was learned. An anchor hit never replaces the saved
@@ -57,7 +57,7 @@ pub(crate) struct Learning<'a> {
 
 impl<'a> Learning<'a> {
     /// Loads the signatures for `schema` and the host of `url`. A store that
-    /// cannot be read is a warning, learning starts empty and nothing is saved (G62).
+    /// cannot be read is a warning, learning starts empty and nothing is saved.
     pub(crate) fn open(store: Option<&'a dyn SignatureStore>, schema: &str, url: &Url) -> Self {
         let host = url.host_str().unwrap_or_default().to_owned();
         let mut may_save = true;
@@ -130,7 +130,7 @@ impl<'a> Learning<'a> {
     /// Saves the signatures if this extraction changed them. The file is read
     /// again first and the fields this run changed are written over it, so
     /// fields written by others meanwhile survive. A failed read or write is a
-    /// warning, never an error (G62).
+    /// warning, never an error.
     pub(crate) fn finish(self) {
         let Some(store) = self.store else {
             return;

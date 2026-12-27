@@ -1,4 +1,4 @@
-//! Configuration (PLAN 4.4).
+//! Configuration.
 
 use std::fmt;
 use std::sync::Arc;
@@ -9,11 +9,11 @@ use url::Url;
 use crate::error::Error;
 use crate::types::{Cache, SignatureStore};
 
-/// Default `Accept` header (4.4.1).
+/// Default `Accept` header.
 pub const DEFAULT_ACCEPT: &str =
     "text/html,application/xhtml+xml;q=0.9,application/json;q=0.8,*/*;q=0.1";
 
-/// Whether `robots.txt` is consulted (4.4.1).
+/// Whether `robots.txt` is consulted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RobotsMode {
     #[default]
@@ -23,7 +23,7 @@ pub enum RobotsMode {
     Ignore,
 }
 
-/// Whether the SSRF guard blocks private and internal addresses (4.4.1).
+/// Whether the SSRF guard blocks private and internal addresses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SsrfMode {
     #[default]
@@ -33,7 +33,7 @@ pub enum SsrfMode {
     Allow,
 }
 
-/// Which links a crawl may follow (4.4.1).
+/// Which links a crawl may follow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Scope {
     #[default]
@@ -68,7 +68,7 @@ pub struct Config {
     pub user_agent: String,
     /// `Accept` header value. Printable ASCII. Default is [`DEFAULT_ACCEPT`].
     pub accept: String,
-    /// Only `http`, `https` or `socks5` schemes (4.4.4).
+    /// Only `http`, `https` or `socks5` schemes.
     pub proxy: Option<Url>,
     /// Whether `robots.txt` is consulted. Default [`RobotsMode::Respect`].
     pub robots: RobotsMode,
@@ -92,14 +92,14 @@ pub struct Config {
     /// Whether a crawl reads sitemaps. Default `false`. Read by crawls.
     pub sitemaps: bool,
     /// Response cache. `None` means no cache. Default `None`. Read by the fetch
-    /// path (PLAN 4.15). The Python `cache=True` option sets it to the shared
+    /// path. The Python `cache=True` option sets it to the shared
     /// in-memory store.
     pub cache: Option<Arc<dyn Cache>>,
     /// How long a cached response stays fresh. Default 1 h. `0` disables reads.
     pub cache_ttl: Duration,
     /// Size limit for the response cache, in bytes. Default 256 MiB.
     pub cache_max_bytes: u64,
-    /// Store for selector fallback signatures (4.14). `None` means no store.
+    /// Store for selector fallback signatures. `None` means no store.
     /// Default `None`. The fetch path does not read it.
     pub signatures: Option<Arc<dyn SignatureStore>>,
     /// Extra attempts after a transient failure (a network error or a retryable
@@ -217,7 +217,7 @@ impl Config {
         ConfigBuilder::default()
     }
 
-    /// Warnings that apply to every result of a run (4.4.1). Empty for the
+    /// Warnings that apply to every result of a run. Empty for the
     /// default policy.
     #[must_use]
     pub fn policy_warnings(&self) -> Vec<String> {
