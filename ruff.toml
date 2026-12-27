@@ -1,7 +1,14 @@
-# Ruff settings for python/, tests/, examples/ and scripts/.
+# Ruff settings for python/, tests/, examples/, scripts/ and benches/.
 line-length = 100
 target-version = "py310"
-include = ["python/**/*.py", "tests/**/*.py", "examples/**/*.py", "scripts/**/*.py", "*.py"]
+include = [
+    "python/**/*.py",
+    "tests/**/*.py",
+    "examples/**/*.py",
+    "scripts/**/*.py",
+    "benches/**/*.py",
+    "*.py",
+]
 
 [lint]
 select = ["E", "F", "I", "B", "UP", "S", "N", "SIM", "RUF"]
@@ -9,3 +16,5 @@ select = ["E", "F", "I", "B", "UP", "S", "N", "SIM", "RUF"]
 [lint.per-file-ignores]
 # `assert` is the test failure mechanism.
 "tests/**/*.py" = ["S101"]
+# The benchmark checks use `assert` to stop on a mismatch.
+"benches/**/*.py" = ["S101"]
