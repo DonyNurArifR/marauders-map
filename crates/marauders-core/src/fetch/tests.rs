@@ -13,10 +13,10 @@ use std::time::{Duration, Instant};
 use url::Url;
 
 use super::{Pause, TokioPause, fetch, fetch_with, retry_after_delay};
-use crate::guard::check_request;
 use crate::config::{Config, ConfigBuilder, RobotsMode, SsrfMode};
 use crate::crawl::HostGate;
 use crate::error::Error;
+use crate::guard::check_request;
 use crate::guard::pinning::{BoxFuture, Transport};
 use crate::guard::{PROXY_PINNING_WARNING, RunGuard};
 use crate::resolver::Resolver;
@@ -1821,9 +1821,16 @@ fn a_page_fetched_with_a_cookie_is_not_cached() {
     let base = session_site();
     let cfg = cached_cfg();
     let first = crawl_all(&format!("{base}/login"), &cfg);
-    assert!(first.iter().any(|r| r.body.as_deref().unwrap().contains("signed in")));
+    assert!(
+        first
+            .iter()
+            .any(|r| r.body.as_deref().unwrap().contains("signed in"))
+    );
     let second = fetch(&Url::parse(&format!("{base}/acct")).unwrap(), &cfg).unwrap();
-    assert!(!second.from_cache, "a session's page was served to another run");
+    assert!(
+        !second.from_cache,
+        "a session's page was served to another run"
+    );
     assert!(!second.body.unwrap().contains("signed in"));
 }
 

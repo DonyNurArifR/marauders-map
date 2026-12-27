@@ -395,7 +395,11 @@ fn text_of(
     // SAFETY: `res` is a live result handle; `&raw mut out` is a valid out-pointer.
     assert_eq!(unsafe { read(res, &raw mut out) }, MM_OK);
     // SAFETY: a non-null answer is NUL-terminated and owned by `res`.
-    (!out.is_null()).then(|| unsafe { CStr::from_ptr(out) }.to_string_lossy().into_owned())
+    (!out.is_null()).then(|| {
+        unsafe { CStr::from_ptr(out) }
+            .to_string_lossy()
+            .into_owned()
+    })
 }
 
 fn retry_after_of(res: *const MmResult) -> i64 {
@@ -422,8 +426,11 @@ fn warnings_of(res: *const MmResult) -> Vec<String> {
             );
             assert_eq!(out.is_null(), index == count);
             // SAFETY: a non-null answer is NUL-terminated and owned by `res`.
-            (!out.is_null())
-                .then(|| unsafe { CStr::from_ptr(out) }.to_string_lossy().into_owned())
+            (!out.is_null()).then(|| {
+                unsafe { CStr::from_ptr(out) }
+                    .to_string_lossy()
+                    .into_owned()
+            })
         })
         .collect()
 }
@@ -525,7 +532,9 @@ fn extract_url(url: &str) -> (c_int, String) {
         // SAFETY: `ex` is live; `&raw mut json` is a valid out-pointer.
         assert_eq!(unsafe { mm_extracted_json(ex, &raw mut json) }, MM_OK);
         // SAFETY: `json` is owned by `ex` and copied before `ex` is freed.
-        text = unsafe { CStr::from_ptr(json) }.to_string_lossy().into_owned();
+        text = unsafe { CStr::from_ptr(json) }
+            .to_string_lossy()
+            .into_owned();
     }
     // SAFETY: `ex` is NULL or freed exactly once.
     unsafe { mm_extracted_free(ex) };
@@ -536,7 +545,10 @@ fn extract_url(url: &str) -> (c_int, String) {
 fn extract_json_strips_userinfo() {
     let (rc, json) = extract_url("http://user:s3cret@h.test/p");
     assert_eq!(rc, MM_OK, "{}", last_error());
-    assert!(!json.contains("s3cret") && !json.contains("user@"), "{json}");
+    assert!(
+        !json.contains("s3cret") && !json.contains("user@"),
+        "{json}"
+    );
     assert!(json.contains("http://h.test/z"), "{json}");
 }
 

@@ -100,7 +100,8 @@ fn extracted_json(extracted: &Extracted) -> String {
     let source = match extracted.source {
         ExtractSource::EmbeddedJson => "embedded_json",
         ExtractSource::Selector => "selector",
-        ExtractSource::MainContent => "main_content",
+        // `MainContent`, and a source these bindings do not know yet.
+        _ => "main_content",
     };
     serde_json::json!({
         "url": extracted.url.as_str(),

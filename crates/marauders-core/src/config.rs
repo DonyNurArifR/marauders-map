@@ -14,6 +14,7 @@ pub const DEFAULT_ACCEPT: &str =
     "text/html,application/xhtml+xml;q=0.9,application/json;q=0.8,*/*;q=0.1";
 
 /// Whether `robots.txt` is consulted.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RobotsMode {
     #[default]
@@ -24,6 +25,7 @@ pub enum RobotsMode {
 }
 
 /// Whether the SSRF guard blocks private and internal addresses.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SsrfMode {
     #[default]
@@ -34,6 +36,7 @@ pub enum SsrfMode {
 }
 
 /// Which links a crawl may follow.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Scope {
     #[default]

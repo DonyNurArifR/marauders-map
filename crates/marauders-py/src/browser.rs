@@ -97,12 +97,11 @@ impl NativeGuard {
 
 fn deferred(left: Duration) -> Decision {
     let secs = left.as_secs() + u64::from(left.subsec_nanos() > 0);
-    Decision {
-        stop: Some(StopReason::RateLimited {
-            retry_after_secs: Some(secs),
-        }),
-        ..Decision::default()
-    }
+    let mut decision = Decision::default();
+    decision.stop = Some(StopReason::RateLimited {
+        retry_after_secs: Some(secs),
+    });
+    decision
 }
 
 fn parse(url: &Bound<'_, PyAny>) -> Result<Url, Error> {

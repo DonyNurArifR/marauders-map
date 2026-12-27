@@ -135,7 +135,8 @@ fn source_name(source: ExtractSource) -> &'static str {
     match source {
         ExtractSource::EmbeddedJson => "EmbeddedJson",
         ExtractSource::Selector => "Selector",
-        ExtractSource::MainContent => "MainContent",
+        // `MainContent`, and a source these bindings do not know yet.
+        _ => "MainContent",
     }
 }
 

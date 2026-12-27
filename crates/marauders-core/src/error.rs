@@ -2,6 +2,7 @@
 
 /// Failures of core operations. Stop outcomes are not errors; they are
 /// [`crate::FetchPlan::StopAndReport`] on an `Ok` result.
+#[non_exhaustive]
 #[derive(thiserror::Error, Debug)]
 pub enum Error {
     #[error("invalid config: {0}")]

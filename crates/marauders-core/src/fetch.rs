@@ -368,8 +368,8 @@ async fn fetch_mode(
         elapsed_ms = tracing::field::Empty,
     );
     let cookied = AtomicBool::new(false);
-    let run = fetch_inner(guard, pause, url, &deadline, mode, gate, &cookied)
-        .instrument(span.clone());
+    let run =
+        fetch_inner(guard, pause, url, &deadline, mode, gate, &cookied).instrument(span.clone());
     let result = deadline.bound(run).await.and_then(|found| found);
     let result = result.map(|mut fetched: Fetched| {
         fetched.cookied = cookied.load(Ordering::Relaxed);
@@ -396,6 +396,7 @@ async fn fetch_mode(
     result
 }
 
+#[expect(clippy::too_many_lines, reason = "one loop over a redirect chain")]
 async fn fetch_inner(
     guard: &RunGuard,
     pause: &dyn Pause,
@@ -849,7 +850,11 @@ fn from_entry(url: &Url, entry: CacheEntry, warnings: Vec<String>) -> Option<Fet
 /// Stops, skips and errors are never stored.
 fn cacheable(fetched: &Fetched) -> Option<CacheEntry> {
     let result = &fetched.result;
-    if fetched.stop_hop.is_some() || fetched.cookied || result.from_cache || result.url != result.final_url {
+    if fetched.stop_hop.is_some()
+        || fetched.cookied
+        || result.from_cache
+        || result.url != result.final_url
+    {
         return None;
     }
     if !(200..300).contains(&result.status) || !matches!(result.plan, FetchPlan::UseHttp) {
@@ -1135,7 +1140,11 @@ async fn check_with_retries(
     let allowed = 1 + u32::from(cfg.retries);
     let mut attempt: u32 = 1;
     loop {
-        match guard.check_in_turn(url, deadline).await.map(|found| found.0) {
+        match guard
+            .check_in_turn(url, deadline)
+            .await
+            .map(|found| found.0)
+        {
             Err(e @ Error::Network(_)) if attempt < allowed => {
                 let delay = backoff(cfg.retry_backoff, attempt);
                 if !deadline.allows_sleep(delay, cfg.connect_timeout) {

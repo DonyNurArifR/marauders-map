@@ -239,7 +239,6 @@ pub(crate) fn stop_dict<'py>(py: Python<'py>, stop: &StopReason) -> PyResult<Bou
         StopReason::RateLimited { retry_after_secs } => {
             ("rate_limited", None, None, None, *retry_after_secs, None)
         }
-        StopReason::Forbidden => ("forbidden", None, None, None, None, None),
         StopReason::RobotsDisallowed => ("robots_disallowed", None, None, None, None, None),
         StopReason::SsrfBlocked { address } => (
             "ssrf_blocked",
@@ -253,6 +252,9 @@ pub(crate) fn stop_dict<'py>(py: Python<'py>, stop: &StopReason) -> PyResult<Bou
         StopReason::ServerError { status } => {
             ("server_error", Some(*status), None, None, None, None)
         }
+        // `Forbidden`, and a variant these bindings do not know yet, which is
+        // still a refusal.
+        _ => ("forbidden", None, None, None, None, None),
     };
     d.set_item("reason", reason)?;
     d.set_item("status", status)?;
@@ -273,15 +275,13 @@ pub(crate) fn plan_dict<'py>(py: Python<'py>, plan: &FetchPlan) -> PyResult<Boun
         }
         FetchPlan::Skip { reason } => {
             d.set_item("kind", "skip")?;
-            match reason {
-                SkipReason::UnsupportedContent { media_type } => {
-                    d.set_item("reason", "unsupported_content")?;
-                    d.set_item("media_type", media_type)?;
-                }
-                SkipReason::EmptyBody => {
-                    d.set_item("reason", "empty_body")?;
-                    d.set_item("media_type", None::<&str>)?;
-                }
+            // Else `EmptyBody`, or a variant these bindings do not know yet.
+            if let SkipReason::UnsupportedContent { media_type } = reason {
+                d.set_item("reason", "unsupported_content")?;
+                d.set_item("media_type", media_type)?;
+            } else {
+                d.set_item("reason", "empty_body")?;
+                d.set_item("media_type", None::<&str>)?;
             }
         }
         FetchPlan::StopAndReport { reason } => {
@@ -289,6 +289,12 @@ pub(crate) fn plan_dict<'py>(py: Python<'py>, plan: &FetchPlan) -> PyResult<Boun
                 d.set_item(key, value)?;
             }
             d.set_item("kind", "stop")?;
+        }
+        // A plan these bindings do not know yet has no usable body.
+        _ => {
+            d.set_item("kind", "skip")?;
+            d.set_item("reason", "empty_body")?;
+            d.set_item("media_type", None::<&str>)?;
         }
     }
     Ok(d)
@@ -307,7 +313,7 @@ pub(crate) fn site_kind_name(kind: SiteKind) -> &'static str {
         SiteKind::Captcha => "Captcha",
         SiteKind::LoginRequired => "LoginRequired",
         SiteKind::UnsupportedContent => "UnsupportedContent",
-        SiteKind::Unknown => "Unknown",
+        _ => "Unknown",
     }
 }
 

@@ -16,11 +16,11 @@ use quick_xml::events::{BytesRef, Event};
 use url::Url;
 
 use crate::config::Scope;
-use crate::crawl::{HostGate, is_host_stop};
 use crate::crawl::links::MAX_URL_LEN;
 use crate::crawl::scope::in_scope;
+use crate::crawl::{HostGate, is_host_stop};
 use crate::error::Error;
-use crate::fetch::{Fetched, Pause, TokioPause, fetch_raw_with};
+use crate::fetch::{Fetched, Pause, fetch_raw_with};
 use crate::guard::RunGuard;
 use crate::normalize::normalize;
 use crate::types::{FetchPlan, StopReason};
@@ -53,19 +53,10 @@ pub struct SitemapReport {
     pub stops: Vec<StopReason>,
 }
 
-/// Reads the sitemaps at `seeds` and the children of any index among them
-///. `origin` is the crawl's start URL; `scope` applies to every
-/// URL read, including child sitemaps.
-pub async fn read_sitemaps(
-    guard: &RunGuard,
-    origin: &Url,
-    seeds: &[Url],
-    scope: Scope,
-) -> SitemapReport {
-    read_with(guard, &TokioPause, origin, seeds, scope).await
-}
-
-/// [`read_sitemaps`] with an injected pause (tests).
+/// Reads the sitemaps at `seeds` and the children of any index among them.
+/// `origin` is the crawl's start URL; `scope` applies to every URL read,
+/// including child sitemaps.
+#[cfg(test)]
 pub(crate) async fn read_with(
     guard: &RunGuard,
     pause: &dyn Pause,
@@ -76,7 +67,7 @@ pub(crate) async fn read_with(
     read_gated(guard, pause, origin, seeds, scope, &HostGate::default()).await
 }
 
-/// [`read_with`] with the run's gate: hosts stopped while reading sitemaps are
+/// The read, with the run's gate: hosts stopped while reading sitemaps are
 /// recorded there, and the crawl sees them (fix round 1, item 5).
 pub(crate) async fn read_gated(
     guard: &RunGuard,

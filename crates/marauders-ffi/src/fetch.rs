@@ -2,9 +2,7 @@
 
 use std::ffi::{CStr, CString, c_char, c_int};
 
-use marauders_core::{
-    FetchPlan, FetchResult, SiteKind, StopReason, fetch, normalize::normalize,
-};
+use marauders_core::{FetchPlan, FetchResult, SiteKind, StopReason, fetch, normalize::normalize};
 
 use crate::config::{MmConfig, config_ref};
 use crate::error::{Failure, MM_ERR_NUL_IN_DATA, c_str, free_handle, run, to_c_string};
@@ -41,7 +39,8 @@ impl MmResult {
             FetchPlan::UseHttp => c"use_http",
             FetchPlan::NeedsBrowser { .. } => c"needs_browser",
             FetchPlan::Skip { .. } => c"skip",
-            FetchPlan::StopAndReport { .. } => c"stop",
+            // `StopAndReport`, and a plan these bindings do not know yet.
+            _ => c"stop",
         };
         let (stop_reason, retry_after_secs) = match &result.plan {
             FetchPlan::StopAndReport { reason } => (
@@ -84,7 +83,7 @@ fn kind_name(kind: SiteKind) -> &'static str {
         SiteKind::Captcha => "captcha",
         SiteKind::LoginRequired => "login_required",
         SiteKind::UnsupportedContent => "unsupported_content",
-        SiteKind::Unknown => "unknown",
+        _ => "unknown",
     }
 }
 
@@ -100,6 +99,7 @@ fn stop_name(reason: &StopReason) -> &'static CStr {
         StopReason::SsrfBlocked { .. } => c"ssrf_blocked",
         StopReason::RedirectLimit => c"redirect_limit",
         StopReason::ServerError { .. } => c"server_error",
+        _ => c"unknown",
     }
 }
 
@@ -205,11 +205,7 @@ pub unsafe extern "C" fn mm_result_kind(res: *const MmResult, out: *mut *const c
 ///
 /// # Safety
 /// `res` is a live result handle; `out` is NULL or valid writable storage.
-unsafe fn answer<T>(
-    res: *const MmResult,
-    out: *mut T,
-    read: impl FnOnce(&MmResult) -> T,
-) -> c_int {
+unsafe fn answer<T>(res: *const MmResult, out: *mut T, read: impl FnOnce(&MmResult) -> T) -> c_int {
     run(|| {
         let res = result_ref(res)?;
         if out.is_null() {

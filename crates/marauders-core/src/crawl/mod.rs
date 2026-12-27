@@ -4,8 +4,8 @@
 
 mod frontier;
 pub mod links;
-pub mod scope;
-pub mod sitemap;
+mod scope;
+mod sitemap;
 
 #[cfg(test)]
 mod tests;
@@ -57,6 +57,7 @@ pub type CrawlItem = Result<FetchResult, CrawlError>;
 /// Counts for a finished crawl. Every item the stream yields is
 /// counted once: `pages_ok + pages_stopped + pages_skipped +
 /// pages_needs_browser + errors` equals the number of items.
+#[non_exhaustive]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CrawlSummary {
     /// Pages fetched with a body (plan `UseHttp`), from the network or the cache.
@@ -331,6 +332,7 @@ pub struct CrawlStream {
 }
 
 /// What a bounded wait on the stream produced.
+#[non_exhaustive]
 #[derive(Debug)]
 pub enum Poll {
     /// The next item and its depth (boxed: it is much larger than the other variants).

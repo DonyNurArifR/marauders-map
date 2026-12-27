@@ -33,6 +33,7 @@ pub struct GetRequest {
     /// Whole-request timeout, covering headers and body.
     pub timeout: Duration,
     /// Body bytes read at most; more is dropped and `truncated` is set.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub max_body_bytes: u64,
 }
 
@@ -51,6 +52,7 @@ pub struct RawResponse {
 
 impl RawResponse {
     /// First header value with this name, compared case-insensitively.
+    #[cfg(test)]
     #[must_use]
     pub fn header(&self, name: &str) -> Option<&str> {
         header_of(&self.headers, name)

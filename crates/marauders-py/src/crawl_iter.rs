@@ -148,16 +148,17 @@ impl NativeCrawl {
         });
         self.polling.store(false, Ordering::SeqCst);
         match polled.map_err(|e| errors::to_py(py, &e))? {
-            Poll::Pending => Ok(("pending", None)),
             Poll::Ended => Ok(("ended", None)),
             Poll::Item(item, depth) => {
                 let (state, dict) = match *item {
                     Ok(result) => ("item", convert::fetch_result_dict(py, &result)?),
-                    Err(CrawlError { url, error }) => ("error", error_dict(py, &url, &error)?),
+                    Err(CrawlError { url, error, .. }) => ("error", error_dict(py, &url, &error)?),
                 };
                 dict.set_item("depth", depth)?;
                 Ok((state, Some(dict)))
             }
+            // `Pending`, and an answer these bindings do not know yet: ask again.
+            _ => Ok(("pending", None)),
         }
     }
 
@@ -198,7 +199,8 @@ impl NativeCrawl {
     ) -> PyResult<()> {
         self.check_owner(py)?;
         let url = normalize(url).map_err(|e| errors::to_py(py, &e))?;
-        let reason = host_stop(reason, status, retry_after_secs).map_err(|e| errors::to_py(py, &e))?;
+        let reason =
+            host_stop(reason, status, retry_after_secs).map_err(|e| errors::to_py(py, &e))?;
         py.detach(|| {
             if let Some(stream) = lock(&self.inner).as_ref() {
                 stream.stop_host(&url, reason);

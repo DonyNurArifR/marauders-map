@@ -5,10 +5,10 @@
 //! host, consults robots, and writes the pin for the host.
 
 mod cookies;
-pub mod pinning;
-pub mod rfc9309;
-pub mod robots;
-pub mod ssrf;
+pub(crate) mod pinning;
+mod rfc9309;
+mod robots;
+mod ssrf;
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -26,15 +26,14 @@ use crate::resolver::{Resolver, SystemResolver};
 use crate::runtime;
 use crate::types::StopReason;
 
-pub use pinning::{
-    BodySource, BoxFuture, GetRequest, Head, RawResponse, ReqwestTransport, Transport,
-};
+use pinning::{ReqwestTransport, Transport};
 
 /// Warning on every result when an HTTP or HTTPS proxy is set and the guard is
 /// on: the proxy connects, so the address cannot be pinned.
 pub const PROXY_PINNING_WARNING: &str = "ssrf pinning unavailable with proxy";
 
 /// Result of guarding one URL. Warnings come with the decision, not as errors.
+#[non_exhaustive]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Decision {
     /// `Some` when the request must not be sent.
@@ -139,7 +138,11 @@ impl RunGuard {
     /// A guard with injected resolver and transport. Tests use this to avoid
     /// the network.
     #[must_use]
-    pub fn new(cfg: Config, resolver: Arc<dyn Resolver>, transport: Arc<dyn Transport>) -> Self {
+    pub(crate) fn new(
+        cfg: Config,
+        resolver: Arc<dyn Resolver>,
+        transport: Arc<dyn Transport>,
+    ) -> Self {
         Self {
             cfg,
             resolver,

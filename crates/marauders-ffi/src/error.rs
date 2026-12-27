@@ -73,7 +73,8 @@ impl From<Error> for Failure {
             Error::Extraction(_) => MM_ERR_EXTRACTION,
             Error::RequiredMissing(_) => MM_ERR_REQUIRED_MISSING,
             Error::Cache(_) => MM_ERR_CACHE,
-            Error::Internal(_) => MM_ERR_INTERNAL,
+            // `Internal`, and an error these bindings do not know yet.
+            _ => MM_ERR_INTERNAL,
         };
         let message = match &err {
             // A per-field message echoes the page value that failed to coerce,

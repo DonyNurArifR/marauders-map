@@ -427,6 +427,10 @@ that thread. A handle is used by one thread at a time.
 
 ## Versioning
 
+The Rust result types and enums are `#[non_exhaustive]`, so new fields and
+variants do not break callers. `guard`, `runtime` and the per-host turn functions
+are hidden from the docs: they serve the bindings and are not part of the API.
+
 The Python package and the `marauders-core` crate share one version, from the
 workspace `Cargo.toml`. Before 1.0, breaking changes come with a minor version
 bump. There is no changelog yet, and nothing is published to PyPI or crates.io. Schema files have no version field in this release.

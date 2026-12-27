@@ -1443,7 +1443,10 @@ fn sitemap_warnings_and_stops_reach_the_summary() {
     );
     assert_eq!(summary.sitemap_stops, [StopReason::RobotsDisallowed]);
     assert!(
-        summary.sitemap_warnings.iter().any(|w| w.contains("sitemap")),
+        summary
+            .sitemap_warnings
+            .iter()
+            .any(|w| w.contains("sitemap")),
         "{:?}",
         summary.sitemap_warnings
     );

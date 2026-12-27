@@ -32,7 +32,8 @@ pub(crate) fn class_and_message(err: &Error) -> (&'static str, String) {
         | Error::BodyTooLarge(_) => ("FetchError", err.to_string()),
         Error::Extraction(_) => ("ExtractionError", err.to_string()),
         Error::RequiredMissing(_) => ("RequiredFieldMissing", err.to_string()),
-        Error::Cache(_) | Error::Internal(_) => ("MaraudersError", err.to_string()),
+        // `Cache`, `Internal`, and errors these bindings do not know yet.
+        _ => ("MaraudersError", err.to_string()),
     }
 }
 

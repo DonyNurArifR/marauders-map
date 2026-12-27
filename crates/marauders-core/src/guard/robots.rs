@@ -116,7 +116,11 @@ enum Fetched {
     Refused(IpAddr),
     Unavailable(String),
     /// A 429 or 503 with `Retry-After`, and the URL that sent it.
-    RetryAfter { status: u16, url: Url, wait: Duration },
+    RetryAfter {
+        status: u16,
+        url: Url,
+        wait: Duration,
+    },
 }
 
 impl RunGuard {

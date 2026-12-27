@@ -113,9 +113,9 @@ pub(crate) async fn acquire(
                     entry: Arc::clone(&entry),
                 });
             }
-            let spacing = state
-                .next_start
-                .map_or(Duration::ZERO, |next| next.saturating_duration_since(Instant::now()));
+            let spacing = state.next_start.map_or(Duration::ZERO, |next| {
+                next.saturating_duration_since(Instant::now())
+            });
             (state.unanswered > 0, spacing)
         };
         // A slot holder waiting out the spacing is a spacing wait for those
@@ -228,14 +228,6 @@ pub(crate) fn ready(url: &Url, now: Instant) -> bool {
             && state.next_start.is_none_or(|next| next <= now)
             && state.deferred_until.is_none_or(|until| until <= now)
     })
-}
-
-/// The earliest start reserved for `url`'s host, if any.
-#[cfg(test)]
-pub(crate) fn next_start(url: &Url) -> Option<Instant> {
-    let entry = peek(url)?;
-    let state = lock(&entry.state);
-    state.next_start
 }
 
 /// When `url`'s host may be asked again, if a `Retry-After` still holds it.
@@ -708,9 +700,8 @@ mod unanswered_tests {
                 let next = async {
                     let other = acquire(&url, concurrency, &deadline).await?;
                     match other.space(delay, &deadline).await {
-                        Ok(_) => Ok(()),
                         Err(super::Wait::Failed(e)) => Err(e),
-                        Err(super::Wait::Deferred(_)) => Ok(()),
+                        Ok(_) | Err(super::Wait::Deferred(_)) => Ok(()),
                     }
                 };
                 let ended = tokio::time::timeout(Duration::from_secs(5), next).await;
