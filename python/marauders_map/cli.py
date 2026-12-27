@@ -58,7 +58,7 @@ _LOG_LEVELS = {
     "debug": logging.DEBUG,
 }
 # Cell starts that spreadsheets read as formulas (PLAN 4.17.2). Tab and CR too.
-_CSV_TRIGGERS = ("=", "+", "-", "@", "\t", "\r")
+_CSV_TRIGGERS = ("=", "+", "-", "@", "\t", "\r", "\n")
 _CSV_COLUMNS = (
     "url",
     "final_url",
@@ -149,7 +149,7 @@ def csv_cell(value: object) -> str:
         text = json_line(value)
     else:
         text = str(value)
-    if text[:1] in _CSV_TRIGGERS or text.lstrip(" ")[:1] in _CSV_TRIGGERS:
+    if text[:1] in _CSV_TRIGGERS or text.lstrip(" \n")[:1] in _CSV_TRIGGERS:
         text = "'" + text
     return terminal_text(text, keep_whitespace=True)
 
@@ -758,6 +758,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         _note(_INSTALL)
         return ERROR
     _stdio_for_terminal()
+    code = OK
     try:
         with _log_to_stderr():
             app(
@@ -767,12 +768,29 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
     except SystemExit as exc:
         if exc.code is None:
-            return OK
-        if isinstance(exc.code, int):
-            return exc.code
-        _note(str(exc.code))
+            code = OK
+        elif isinstance(exc.code, int):
+            code = exc.code
+        else:
+            _note(str(exc.code))
+            code = ERROR
+    return _flush_stdout(code)
+
+
+def _flush_stdout(code: int) -> int:
+    """Flush buffered output inside the guarded path, so a closed pipe is seen here.
+
+    Buffered text would otherwise be written at interpreter exit, where the
+    error is printed as "Exception ignored" and the exit code is 120.
+    """
+    try:
+        sys.stdout.flush()
+    except BrokenPipeError:
+        _silence_stdout()
         return ERROR
-    return OK
+    except (AttributeError, OSError, ValueError):
+        pass
+    return code
 
 
 if __name__ == "__main__":

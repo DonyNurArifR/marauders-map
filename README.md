@@ -156,7 +156,7 @@ Run `marauders COMMAND --help` for every option.
 
 - `fetch --no-robots` and `fetch --ssrf-allow` turn a check off for that run and print a warning on every run. `crawl`, `extract` and `main` have no such flags.
 - `--json` prints one JSON object. `crawl --jsonl` prints one line per result or error, and the last line is the summary. `crawl --json` prints one object with `items` and `summary`.
-- `--csv` prints a header row and one row per result (`crawl`) or one row (`extract`). Nested values are JSON text in their cell. A cell that starts with `=`, `+`, `-`, `@`, a tab or a carriage return gets a leading `'`, so a spreadsheet does not run it as a formula.
+- `--csv` prints a header row and one row per result (`crawl`) or one row (`extract`). Nested values are JSON text in their cell. A cell that starts with `=`, `+`, `-`, `@`, a tab, a carriage return or a line feed (ignoring leading spaces and line feeds) gets a leading `'`, so a spreadsheet does not run it as a formula.
 - Human-readable output escapes control characters from the page, so a page cannot write terminal escape sequences.
 - `--out FILE` never overwrites a file: the command exits 2 when the file exists. `--force` replaces it. The file is published only when the run finishes; an error or Ctrl-C leaves no partial file.
 - Exit codes: 0, every requested URL gave a usable result; 1, an error (network, extraction, schema file or internal) or a `server_error` stop; 2, a usage error (bad flag or a refused `--out`); 3, a site stopped a request (challenge, CAPTCHA, login, forbidden, rate limit, robots, SSRF block or redirect limit) and nothing failed. When several apply, 2 wins over 1, 1 over 3 and 3 over 0. Ctrl-C exits 130.

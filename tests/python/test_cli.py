@@ -7,6 +7,7 @@ import csv
 import io
 import json
 import math
+import os
 import pathlib
 import socket
 import sys
@@ -662,3 +663,32 @@ def test_csv_keeps_real_whitespace_and_escapes_other_controls() -> None:
     assert cli.csv_cell("\tx").startswith("'\t")
     assert cli.csv_cell("\rx").startswith("'\r")
     assert cli.csv_cell("=1+1").startswith("'=")
+
+
+def test_csv_formula_after_leading_newline_is_neutralised() -> None:
+    assert cli.csv_cell("\n=1+1").startswith("'\n")
+    assert cli.csv_cell(" \n=1").startswith("'")
+    assert cli.csv_cell(" \n=1").endswith("=1")
+    assert cli.csv_cell("\n").startswith("'")
+    assert cli.csv_cell("plain\n=1") == "plain\n=1"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="uses a POSIX shell pipe")
+def test_closed_pipe_exits_quietly(tmp_path: pathlib.Path) -> None:
+    import subprocess
+
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "HOME": str(tmp_path),
+        "XDG_DATA_HOME": str(tmp_path / "xdg"),
+    }
+    proc = subprocess.run(  # noqa: S603
+        ["/bin/sh", "-c", f'"{sys.executable}" -m marauders_map.cli signatures list | true'],
+        capture_output=True,
+        env=env,
+        cwd=str(tmp_path),
+        check=False,
+    )
+    assert b"Exception ignored" not in proc.stderr
+    assert b"Traceback" not in proc.stderr
+    assert proc.returncode != 120
