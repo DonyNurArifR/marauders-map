@@ -165,5 +165,8 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
-      - name: Python tests (coverage report only; threshold at milestone review)
-        run: python -m pytest -q -rs --cov=marauders_map --cov-report=term
+      # The threshold is for Linux: elsewhere the browser tests are skipped.
+      - name: Python tests with coverage
+        run: >-
+          python -m pytest -q -rs --cov=marauders_map --cov-report=term
+          --cov-fail-under=${{ startsWith(matrix.os, 'ubuntu') && '90' || '0' }}

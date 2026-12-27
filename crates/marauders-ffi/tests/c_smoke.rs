@@ -75,6 +75,11 @@ fn build_library(profile: &Path) {
     let mut cmd = Command::new(env!("CARGO"));
     cmd.args(["build", "--locked", "-p", "marauders-ffi", "--lib"])
         .current_dir(repo_root());
+    // The same target directory too: under `cargo llvm-cov` it is not `target/`,
+    // and the C program links against what is next to this test binary.
+    if let Some(target) = profile.parent() {
+        cmd.arg("--target-dir").arg(target);
+    }
     if profile.ends_with("release") {
         cmd.arg("--release");
     }

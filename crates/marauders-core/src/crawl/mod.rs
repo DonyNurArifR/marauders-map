@@ -22,13 +22,14 @@ use url::Url;
 
 use frontier::{Frontier, host_key};
 
-use crate::config::Config;
+use crate::config::{Config, Scope};
 use crate::crawl::links::{MAX_URL_LEN, extract_links};
 use crate::crawl::scope::in_scope;
 use crate::crawl::sitemap::read_gated;
 use crate::error::Error;
 use crate::fetch::{Pause, TokioPause, fetch_gated, log_run_warnings};
 use crate::guard::RunGuard;
+use crate::guard::pinning::host_key as host_key_of;
 use crate::limits;
 use crate::normalize::normalize;
 use crate::runtime;
@@ -142,19 +143,21 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 impl HostGate {
     /// The stop reason recorded for `host`, if any.
     pub(crate) fn get(&self, host: &str) -> Option<StopReason> {
-        lock(&self.stopped).get(host).cloned()
+        lock(&self.stopped).get(&host_key_of(host)).cloned()
     }
 
     /// Records a stop for `host`. The first reason stays.
     pub(crate) fn insert(&self, host: &str, reason: StopReason) {
-        lock(&self.stopped).entry(host.to_owned()).or_insert(reason);
+        lock(&self.stopped)
+            .entry(host_key_of(host))
+            .or_insert(reason);
     }
 
     /// Notes that a crawl request for `url` was dispatched and has not yet
     /// reached its spacing point.
     fn queue(&self, url: &Url) {
         if let Some(host) = url.host_str() {
-            lock(&self.unstarted).push((host.to_owned(), url.as_str().to_owned()));
+            lock(&self.unstarted).push((host_key_of(host), url.as_str().to_owned()));
         }
     }
 
@@ -166,7 +169,8 @@ impl HostGate {
 
     /// `true` while a dispatched request for `host` has not reached its spacing.
     fn has_unstarted(&self, host: &str) -> bool {
-        lock(&self.unstarted).iter().any(|(h, _)| h == host)
+        let host = host_key_of(host);
+        lock(&self.unstarted).iter().any(|(h, _)| *h == host)
     }
 }
 
@@ -191,8 +195,9 @@ pub struct CrawlStream {
     pending: Arc<AtomicUsize>,
     handle: Option<JoinHandle<CrawlSummary>>,
     summary: Option<CrawlSummary>,
-    /// The first seed, used to name the URL of an error item.
+    /// The first seed: the scope origin, and the URL named by an error item.
     anchor: Option<Url>,
+    scope: Scope,
     /// `enqueue` was called since the loop last went idle.
     dirty: bool,
     done: bool,
@@ -260,6 +265,15 @@ impl CrawlStream {
     #[must_use]
     pub fn host_stop(&self, url: &Url) -> Option<StopReason> {
         self.gate.get(url.host_str()?)
+    }
+
+    /// `true` if `url` is within `follow_scope` of the crawl's origin. The
+    /// links of a page whose final URL is not are never queued (4.10.3).
+    #[must_use]
+    pub fn in_scope(&self, url: &Url) -> bool {
+        self.anchor
+            .as_ref()
+            .is_some_and(|origin| in_scope(origin, url, self.scope))
     }
 
     /// Offers URLs to the running crawl (PLAN 4.10.4). Each URL is parsed with
@@ -470,6 +484,7 @@ pub(crate) fn crawl_with(
     let pending = Arc::new(AtomicUsize::new(0));
     let anchor = seeds.first().cloned();
     let stops = Arc::clone(&gate);
+    let scope = guard.cfg.follow_scope;
     let shared = Shared { guard, pause, gate };
     let ports = Ports {
         tx,
@@ -485,6 +500,7 @@ pub(crate) fn crawl_with(
         handle: Some(handle),
         summary: None,
         anchor,
+        scope,
         dirty: false,
         done: false,
         owner: std::process::id(),

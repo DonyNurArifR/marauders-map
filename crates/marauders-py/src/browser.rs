@@ -11,7 +11,10 @@ use marauders_core::crawl::links::extract_links as core_extract_links;
 use marauders_core::guard::{Decision, RunGuard};
 use marauders_core::normalize::normalize;
 use marauders_core::runtime;
-use marauders_core::{Config, Error, HostTurn, LinkKind, wait_for_turn};
+use marauders_core::{
+    Config, Error, HostTurn, LinkKind, ResponseParts, check_dom_nodes as core_check_dom_nodes,
+    measure, wait_for_turn,
+};
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict};
 use std::net::IpAddr;
@@ -182,9 +185,40 @@ fn extract_links(
         .collect())
 }
 
+/// The host of `url` as the core keys it, for the adapter's stopped hosts.
+#[pyfunction]
+fn host_name(py: Python<'_>, url: &Bound<'_, PyAny>) -> PyResult<String> {
+    let url = parse(url).map_err(|e| errors::to_py(py, &e))?;
+    Ok(marauders_core::host_name(&url).unwrap_or_default())
+}
+
+/// The core's `max_dom_nodes` refusal, for a page the browser rendered.
+#[pyfunction]
+fn check_dom_nodes(
+    py: Python<'_>,
+    html: &str,
+    url: &Bound<'_, PyAny>,
+    max_dom_nodes: u32,
+) -> PyResult<()> {
+    let url = parse(url).map_err(|e| errors::to_py(py, &e))?;
+    py.detach(|| {
+        let signals = measure(&ResponseParts {
+            url: &url,
+            status: 200,
+            headers: &[],
+            body_text: html,
+            content_type: Some("text/html"),
+        });
+        core_check_dom_nodes(&signals, max_dom_nodes)
+    })
+    .map_err(|e| errors::to_py(py, &e))
+}
+
 /// Adds the browser classes and functions to the extension module.
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<NativeGuard>()?;
     m.add_class::<NativeTurn>()?;
+    m.add_function(wrap_pyfunction!(host_name, m)?)?;
+    m.add_function(wrap_pyfunction!(check_dom_nodes, m)?)?;
     m.add_function(wrap_pyfunction!(extract_links, m)?)
 }

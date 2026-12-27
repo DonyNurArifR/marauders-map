@@ -158,7 +158,8 @@ def _sandboxed() -> bool:
 
 
 def _host_of(url: str) -> str:
-    return (urlsplit(url).hostname or "").rstrip(".")
+    """The core's host key, so both sides agree on what one host is."""
+    return _native.host_name(url)
 
 
 class _HostStops:
@@ -173,11 +174,19 @@ class _HostStops:
         #: host -> (URL that answered, stop dict)
         self._hosts: dict[str, tuple[str, dict[str, Any]]] = {}
         self.gate: Callable[[str], dict[str, Any] | None] | None = None
+        #: Told of each stop as it is seen: in a crawl, the core's `stop_host`.
+        self.sink: Callable[[str, str], None] | None = None
 
     def add(self, url: str, stop: dict[str, Any]) -> None:
-        if stop["reason"] in _HOST_STOPS:
-            with self._lock:
-                self._hosts.setdefault(_host_of(url), (url, stop))
+        if stop["reason"] not in _HOST_STOPS:
+            return
+        host = _host_of(url)
+        with self._lock:
+            new = host not in self._hosts
+            self._hosts.setdefault(host, (url, stop))
+        if new and self.sink is not None:
+            # The origin alone: a path cannot make the core refuse the report.
+            self.sink(origin_of(url) + "/", str(stop["reason"]))
 
     def get(self, url: str) -> dict[str, Any] | None:
         with self._lock:
@@ -186,22 +195,25 @@ class _HostStops:
             return known[1]
         return None if self.gate is None else self.gate(url)
 
-    def all(self) -> list[tuple[str, dict[str, Any]]]:
-        with self._lock:
-            return list(self._hosts.values())
 
+def _response_stop(url: str, status: int, headers: dict[str, str]) -> dict[str, Any] | None:
+    """The host stop of any response, the page's own or a subresource's.
 
-def _refusal_stop(status: int, headers: dict[str, str]) -> dict[str, Any] | None:
-    """The host stop of any response, the page's own or a subresource's."""
+    The core's rules, applied to the status and headers: the body is not read.
+    A login wall needs a body, so only 401 counts as one here (D-105).
+    """
     if status == 401:
         return {"reason": "login_wall"}
-    if status == 403:
-        return {"reason": "forbidden"}
-    retry_after = headers.get("retry-after")
-    if status == 429 or (status == 503 and retry_after is not None):
-        seconds = int(retry_after) if retry_after and retry_after.isdecimal() else None
-        return {"reason": "rate_limited", "retry_after_secs": seconds}
-    return None
+    plan = plan_from_native(_native.plan(url, status, list(headers.items()), "", True))
+    if not isinstance(plan, StopPlan) or plan.reason == "login_wall":
+        return None
+    return {
+        "reason": plan.reason,
+        "status": plan.status,
+        "signal": plan.signal,
+        "provider": plan.provider,
+        "retry_after_secs": plan.retry_after_secs,
+    }
 
 
 def _import_playwright() -> Any:
@@ -223,7 +235,7 @@ class _Job:
 class _Render:
     """What happens during the render of one URL."""
 
-    def __init__(self, guard: Any, stops: _HostStops) -> None:
+    def __init__(self, guard: Any, stops: _HostStops, max_redirects: int) -> None:
         self.guard = guard
         self.stops = stops
         self.main_frame = ""
@@ -236,6 +248,9 @@ class _Render:
         #: URL, status and headers of the last main-frame document.
         self.document: tuple[str, int, dict[str, str]] | None = None
         self.requests = 0
+        #: Redirect hops and further navigations of the page (`max_redirects`).
+        self.redirects = -1
+        self.max_redirects = max_redirects
         self.blocked = 0
         self.warnings: list[str] = []
 
@@ -253,6 +268,13 @@ class _Render:
             return False
         if urlsplit(url).scheme not in ("http", "https") or request["method"] not in _METHODS:
             return False
+        if navigation:
+            # Every main-frame document request after the first is one hop: an
+            # HTTP redirect, or a navigation the page started.
+            self.redirects += 1
+            if self.redirects > self.max_redirects:
+                self.stop = {"reason": "redirect_limit"}
+                return False
         if (known := self.stops.get(url)) is not None:
             if navigation:
                 self.stop = known
@@ -503,8 +525,13 @@ class _Worker:
         try:
             url = str(event["request"]["url"])
             lowered = {str(h["name"]).lower(): str(h["value"]) for h in headers}
-            ours = self.proxy is not None and url in self.proxy.refused
-            stop = None if ours else _refusal_stop(status, lowered)
+            # A status the proxy made up says nothing about the site.
+            ours = self.proxy is not None and (
+                url in self.proxy.refused or url in self.proxy.failed
+            )
+            # 0 is no response; 407 is the proxy asking for credentials.
+            skip = ours or status in (0, 407)
+            stop = None if skip else _response_stop(url, status, lowered)
             if stop is not None:
                 self.stops.add(url, stop)
                 if self.current is not None:
@@ -545,7 +572,7 @@ class _Worker:
             send("Fetch.failRequest", failed)
 
     def render(self, url: str, publish: Callable[[FilterProxy], None]) -> FetchResult:
-        render = _Render(self.guard, self.stops)
+        render = _Render(self.guard, self.stops, self.config.max_redirects)
         if (known := self.stops.get(url)) is not None:  # before robots.txt is asked
             return self.stopped(url, url, 0, {}, known, render)
         first = self.guard.check(url)  # step 1
@@ -665,6 +692,7 @@ class _Worker:
         if len(html.encode("utf-8", "replace")) > self.config.max_body_bytes:
             raise FetchError("rendered body too large")
         html = html.encode("utf-8", "replace").decode("utf-8")
+        _native.check_dom_nodes(html, final_url, self.config.max_dom_nodes)
 
         pairs = list(headers.items())  # step 8
         plan = plan_from_native(_native.plan(final_url, status, pairs, html, True))
@@ -708,24 +736,14 @@ class _Worker:
                 return
             headers = {str(k).lower(): str(v) for k, v in response.headers.items()}
             render.document = (str(response.url), status, headers)
-            if self.proxy is not None and str(response.url) in self.proxy.refused:
+            answer = str(response.url)
+            if self.proxy is not None and (
+                answer in self.proxy.refused or answer in self.proxy.failed
+            ):
                 return  # the proxy's answer, not the site's
-            early = plan_from_native(
-                _native.plan(str(response.url), status, list(headers.items()), "", True)
-            )
+            stop = _response_stop(answer, status, headers)
         except Exception:  # an unreadable response is judged after the wait
             return
-        stop: dict[str, Any] | None = None
-        if status == 401:
-            stop = {"reason": "login_wall"}
-        elif isinstance(early, StopPlan) and early.reason != "login_wall":
-            stop = {
-                "reason": early.reason,
-                "status": early.status,
-                "signal": early.signal,
-                "provider": early.provider,
-                "retry_after_secs": early.retry_after_secs,
-            }
         if stop is not None and render.stop is None:
             render.stop = stop
             render.halted = True
@@ -749,6 +767,7 @@ class _Worker:
             "challenge": "Challenge",
             "captcha": "Captcha",
             "login_wall": "LoginRequired",
+            "redirect_limit": "Unknown",  # as the core's fetch reports it
         }
         kind = kinds.get(plan.reason, "Blocked")
         return _result(url, final_url, status, headers, None, kind, plan, self.notes(render))
@@ -822,6 +841,7 @@ class CrawlFallback:
         if time.monotonic() > self._until:
             return item  # past max_crawl_duration: nothing new is requested
         self._hosts.gate = crawler._native.host_stopped
+        self._hosts.sink = crawler._native.stop_host  # before anything is rendered
         for url in (item.url, item.final_url):
             if (known := self._hosts.get(url)) is not None:
                 return self._count(replace(item, body=None, plan=_stop_plan(known)))
@@ -830,28 +850,21 @@ class CrawlFallback:
             self.session = BrowserSession(self.config, stops=self._hosts)
         try:
             rendered = self.session.render(item.final_url)
-            links = self._links(rendered)
+            links = self._links(rendered, crawler)
         except _UnavailableError:
             raise
         except MaraudersError as error:
-            self._tell(crawler)
             self._rendered += 1
             self._errors += 1
             return CrawlError(url=item.url, error=error)
-        self._tell(crawler)  # before the links are queued
         if links:
             self._offer(crawler, links)
         warnings = tuple(dict.fromkeys(item.warnings + rendered.warnings))
         result = replace(rendered, url=item.url, warnings=warnings)
         return self._count(result)
 
-    def _tell(self, crawler: CrawlIterator) -> None:
-        """The crawl itself sends nothing more to a host the browser saw stop."""
-        for url, stop in self._hosts.all():
-            crawler._native.stop_host(url, str(stop["reason"]))
-
-    def _links(self, rendered: FetchResult) -> list[str]:
-        if rendered.body is None:
+    def _links(self, rendered: FetchResult, crawler: CrawlIterator) -> list[str]:
+        if rendered.body is None or not crawler._native.in_scope(rendered.final_url):
             return []
         return _native.extract_links(rendered.body, rendered.final_url, self.config.follow_nofollow)
 

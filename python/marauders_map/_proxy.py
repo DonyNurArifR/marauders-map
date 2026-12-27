@@ -263,6 +263,8 @@ class FilterProxy:
             upstream.sendall(f"{request}\r\n\r\n".encode("latin-1"))
             head, rest = _read_head(upstream, self._idle_timeout)
             if head is None:
+                with self._lock:
+                    self.failed.add(url)
                 _reply(client, "502 Bad Gateway")
                 return
             # The browser must not reuse this connection: a second request on

@@ -81,19 +81,15 @@ pub struct Config {
     /// Minimum pause between requests to one host. A longer `Crawl-delay` from
     /// `robots.txt` takes its place. Default 1 s; 0 to 60 s.
     pub per_host_delay: Duration,
-    /// Deepest link level a crawl follows from its start URL. Default 3; 0 to 50.
-    /// Crawling is not implemented yet, so the fetch path does not read this.
+    /// Deepest link level a crawl follows from its start URL. Default 3; 0 to 50. Read by crawls.
     pub max_depth: u16,
-    /// Most pages a crawl visits. Default 100; 1 to 1,000,000. Not read by the
-    /// fetch path yet.
+    /// Most pages a crawl visits. Default 100; 1 to 1,000,000. Read by crawls.
     pub max_pages: u32,
-    /// Which links a crawl may follow. Default [`Scope::SameHost`]. Not read by the
-    /// fetch path yet.
+    /// Which links a crawl may follow. Default [`Scope::SameHost`]. Read by crawls.
     pub follow_scope: Scope,
-    /// Whether a crawl follows links marked `rel="nofollow"`. Default `false`.
-    /// Not read by the fetch path yet.
+    /// Whether a crawl follows links marked `rel="nofollow"`. Default `false`. Read by crawls.
     pub follow_nofollow: bool,
-    /// Whether a crawl reads sitemaps. Default `false`. Not read by the fetch path yet.
+    /// Whether a crawl reads sitemaps. Default `false`. Read by crawls.
     pub sitemaps: bool,
     /// Response cache. `None` means no cache. Default `None`. Read by the fetch
     /// path (PLAN 4.15). The Python `cache=True` option sets it to the shared
@@ -115,15 +111,16 @@ pub struct Config {
     /// Largest DOM node count a page may have. A page over the limit is refused
     /// with `Error::Extraction`. Default 500,000.
     pub max_dom_nodes: u32,
-    /// Time limit for a whole crawl. Default 3600 s. Not read by the fetch path yet.
+    /// Time limit for a whole crawl. Default 3600 s.
     pub max_crawl_duration: Duration,
-    /// Browser pages open at once. Default 2; 1 to 8. Browser rendering is not
-    /// implemented yet.
+    /// Browser pages open at once. Default 2; 1 to 8. Read by the Python
+    /// browser adapter.
     pub browser_pages: u16,
-    /// Time limit for one browser page load. Default 30 s. Not used yet.
+    /// Time limit for one browser page load. Default 30 s. Read by the Python
+    /// browser adapter.
     pub browser_timeout: Duration,
     /// CSS selector a browser waits for after load. `None` waits for nothing extra.
-    /// Default `None`. Must not be empty. Not used yet.
+    /// Default `None`. Must not be empty. Read by the Python browser adapter.
     pub browser_wait_selector: Option<String>,
 }
 

@@ -134,7 +134,9 @@ Known gaps and limits:
 - A rendered page loads its scripts, images and other resources like a browser does: `per_host_delay` and Crawl-delay space the page visits, not each resource. One page is limited to 500 requests and to five times `max_body_bytes` downloaded.
 - WebRTC and QUIC (UDP, which a proxy cannot carry) are switched off with Chromium flags. The protection depends on Chromium honouring them.
 - With `ssrf="allow"` the proxy connects by name, with no address check.
-- `Config.proxy` cannot be combined with `browser=True`. `Config.accept`, `cookies` and the response cache do not apply to rendered pages.
+- `Config.proxy` cannot be combined with `browser=True`. `accept`, `cookies`, the response cache, `retries`, `retry_backoff` and `total_timeout` do not apply to rendering: a page load is tried once, within `browser_timeout` plus a fixed wait of at most 10 seconds.
+- `max_redirects` counts, for one rendered page, each HTTP redirect of the page and each further navigation its scripts start. One more is a `redirect_limit` stop. Redirects already followed by the plain HTTP request are not counted again. A rendered page with more than `max_dom_nodes` elements raises `ExtractionError`.
+- For what a page loads, stops are judged from the status and headers only, not the body.
 
 ## C ABI
 
