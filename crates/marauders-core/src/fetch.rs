@@ -416,6 +416,8 @@ async fn fetch_inner(
         gate.start(url);
         let sending = slot.space(delay, deadline).await?;
         gate.reserved();
+        // A response from this host may be in and not yet judged.
+        gate.judged(&current).await;
         // The host may have stopped while this hop waited for its slot.
         if let Some(refused) = refusal(gate, &request_url, &current, &warnings) {
             return Ok(refused);
@@ -425,8 +427,11 @@ async fn fetch_inner(
             url: &current,
             spacing: delay,
         };
-        let head = match send_with_retries(guard, pause, hop, sending, deadline, mode, gate).await?
-        {
+        let arrived = send_with_retries(guard, pause, hop, sending, deadline, mode, gate).await?;
+        // The response is in: no request starts until its verdict is recorded.
+        // Held to the end of this hop.
+        let _judging = gate.judging(&current).await;
+        let head = match arrived {
             Arrived::Body(resp) => {
                 if mode == Mode::Raw {
                     return raw_body(&request_url, &current, resp, warnings, cfg.max_body_bytes);
@@ -1020,6 +1025,7 @@ async fn send_with_retries(
             return settle(result);
         };
         sending = next;
+        gate.judged(url).await;
         // A retry is a request to the host: not sent once the host has stopped.
         if url.host_str().and_then(|host| gate.get(host)).is_some() {
             return settle(result);

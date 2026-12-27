@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::Poll::Ready;
 use std::time::Duration;
 
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::{Id, JoinError, JoinHandle, JoinSet};
 use tokio::time::Instant;
 use url::Url;
@@ -130,11 +130,26 @@ impl CrawlSummary {
 /// Hosts stopped in one run, with the reason. Written by the
 /// fetch pipeline at the moment of the stop, while the host's slot is held.
 /// The first reason per host is kept.
+#[cfg(test)]
+struct SlowVerdict {
+    path: &'static str,
+    arrived: watch::Sender<bool>,
+}
+
+#[cfg(test)]
+impl SlowVerdict {
+    /// Ample time for a wrongly allowed request to be sent.
+    const DELAY: Duration = Duration::from_millis(300);
+}
+
 #[derive(Default)]
 pub(crate) struct HostGate {
     /// Replaces [`POLL`] for the loop's wait while tasks run.
     #[cfg(test)]
     poll: Option<Duration>,
+    /// Makes one path's stop verdict slow.
+    #[cfg(test)]
+    slow_verdict: Option<SlowVerdict>,
     stopped: Mutex<HashMap<String, StopReason>>,
     /// Crawl requests dispatched but not yet at their spacing point, as
     /// `(host, url)`. A host with one waits, so its spacing is reserved in
@@ -143,6 +158,29 @@ pub(crate) struct HostGate {
     /// A request reserved its send, so the next one for its host may be
     /// dispatched. Only the crawl loop waits on it.
     reserved: Notify,
+    /// Per host, responses that are in but whose stop verdict is not recorded.
+    judging: watch::Sender<HashMap<String, usize>>,
+}
+
+/// One response awaiting its stop verdict. Dropped after the verdict is in the
+/// gate.
+#[must_use = "dropping this lets the host's next request start"]
+pub(crate) struct Judging<'a> {
+    gate: &'a HostGate,
+    host: String,
+}
+
+impl Drop for Judging<'_> {
+    fn drop(&mut self) {
+        self.gate.judging.send_modify(|pending| {
+            if let Some(count) = pending.get_mut(&self.host) {
+                *count -= 1;
+                if *count == 0 {
+                    pending.remove(&self.host);
+                }
+            }
+        });
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -156,6 +194,26 @@ impl HostGate {
         Self {
             poll: Some(poll),
             ..Self::default()
+        }
+    }
+
+    /// A gate that takes [`SlowVerdict::DELAY`] to judge the response for
+    /// `path`, and says so on the channel when that response is in.
+    #[cfg(test)]
+    pub(crate) fn with_slow_verdict(path: &'static str, arrived: watch::Sender<bool>) -> Self {
+        Self {
+            slow_verdict: Some(SlowVerdict { path, arrived }),
+            ..Self::default()
+        }
+    }
+
+    #[cfg(test)]
+    async fn delay_verdict(&self, url: &Url) {
+        if let Some(slow) = &self.slow_verdict
+            && url.path() == slow.path
+        {
+            slow.arrived.send_replace(true);
+            tokio::time::sleep(SlowVerdict::DELAY).await;
         }
     }
 
@@ -186,6 +244,33 @@ impl HostGate {
         if let Some(host) = url.host_str() {
             lock(&self.unstarted).push((host_key_of(host), url.as_str().to_owned()));
         }
+    }
+
+    /// Notes that a response from `url`'s host is in and not yet judged.
+    #[cfg_attr(
+        not(test),
+        allow(clippy::unused_async, clippy::unused_async_trait_impl)
+    )]
+    pub(crate) async fn judging(&self, url: &Url) -> Judging<'_> {
+        let host = url.host_str().map(host_key_of).unwrap_or_default();
+        self.judging
+            .send_modify(|pending| *pending.entry(host.clone()).or_insert(0) += 1);
+        let judging = Judging { gate: self, host };
+        #[cfg(test)]
+        self.delay_verdict(url).await;
+        judging
+    }
+
+    /// Waits until no response from `url`'s host awaits its verdict. Call it
+    /// before a send, then look for a stop. Requests already sent are not held.
+    pub(crate) async fn judged(&self, url: &Url) {
+        let host = url.host_str().map(host_key_of).unwrap_or_default();
+        // The sender lives in `self`, so the wait cannot fail.
+        let _ = self
+            .judging
+            .subscribe()
+            .wait_for(|pending| !pending.contains_key(&host))
+            .await;
     }
 
     /// Wakes the crawl loop: a request holds its spacing reservation. Called

@@ -677,6 +677,78 @@ fn body_detected_stop_limits_sends_concurrency_two() {
     );
 }
 
+/// Orders two requests of one host: `/login` answers once `/a` is in flight, and
+/// `/a` answers once `/login` is in, so `/a`'s slot frees, or its retry falls
+/// due, while the verdict on `/login` is still pending.
+struct Overlap {
+    inner: Arc<FakeTransport>,
+    a_sent: tokio::sync::watch::Sender<bool>,
+    arrived: tokio::sync::watch::Receiver<bool>,
+}
+
+impl Transport for Overlap {
+    fn get(&self, req: GetRequest) -> BoxFuture<'_, Result<Head, Error>> {
+        Box::pin(async move {
+            // The timeouts only end a failing run.
+            let limit = Duration::from_secs(5);
+            match req.url.path() {
+                "/login" => {
+                    let mut a_sent = self.a_sent.subscribe();
+                    let _ = tokio::time::timeout(limit, a_sent.wait_for(|sent| *sent)).await;
+                }
+                "/a" => {
+                    self.a_sent.send_replace(true);
+                    let mut arrived = self.arrived.clone();
+                    let _ = tokio::time::timeout(limit, arrived.wait_for(|arrived| *arrived)).await;
+                }
+                _ => {}
+            }
+            self.inner.get(req).await
+        })
+    }
+
+    fn pin(&self, host: &str, addrs: &[IpAddr]) {
+        self.inner.pin(host, addrs);
+    }
+}
+
+#[test]
+fn nothing_is_sent_while_a_stop_verdict_is_pending() {
+    // The stop in the body, the stop in the status, and a retry that falls due
+    // while the verdict is pending.
+    let cases: [(&str, u16, &[u8], u16); 3] = [
+        ("verdict-body.test", 200, LOGIN_PAGE, 200),
+        ("verdict-status.test", 403, b"no", 200),
+        ("verdict-retry.test", 200, LOGIN_PAGE, 503),
+    ];
+    for (host, status, body, a_status) in cases {
+        let fake = Arc::new(FakeTransport::default());
+        let root = format!("https://{host}/");
+        page(&fake, &root, &["/login", "/a", "/b", "/c"]);
+        fake.reply(&format!("{root}login"), status, HTML, body);
+        fake.reply(&format!("{root}a"), a_status, HTML, &html(&[]));
+        for kid in ["a", "b", "c"] {
+            page(&fake, &format!("{root}{kid}"), &[]);
+        }
+        let (arrived, seen) = tokio::sync::watch::channel(false);
+        let transport = Arc::new(Overlap {
+            inner: Arc::clone(&fake),
+            a_sent: tokio::sync::watch::Sender::new(false),
+            arrived: seen,
+        });
+        let (items, _) = run(
+            cfg().per_host_concurrency(2),
+            transport as Arc<dyn Transport>,
+            &[&root],
+            Arc::new(HostGate::with_slow_verdict("/login", arrived)),
+        );
+        assert_eq!(items.len(), 5, "{host}");
+        // The root and the two requests already in flight: nothing after them.
+        let sent = sent_urls(&fake);
+        assert_eq!(sent.len(), 3, "{host}: sent {sent:?}");
+    }
+}
+
 #[test]
 fn unauthorized_401_ends_host() {
     // A 401 ends the host in a crawl, reported as a login wall.
