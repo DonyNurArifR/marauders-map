@@ -79,6 +79,7 @@ class Site:
     routes: dict[str, Reply] = field(default_factory=dict)
     hits: list[str] = field(default_factory=list)
     requests: list[tuple[str, str, dict[str, str]]] = field(default_factory=list)
+    arrivals: list[float] = field(default_factory=list)  # time.monotonic, per request
     connections: int = 0
     active: int = 0
     max_active: int = 0
@@ -121,6 +122,7 @@ def _handler(site: Site) -> type[http.server.BaseHTTPRequestHandler]:
             with site.lock:
                 site.hits.append(path)
                 headers = {k.lower(): v for k, v in self.headers.items()}
+                site.arrivals.append(time.monotonic())
                 site.requests.append((self.command, self.path, headers))
             reply = site.routes.get(path, Reply("not found", status=404))
             if reply.delay:
