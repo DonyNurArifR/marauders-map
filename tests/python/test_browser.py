@@ -1486,7 +1486,9 @@ def test_a_browser_server_error_keeps_its_status_in_the_crawl_gate(site: Site) -
 def test_browser_and_http_report_the_same_kind_for_a_refusal(site: Site, case: str) -> None:
     options: dict[str, Any] = {}
     if case == "robots":
-        site.routes["/robots.txt"] = Reply("User-agent: *\nDisallow: /\n", content_type="text/plain")
+        site.routes["/robots.txt"] = Reply(
+            "User-agent: *\nDisallow: /\n", content_type="text/plain"
+        )
         options["robots"] = "respect"
     elif case == "ssrf":
         options["ssrf"] = "block"
