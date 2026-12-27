@@ -14,6 +14,7 @@ use url::Url;
 
 use super::{Pause, TokioPause, fetch, fetch_with, retry_after_delay};
 use crate::config::{Config, ConfigBuilder, RobotsMode, SsrfMode};
+use crate::crawl::HostGate;
 use crate::error::Error;
 use crate::guard::pinning::{BoxFuture, Transport};
 use crate::guard::{PROXY_PINNING_WARNING, RunGuard};
@@ -1417,4 +1418,350 @@ fn waiting_for_an_unanswered_request_is_not_timed() {
 #[test]
 fn waiting_for_a_host_slot_is_not_timed() {
     queued_behind_a_hung_fetch("hung-slot.test", 1);
+}
+
+// ---- 4.7 interstitials over HTTP ----
+
+const INTERSTITIAL: &[u8] =
+    b"<html><head><title>Just a moment...</title></head><body>wait</body></html>";
+const HTML_TYPE: &[(&str, &str)] = &[("Content-Type", "text/html")];
+
+/// Fetches `url` once over `t`, with two retries allowed and no real sleeps.
+fn probe(t: &Arc<FakeTransport>, host: &str) -> FetchResult {
+    run_fake(
+        fake_cfg().retries(2).build().unwrap(),
+        t,
+        resolver_for(host, "93.184.216.80"),
+        &RecordingPause::default(),
+        &format!("https://{host}/p"),
+    )
+    .unwrap()
+}
+
+fn queue(t: &FakeTransport, host: &str, status: u16, headers: &[(&str, &str)], body: &FakeBody) {
+    for _ in 0..3 {
+        t.reply_with(&format!("https://{host}/p"), status, headers, body.clone());
+    }
+}
+
+fn assert_interstitial(r: &FetchResult) {
+    assert!(
+        matches!(
+            &r.plan,
+            FetchPlan::StopAndReport {
+                reason: StopReason::Challenge { signal }
+            } if signal == "challenge-interstitial"
+        ),
+        "plan {:?}",
+        r.plan
+    );
+    assert_eq!(r.kind, SiteKind::Challenge);
+    assert!(r.body.is_none());
+}
+
+fn reason_of(r: &FetchResult) -> &StopReason {
+    let FetchPlan::StopAndReport { reason } = &r.plan else {
+        panic!("not a stop: {:?}", r.plan);
+    };
+    assert!(r.body.is_none());
+    reason
+}
+
+#[test]
+fn interstitial_403_and_503_are_challenges_sent_once() {
+    let cases: [Case; 3] = [
+        ("inter-403.test", 403, HTML_TYPE),
+        ("inter-503.test", 503, HTML_TYPE),
+        ("inter-503-after.test", 503, &[("Retry-After", "0")]),
+    ];
+    for (host, status, headers) in cases {
+        let t = Arc::new(FakeTransport::default());
+        queue(
+            &t,
+            host,
+            status,
+            headers,
+            &FakeBody::Bytes(INTERSTITIAL.to_vec()),
+        );
+        let r = probe(&t, host);
+        assert_interstitial(&r);
+        assert_eq!(r.status, status);
+        assert_eq!(t.sent().len(), 1, "{host}: a challenge is never retried");
+    }
+}
+
+#[test]
+fn plain_403_and_503_keep_their_status_stop() {
+    let t = Arc::new(FakeTransport::default());
+    queue(
+        &t,
+        "plain-403.test",
+        403,
+        HTML_TYPE,
+        &FakeBody::Bytes(b"no".to_vec()),
+    );
+    assert_eq!(
+        reason_of(&probe(&t, "plain-403.test")),
+        &StopReason::Forbidden
+    );
+    assert_eq!(t.sent().len(), 1);
+
+    let t = Arc::new(FakeTransport::default());
+    queue(
+        &t,
+        "plain-503.test",
+        503,
+        HTML_TYPE,
+        &FakeBody::Bytes(b"down".to_vec()),
+    );
+    assert_eq!(
+        reason_of(&probe(&t, "plain-503.test")),
+        &StopReason::ServerError { status: 503 }
+    );
+    assert_eq!(t.sent().len(), 3);
+}
+
+#[test]
+fn probe_body_error_keeps_status_behaviour() {
+    for (host, body) in [
+        ("err-403.test", FakeBody::Error),
+        ("hang-403.test", FakeBody::Hang),
+    ] {
+        let t = Arc::new(FakeTransport::default());
+        queue(&t, host, 403, HTML_TYPE, &body);
+        let cfg = fake_cfg()
+            .total_timeout(Duration::from_secs(3))
+            .build()
+            .unwrap();
+        let r = run_fake(
+            cfg,
+            &t,
+            resolver_for(host, "93.184.216.80"),
+            &TokioPause,
+            &format!("https://{host}/p"),
+        )
+        .unwrap();
+        assert_eq!(reason_of(&r), &StopReason::Forbidden, "{host}");
+    }
+    let t = Arc::new(FakeTransport::default());
+    queue(&t, "err-503.test", 503, HTML_TYPE, &FakeBody::Error);
+    assert_eq!(
+        reason_of(&probe(&t, "err-503.test")),
+        &StopReason::ServerError { status: 503 }
+    );
+    assert_eq!(t.sent().len(), 3);
+}
+
+#[test]
+fn probe_reads_only_a_bounded_prefix() {
+    // Wording past the bound is not seen, and a page of many elements neither
+    // errors nor hides the stop.
+    let mut late = b"<html><body><!--".to_vec();
+    late.resize(200 * 1024, b'x');
+    late.extend_from_slice(b"-->just a moment...</body></html>");
+    let t = Arc::new(FakeTransport::default());
+    queue(&t, "late-403.test", 403, HTML_TYPE, &FakeBody::Bytes(late));
+    assert_eq!(
+        reason_of(&probe(&t, "late-403.test")),
+        &StopReason::Forbidden
+    );
+
+    let crowded = "<b></b>".repeat(2_000) + "<p>verify you are human</p>";
+    let t = Arc::new(FakeTransport::default());
+    queue(
+        &t,
+        "crowded-403.test",
+        403,
+        HTML_TYPE,
+        &FakeBody::Bytes(crowded.into_bytes()),
+    );
+    let r = run_fake(
+        fake_cfg().max_dom_nodes(100).build().unwrap(),
+        &t,
+        resolver_for("crowded-403.test", "93.184.216.80"),
+        &TokioPause,
+        "https://crowded-403.test/p",
+    )
+    .unwrap();
+    assert_interstitial(&r);
+}
+
+#[test]
+fn probe_never_reads_429_or_header_challenge() {
+    let t = Arc::new(FakeTransport::default());
+    queue(
+        &t,
+        "quiet-429.test",
+        429,
+        HTML_TYPE,
+        &FakeBody::Bytes(INTERSTITIAL.to_vec()),
+    );
+    assert!(matches!(
+        reason_of(&probe(&t, "quiet-429.test")),
+        StopReason::RateLimited { .. }
+    ));
+    let cf = [("cf-mitigated", "challenge")];
+    queue(&t, "quiet-cf.test", 403, &cf, &FakeBody::Hang);
+    probe(&t, "quiet-cf.test");
+    assert!(t.body_reads().is_empty(), "{:?}", t.body_reads());
+}
+
+// ---- Stops over plain HTTP carry no body ----
+
+#[test]
+fn stop_fixtures_over_http_have_the_right_reason_and_no_body() {
+    let s = TestServer::start();
+    let cases = [
+        ("interstitial_403", "Challenge"),
+        ("interstitial_403_challenge_wording", "Challenge"),
+        ("captcha_widget", "Captcha"),
+        ("captcha_script_recaptcha", "Captcha"),
+        ("captcha_script_hcaptcha", "Captcha"),
+        ("captcha_script_turnstile", "Captcha"),
+        ("login_wall", "LoginWall"),
+        ("always_503", "ServerError"),
+    ];
+    for (name, expected) in cases {
+        let r = fetch(&url(&s, &format!("/f/{name}/")), &live_cfg()).unwrap();
+        assert_eq!(reason_of(&r).name(), expected, "{name}");
+    }
+}
+
+// ---- Retry backoff ----
+
+#[test]
+fn retry_waits_double_within_twenty_percent_jitter() {
+    let base = Duration::from_millis(1000);
+    for _ in 0..20 {
+        let t = Arc::new(FakeTransport::default());
+        for _ in 0..5 {
+            t.reply("https://backoff.test/p", 500, HTML_TYPE, b"");
+        }
+        let pause = RecordingPause::default();
+        run_fake(
+            fake_cfg().retries(4).retry_backoff(base).build().unwrap(),
+            &t,
+            resolver_for("backoff.test", "93.184.216.81"),
+            &pause,
+            "https://backoff.test/p",
+        )
+        .unwrap();
+        let waits = pause.calls();
+        assert_eq!(waits.len(), 4, "{waits:?}");
+        for (n, wait) in waits.iter().enumerate() {
+            let nominal = base * (1 << n);
+            assert!(
+                *wait >= nominal.mul_f64(0.8) && *wait <= nominal.mul_f64(1.2),
+                "retry {}: {wait:?} around {nominal:?}",
+                n + 1
+            );
+        }
+    }
+}
+
+#[test]
+fn backoff_jitter_varies_and_stays_in_bounds() {
+    let base = Duration::from_secs(10);
+    let waits: Vec<Duration> = (0..2_000).map(|_| super::backoff(base, 1)).collect();
+    let low = *waits.iter().min().unwrap();
+    let high = *waits.iter().max().unwrap();
+    assert!(
+        low >= base.mul_f64(0.8) && high <= base.mul_f64(1.2),
+        "{low:?} {high:?}"
+    );
+    // Both halves of the band are used.
+    assert!(
+        low < base.mul_f64(0.9) && high > base.mul_f64(1.1),
+        "{low:?} {high:?}"
+    );
+}
+
+// ---- Holds and pending verdicts ----
+
+/// Fetches `url` on another thread over `t`.
+fn fetch_in_thread(
+    t: &Arc<FakeTransport>,
+    host: &str,
+    url: &str,
+    gate: Arc<HostGate>,
+) -> std::thread::JoinHandle<FetchResult> {
+    let cfg = fake_cfg().robots(RobotsMode::Respect).build().unwrap();
+    let guard = RunGuard::new(
+        cfg,
+        resolver_for(host, "93.184.216.82"),
+        Arc::clone(t) as Arc<dyn Transport>,
+    );
+    let url = Url::parse(url).unwrap();
+    std::thread::spawn(move || {
+        block_on(super::fetch_gated(&guard, &TokioPause, &url, &gate))
+            .unwrap()
+            .unwrap()
+            .result
+    })
+}
+
+#[test]
+fn nothing_not_even_robots_is_sent_to_a_held_host() {
+    let t = Arc::new(FakeTransport::default());
+    let url = "https://held-fetch.test/a";
+    t.reply("https://held-fetch.test/robots.txt", 404, &[], b"");
+    t.reply(url, 200, HTML_TYPE, HTML);
+    let hold = crate::limits::hold_host(&Url::parse("http://held-fetch.test:81/").unwrap());
+    let run = fetch_in_thread(&t, "held-fetch.test", url, Arc::default());
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(t.sent().is_empty(), "{:?}", t.sent());
+    drop(hold);
+    assert_eq!(run.join().unwrap().status, 200);
+}
+
+#[test]
+fn robots_waits_for_a_pending_verdict_on_the_host() {
+    let t = Arc::new(FakeTransport::default());
+    let gate = Arc::new(HostGate::default());
+    let judged = Url::parse("http://judged-robots.test:81/x").unwrap();
+    let judging = block_on(gate.judging(&judged)).unwrap();
+    let run = fetch_in_thread(
+        &t,
+        "judged-robots.test",
+        "https://judged-robots.test/a",
+        Arc::clone(&gate),
+    );
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(t.sent().is_empty(), "{:?}", t.sent());
+    gate.insert("judged-robots.test", StopReason::Forbidden);
+    drop(judging);
+    let r = run.join().unwrap();
+    assert_eq!(reason_of(&r), &StopReason::Forbidden);
+    assert!(t.sent().is_empty(), "{:?}", t.sent());
+}
+
+#[test]
+fn probe_searches_what_arrived_before_an_error_or_a_stall() {
+    let cases = [
+        ("cut-403.test", 403, false),
+        ("stall-403.test", 403, true),
+        ("cut-503.test", 503, false),
+    ];
+    for (host, status, hang) in cases {
+        let t = Arc::new(FakeTransport::default());
+        let body = FakeBody::Cut {
+            bytes: INTERSTITIAL.to_vec(),
+            hang,
+        };
+        queue(&t, host, status, HTML_TYPE, &body);
+        let cfg = fake_cfg()
+            .total_timeout(Duration::from_secs(3))
+            .build()
+            .unwrap();
+        let r = run_fake(
+            cfg,
+            &t,
+            resolver_for(host, "93.184.216.80"),
+            &TokioPause,
+            &format!("https://{host}/p"),
+        )
+        .unwrap();
+        assert_interstitial(&r);
+        assert_eq!(t.sent().len(), 1, "{host}");
+    }
 }

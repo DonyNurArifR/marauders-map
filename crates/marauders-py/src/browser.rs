@@ -12,8 +12,8 @@ use marauders_core::guard::{Decision, RunGuard};
 use marauders_core::normalize::normalize;
 use marauders_core::runtime;
 use marauders_core::{
-    Config, Error, HostTurn, LinkKind, ResponseParts, check_dom_nodes as core_check_dom_nodes,
-    measure, wait_for_turn,
+    Config, Error, HostHold, HostTurn, LinkKind, ResponseParts,
+    check_dom_nodes as core_check_dom_nodes, measure, wait_for_turn,
 };
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict};
@@ -165,6 +165,37 @@ impl NativeTurn {
     }
 }
 
+/// A held host: nothing new is sent to it until `release`.
+#[pyclass(name = "HostHold", module = "marauders_map._native", frozen)]
+pub(crate) struct NativeHold {
+    hold: Mutex<Option<HostHold>>,
+}
+
+#[pymethods]
+impl NativeHold {
+    fn release(&self) {
+        if let Ok(mut hold) = self.hold.lock() {
+            hold.take();
+        }
+    }
+}
+
+/// Holds `url`'s host if nobody does, else `None`. It never waits.
+#[pyfunction]
+fn try_hold_host(py: Python<'_>, url: &Bound<'_, PyAny>) -> PyResult<Option<NativeHold>> {
+    let url = parse(url).map_err(|e| errors::to_py(py, &e))?;
+    Ok(marauders_core::try_hold_host(&url).map(|hold| NativeHold {
+        hold: Mutex::new(Some(hold)),
+    }))
+}
+
+/// `true` while `url`'s host is held.
+#[pyfunction]
+fn host_held(py: Python<'_>, url: &Bound<'_, PyAny>) -> PyResult<bool> {
+    let url = parse(url).map_err(|e| errors::to_py(py, &e))?;
+    Ok(marauders_core::host_held(&url))
+}
+
 /// The URLs a crawl would follow from a rendered page: frames are
 /// left out, as the core's crawl does.
 #[pyfunction]
@@ -218,6 +249,9 @@ fn check_dom_nodes(
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<NativeGuard>()?;
     m.add_class::<NativeTurn>()?;
+    m.add_class::<NativeHold>()?;
+    m.add_function(wrap_pyfunction!(try_hold_host, m)?)?;
+    m.add_function(wrap_pyfunction!(host_held, m)?)?;
     m.add_function(wrap_pyfunction!(host_name, m)?)?;
     m.add_function(wrap_pyfunction!(check_dom_nodes, m)?)?;
     m.add_function(wrap_pyfunction!(extract_links, m)?)

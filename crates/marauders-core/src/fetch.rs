@@ -7,9 +7,11 @@
 //! one client, jar and robots cache across many URLs.
 //!
 //! Order per hop (review round 1): send, then decide from the status and
-//! headers alone whether the response is a stop (403, 429, 5xx, or a challenge
-//! header). A stop is never read further: no content-type, size or emptiness
-//! check applies, and its body is not read. A redirect body is never read.
+//! headers whether the response is a stop (403, 429, 5xx, or a challenge
+//! header). No content-type, size or emptiness check applies to a stop. The one
+//! body read is a short prefix of a 403 or 503 without a challenge header, only
+//! to detect a challenge interstitial (4.7); it is never kept. A redirect body
+//! is never read.
 //! Other responses are checked for media type, then the body is read to the
 //! cap, then analysis runs on the blocking pool.
 
@@ -36,7 +38,7 @@ use crate::classify::classify;
 use crate::config::Config;
 use crate::crawl::{HostGate, is_host_stop};
 use crate::error::Error;
-use crate::guard::pinning::{BoxFuture, GetRequest, Head, RawResponse, read_capped};
+use crate::guard::pinning::{BodySource, BoxFuture, GetRequest, Head, RawResponse, read_capped};
 use crate::guard::{Decision, RunGuard, effective_delay};
 use crate::limits::{self, HostSlot, Sending};
 use crate::measure::measure;
@@ -54,6 +56,10 @@ const MISSING_CONTENT_TYPE: &str = "missing content-type assumed text/html";
 /// Largest wait taken from `Retry-After`. Also used for a `Retry-After`
 /// that cannot be parsed.
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
+/// Decoded bytes of a 403 or 503 body searched for a challenge interstitial.
+const PROBE_BYTES: u64 = 64 * 1024;
+/// The longest that search waits for the body.
+const PROBE_WAIT: Duration = Duration::from_secs(5);
 
 /// Waits between attempts and before per-host spacing. Production uses
 /// [`TokioPause`]; tests record the calls.
@@ -398,6 +404,11 @@ async fn fetch_inner(
             return Ok(hit);
         }
         let slot = limits::acquire(&current, cfg.per_host_concurrency, deadline).await?;
+        // The check may fetch robots.txt, which is a request to the host too.
+        clear_to_check(&current, deadline, gate).await?;
+        if let Some(refused) = refusal(gate, &request_url, &current, &warnings) {
+            return Ok(refused);
+        }
         let decision = check_with_retries(guard, pause, &current, deadline).await?;
         merge(&mut warnings, decision.warnings);
         if let Some(reason) = decision.stop {
@@ -414,28 +425,32 @@ async fn fetch_inner(
         // The spacing point: the crawl may now dispatch the host's next request
         // (fix round 2, A). Nothing awaits between this and the reservation.
         gate.start(url);
-        let sending = slot.space(delay, deadline).await?;
-        gate.reserved();
-        // The host may have stopped while this hop waited for its slot.
-        if let Some(refused) = refusal(gate, &request_url, &current, &warnings) {
-            return Ok(refused);
-        }
         let hop = Slotted {
             slot: &slot,
             url: &current,
             spacing: delay,
         };
-        let head = match send_with_retries(guard, pause, hop, sending, deadline, mode, gate).await?
-        {
+        let sending = clear_to_send(hop, deadline, gate).await?;
+        // The host may have stopped while this hop waited for its slot.
+        if let Some(refused) = refusal(gate, &request_url, &current, &warnings) {
+            return Ok(refused);
+        }
+        let arrived = send_with_retries(guard, pause, hop, sending, deadline, mode, gate).await?;
+        // The response is in: no request starts until its verdict is recorded.
+        // Held to the end of this hop.
+        let _judging = gate.judging(&current).await;
+        let head = match arrived {
             Arrived::Body(resp) => {
-                if mode == Mode::Raw {
-                    return raw_body(&request_url, &current, resp, warnings, cfg.max_body_bytes);
-                }
-                let result = page_body(&request_url, &current, resp, warnings, cfg).await?;
-                if matches!(result.plan, FetchPlan::StopAndReport { .. }) {
-                    return Ok(stop_at(gate, result, &current));
-                }
-                return Ok(plain(result));
+                return finish_body(gate, &request_url, &current, resp, warnings, cfg, mode).await;
+            }
+            Arrived::Interstitial(head) => {
+                return Ok(interstitial_stop(
+                    gate,
+                    &request_url,
+                    &current,
+                    head,
+                    warnings,
+                ));
             }
             Arrived::Head(head) => head,
         };
@@ -461,13 +476,7 @@ async fn fetch_inner(
                 let result = stop_result(&request_url, &current, status, headers, reason, warnings);
                 return Ok(stop_at(gate, result, &current));
             }
-            let joined = current
-                .join(&location)
-                .map_err(|e| Error::InvalidUrl(e.to_string()))?;
-            let mut next = normalize(joined.as_str())?;
-            // Credentials in a Location are never sent (review round 1).
-            strip_credentials(&mut next);
-            require_http(&next)?;
+            let next = redirect_target(&current, &location)?;
             redirects += 1;
             previous = Some((current.clone(), status, headers));
             current = next;
@@ -480,6 +489,27 @@ async fn fetch_inner(
             warnings,
         )));
     }
+}
+
+/// A response whose body was read as a page: kept raw for sitemaps, else
+/// analysed, with a stop recorded.
+async fn finish_body(
+    gate: &HostGate,
+    request_url: &Url,
+    current: &Url,
+    resp: RawResponse,
+    warnings: Vec<String>,
+    cfg: &Config,
+    mode: Mode,
+) -> Result<Fetched, Error> {
+    if mode == Mode::Raw {
+        return raw_body(request_url, current, resp, warnings, cfg.max_body_bytes);
+    }
+    let result = page_body(request_url, current, resp, warnings, cfg).await?;
+    if matches!(result.plan, FetchPlan::StopAndReport { .. }) {
+        return Ok(stop_at(gate, result, current));
+    }
+    Ok(plain(result))
 }
 
 /// A raw body (sitemaps): the bytes are kept unclassified. The kind is
@@ -566,6 +596,74 @@ async fn stop_response(
     ))
 }
 
+/// The URL a `Location` leads to from `current`.
+fn redirect_target(current: &Url, location: &str) -> Result<Url, Error> {
+    let joined = current
+        .join(location)
+        .map_err(|e| Error::InvalidUrl(e.to_string()))?;
+    let mut next = normalize(joined.as_str())?;
+    // Credentials in a Location are never sent (review round 1).
+    strip_credentials(&mut next);
+    require_http(&next)?;
+    Ok(next)
+}
+
+/// Waits until nothing holds `url`'s host and no response from it awaits a
+/// verdict. The caller looks for a stop next.
+async fn clear_to_check(url: &Url, deadline: &Deadline, gate: &HostGate) -> Result<(), Error> {
+    limits::released(url, deadline).await?;
+    gate.judged(url).await;
+    Ok(())
+}
+
+/// Reserves the hop's send once nothing holds its host and no response from it
+/// awaits a verdict. The caller looks for a stop next, then sends at once.
+async fn clear_to_send(
+    hop: Slotted<'_>,
+    deadline: &Deadline,
+    gate: &HostGate,
+) -> Result<Sending, Error> {
+    loop {
+        limits::released(hop.url, deadline).await?;
+        let sending = hop.slot.space(hop.spacing, deadline).await?;
+        gate.reserved();
+        gate.judged(hop.url).await;
+        // Held again while this waited: give the reservation up and queue.
+        if !limits::held(hop.url) {
+            return Ok(sending);
+        }
+    }
+}
+
+/// The stop for a challenge interstitial. Its body is not kept.
+fn interstitial_stop(
+    gate: &HostGate,
+    request_url: &Url,
+    current: &Url,
+    head: Head,
+    mut warnings: Vec<String>,
+) -> Fetched {
+    let Head {
+        status,
+        headers,
+        body,
+    } = head;
+    drop(body);
+    let _ = media_for(header_of(&headers, "content-type"), &mut warnings);
+    let outcome = Outcome {
+        kind: SiteKind::Challenge,
+        plan: FetchPlan::StopAndReport {
+            reason: StopReason::Challenge {
+                signal: crate::challenge::INTERSTITIAL_SIGNAL.to_owned(),
+            },
+        },
+        body: None,
+        warnings: Vec::new(),
+    };
+    let result = finish(request_url, current, status, headers, outcome, warnings);
+    stop_at(gate, result, current)
+}
+
 /// The slot, URL and spacing of one hop, for the retry loop.
 #[derive(Clone, Copy)]
 struct Slotted<'a> {
@@ -608,6 +706,11 @@ async fn serve_cached(
     let Some(entry) = cache::lookup(&guard.cfg, request_url).await else {
         return Ok(None);
     };
+    // The check may fetch robots.txt, which is a request to the host.
+    clear_to_check(request_url, deadline, gate).await?;
+    if let Some(refused) = refusal(gate, request_url, request_url, warnings) {
+        return Ok(Some(refused));
+    }
     let decision = check_with_retries(guard, pause, request_url, deadline).await?;
     let mut warnings = warnings.to_vec();
     merge(&mut warnings, decision.warnings);
@@ -706,10 +809,12 @@ fn not_storable(headers: &[(String, String)]) -> bool {
     })
 }
 
-/// What a send returns: a response whose body was read because it is a page,
+/// What a send returns: a challenge interstitial, a response whose body was
+/// read because it is a page,
 /// or the head of a response whose body is not read (stop, redirect, or an
 /// unsupported media type). Redirect and skipped bodies are never read (I5).
 enum Arrived {
+    Interstitial(Head),
     Head(Head),
     Body(RawResponse),
 }
@@ -976,7 +1081,7 @@ async fn send_with_retries(
     gate: &HostGate,
 ) -> Result<Arrived, Error> {
     let cfg = &guard.cfg;
-    let Slotted { slot, url, spacing } = hop;
+    let url = hop.url;
     let allowed = 1 + u32::from(cfg.retries);
     let mut attempt: u32 = 1;
     loop {
@@ -997,6 +1102,18 @@ async fn send_with_retries(
         drop(sending);
         let result = match sent {
             Err(e) => Err(e),
+            Ok(head) if needs_probe(url, &head) => {
+                // Nothing else starts while the body is searched. A challenge
+                // is in the gate before the hold ends; a plain status is
+                // recorded by the caller, or retried.
+                let _judging = gate.judging(url).await;
+                let (head, challenged) = probe(url, head, deadline).await?;
+                if challenged {
+                    Ok(Attempt::Done(Arrived::Interstitial(head)))
+                } else {
+                    arrive(url, head, cfg, mode).await
+                }
+            }
             Ok(head) => arrive(url, head, cfg, mode).await,
         };
         let delay = match &result {
@@ -1016,7 +1133,7 @@ async fn send_with_retries(
         }
         tracing::debug!(attempt, delay_ms = delay.as_millis(), "retrying");
         pause.pause(delay).await;
-        let Ok(next) = slot.space(spacing, deadline).await else {
+        let Ok(next) = clear_to_send(hop, deadline, gate).await else {
             return settle(result);
         };
         sending = next;
@@ -1026,6 +1143,74 @@ async fn send_with_retries(
         }
         attempt += 1;
     }
+}
+
+/// A body that was read, or given up on.
+struct Spent;
+
+impl BodySource for Spent {
+    fn next_chunk(&mut self) -> BoxFuture<'_, Result<Option<Vec<u8>>, Error>> {
+        Box::pin(async { Ok(None) })
+    }
+}
+
+/// A 403 or 503 whose headers do not already say it is a challenge.
+fn needs_probe(url: &Url, head: &Head) -> bool {
+    matches!(head.status, 403 | 503) && !challenge_headers(url, head)
+}
+
+/// What arrives of the first [`PROBE_BYTES`] of the body within `wait`. An
+/// error or the end of the wait keeps the part already read.
+async fn prefix(head: Head, wait: Duration) -> Vec<u8> {
+    let cap = usize::try_from(PROBE_BYTES).unwrap_or(usize::MAX);
+    let mut source = head.body;
+    let mut body = Vec::new();
+    let read = async {
+        while body.len() < cap
+            && let Ok(Some(chunk)) = source.next_chunk().await
+        {
+            body.extend_from_slice(&chunk[..chunk.len().min(cap - body.len())]);
+        }
+    };
+    // Cut off or not, `body` holds what came.
+    let _ = tokio::time::timeout(wait, read).await;
+    body
+}
+
+/// Searches the first [`PROBE_BYTES`] of the body for a challenge interstitial
+/// and drops them. A body that fails or is slow is searched as far as it got.
+/// The wait leaves half the budget, so the status stop is still reported.
+async fn probe(url: &Url, head: Head, deadline: &Deadline) -> Result<(Head, bool), Error> {
+    let status = head.status;
+    let headers = head.headers.clone();
+    let wait = (deadline.remaining() / 2).min(PROBE_WAIT);
+    let body = prefix(head, wait).await;
+    let url = url.clone();
+    let (headers, challenged) = tokio::task::spawn_blocking(move || {
+        let content_type = header_of(&headers, "content-type").map(str::to_owned);
+        let decoded = decode::decode(&body, content_type.as_deref());
+        let parts = ResponseParts {
+            url: &url,
+            status,
+            headers: &headers,
+            body_text: &decoded.text,
+            content_type: None,
+        };
+        let signals = measure(&parts);
+        let challenged = matches!(
+            crate::challenge::detect(&parts, &signals),
+            Some(crate::challenge::Detection::Challenge { .. })
+        );
+        (headers, challenged)
+    })
+    .await
+    .map_err(|e| Error::Internal(format!("analysis task failed: {e}")))?;
+    let head = Head {
+        status,
+        headers,
+        body: Box::new(Spent),
+    };
+    Ok((head, challenged))
 }
 
 /// Decides what a received head becomes: a retry, or a response whose body is

@@ -101,6 +101,8 @@ _FITS_ENGINE = """({
   }
 })"""
 _TOO_LARGE = "too-large"
+#: The longest a render waits for a host another render holds.
+_HOST_WAIT_SECONDS = 120.0
 _ARGS = (
     # WebRTC and QUIC use UDP, which does not go through a proxy.
     "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
@@ -232,6 +234,17 @@ class _Job:
     error: BaseException | None = None
 
 
+class _Moved(Exception):  # noqa: N818 - control flow, not an error
+    """The page moved to a host another render holds: start again there."""
+
+    def __init__(self, url: str, render: _Render) -> None:
+        super().__init__()
+        self.url = url
+        # The hop to `url` is counted again when the new render requests it.
+        self.redirects = render.redirects - 1
+        self.warnings = render.warnings
+
+
 class _Render:
     """What happens during the render of one URL."""
 
@@ -239,8 +252,15 @@ class _Render:
         self.guard = guard
         self.stops = stops
         self.main_frame = ""
-        #: The host turn of the page's own request.
+        #: The host turn of the page's own request. It holds that host.
         self.turn: Any = None
+        #: The hosts this render holds, and the holds beyond the turn's own.
+        self.hosts: set[str] = set()
+        self.holds: list[Any] = []
+        #: The URL this render navigates to.
+        self.target = ""
+        #: Where the page moved, when another render holds that host.
+        self.moved: str | None = None
         #: A stop for the page itself: the render ends with it.
         self.stop: dict[str, Any] | None = None
         #: Set once the page is a stop: no further request leaves.
@@ -279,6 +299,17 @@ class _Render:
             if navigation:
                 self.stop = known
             return False
+        if (host := _host_of(url)) not in self.hosts:
+            # Neither branch waits, so two renders cannot wait for each other.
+            if navigation:
+                if (hold := _native.try_hold_host(url)) is None:
+                    self.moved = url
+                    self.halted = True
+                    return False
+                self.holds.append(hold)
+                self.hosts.add(host)
+            elif _native.host_held(url):
+                return False
         self.requests += 1
         if self.requests > _MAX_REQUESTS:
             return False
@@ -572,16 +603,51 @@ class _Worker:
             send("Fetch.failRequest", failed)
 
     def render(self, url: str, publish: Callable[[FilterProxy], None]) -> FetchResult:
-        render = _Render(self.guard, self.stops, self.config.max_redirects)
-        if (known := self.stops.get(url)) is not None:  # before robots.txt is asked
-            return self.stopped(url, url, 0, {}, known, render)
-        first = self.guard.check(url)  # step 1
+        target, redirects = url, -1
+        warnings: list[str] = []
+        while True:
+            render = _Render(self.guard, self.stops, self.config.max_redirects)
+            render.target, render.redirects = target, redirects
+            render.warn(warnings)
+            try:
+                return self.attempt(url, render, publish)
+            except _Moved as moved:
+                target, redirects, warnings = moved.url, moved.redirects, moved.warnings
+
+    def claim(self, url: str) -> Any:
+        """Wait until `url`'s host is free, and hold it. Nothing else is held
+        while waiting."""
+        deadline = time.monotonic() + _HOST_WAIT_SECONDS
+        while (hold := _native.try_hold_host(url)) is None:
+            if time.monotonic() > deadline:
+                raise BrowserError("timed out waiting for the host")
+            if self.cancelled.wait(0.05):
+                raise BrowserError("the render was cancelled")
+        return hold
+
+    def attempt(
+        self, url: str, render: _Render, publish: Callable[[FilterProxy], None]
+    ) -> FetchResult:
+        """One render of `render.target`, reported as `url`."""
+        target = render.target
+        if (known := self.stops.get(target)) is not None:  # before robots.txt is asked
+            return self.stopped(url, target, 0, {}, known, render)
+        hold = self.claim(target)  # robots.txt is a request to the host too
+        try:
+            first = self.guard.check(target)  # step 1
+        finally:
+            hold.release()
         render.warn(first["warnings"])
         if first["stop"] is not None:
-            return self.stopped(url, url, 0, {}, first["stop"], render)
-        _slots.acquire(self.config.browser_pages, self.cancelled)  # step 2
+            return self.stopped(url, target, 0, {}, first["stop"], render)
+        # The host before the page slot: a queued render takes no slot, and
+        # no render waits for a host while it has one.
+        turn = self.guard.turn(target, first["crawl_delay"])  # step 2
         try:
-            turn = self.guard.turn(url, first["crawl_delay"])  # step 3
+            # The host may have stopped while this render waited.
+            if (known := self.stops.get(target)) is not None:
+                return self.stopped(url, target, 0, {}, known, render)
+            _slots.acquire(self.config.browser_pages, self.cancelled)  # step 3
             try:
                 browser = self.start(publish)
                 assert self.proxy is not None  # noqa: S101 - set by start
@@ -595,6 +661,7 @@ class _Worker:
                     accept_downloads=False,
                 )
                 render.turn = turn
+                render.hosts.add(_host_of(target))
                 self.current = render
                 try:
                     result = self.visit(context, url, render)
@@ -607,9 +674,12 @@ class _Worker:
                     self.current = None
                     self.proxy.reset()
             finally:
-                turn.release()
+                _slots.release()
         finally:
-            _slots.release()
+            # After the stops are recorded.
+            for extra in render.holds:
+                extra.release()
+            turn.release()
 
     def visit(self, context: Any, url: str, render: _Render) -> FetchResult:
         sync_api = _import_playwright()
@@ -624,11 +694,13 @@ class _Worker:
         def ended() -> FetchResult | None:
             """The stop that already decides this render, if any."""
             assert self.proxy is not None  # noqa: S101 - set by start
-            document_url, status, headers = render.document or (url, 0, {})
+            if render.moved is not None:
+                raise _Moved(render.moved, render)
+            document_url, status, headers = render.document or (render.target, 0, {})
             stop = render.stop
             if stop is None:
                 refused = self.proxy.refused
-                for target in (url, document_url, page.url):
+                for target in (render.target, document_url, page.url):
                     if target.startswith(("http:", "https:")):
                         stop = refused.get(target) or (
                             refused.get(origin_of(target)) if target.startswith("https:") else None
@@ -641,7 +713,9 @@ class _Worker:
 
         try:  # step 5
             page.goto(
-                url, wait_until="domcontentloaded", timeout=self.config.browser_timeout * 1000
+                render.target,
+                wait_until="domcontentloaded",
+                timeout=self.config.browser_timeout * 1000,
             )
         except sync_api.Error as error:
             if (result := ended()) is not None:
@@ -662,7 +736,7 @@ class _Worker:
         if render.document is None:
             raise BrowserError("the browser got no document")
         _, status, headers = render.document
-        if self.proxy.failed & {url, page.url}:
+        if self.proxy.failed & {render.target, page.url}:
             raise FetchError("the browser could not connect to the host")
         media_type = headers.get("content-type", "").split(";")[0].strip().lower()
         if media_type not in _HTML_TYPES:  # step 6
@@ -774,9 +848,16 @@ class _Worker:
 
     def skipped(self, url: str, media_type: str | None, render: _Render) -> FetchResult:
         plan = SkipPlan(kind="skip", reason="unsupported_content", media_type=media_type)
-        _, status, headers = render.document or (url, 0, {})
+        _, status, headers = render.document or (render.target, 0, {})
         return _result(
-            url, url, status, headers, None, "UnsupportedContent", plan, self.notes(render)
+            url,
+            render.target,
+            status,
+            headers,
+            None,
+            "UnsupportedContent",
+            plan,
+            self.notes(render),
         )
 
 
