@@ -831,6 +831,48 @@ def test_the_sandbox_is_off_only_on_request(site: Site, monkeypatch: pytest.Monk
 # --- review round 1: host stops ---------------------------------------------
 
 
+def _wait_for(condition: Any) -> None:
+    deadline = time.monotonic() + 20
+    while not condition():
+        assert time.monotonic() < deadline
+        time.sleep(0.05)
+    time.sleep(0.5)  # let the crawl act on the response
+
+
+def test_crawl_does_not_render_a_host_the_core_has_stopped(site: Site) -> None:
+    site.routes["/shell"] = spa(render_into_root(f"<p>{FILLER}</p>"))
+    site.routes["/r"] = Reply("slow down", status=429)
+    crawler = crawl(
+        [site.url("/shell"), site.url("/r")], local(per_host_concurrency=1), browser=True
+    )
+    _wait_for(lambda: "/r" in site.paths())
+    items = [i for i in crawler if isinstance(i, FetchResult)]
+    assert [(i.plan.kind, getattr(i.plan, "reason", "")) for i in items] == [
+        ("stop", "rate_limited")
+    ] * 2
+    assert site.paths().count("/shell") == 1, "only the plain HTTP request"
+    summary = crawler.summary
+    assert summary is not None and summary.pages_stopped == {"RateLimited": 2}
+    assert summary.pages_needs_browser == 0
+
+
+def test_a_rendered_navigation_never_reaches_a_stopped_host(site: Site) -> None:
+    with running_site() as other:
+        other.routes["/r"] = Reply("slow down", status=429)
+        other.routes["/x"] = page("never")
+        target = f"http://localhost:{other.port}"
+        site.routes["/shell"] = spa(f"location = '{target}/x';")
+        crawler = crawl(
+            [site.url("/shell"), f"{target}/r"],
+            local(follow_scope="any", per_host_concurrency=1),
+            browser=True,
+        )
+        _wait_for(lambda: "/r" in other.paths())
+        items = [i for i in crawler if isinstance(i, FetchResult)]
+        assert all(i.plan.kind == "stop" for i in items), items
+        assert "/x" not in other.paths()
+
+
 def test_a_session_does_not_ask_a_stopped_host_again(site: Site) -> None:
     from marauders_map.browser import BrowserSession
 
@@ -878,6 +920,20 @@ def test_a_refused_subresource_ends_requests_to_its_host(
         assert other.paths() == ["/ok"], "other hosts are not affected"
         assert later.plan.kind == "stop" and later.plan.reason == reason
         assert "/next" not in site.paths()
+
+
+def test_crawl_stops_a_host_that_refused_a_subresource(site: Site) -> None:
+    site.routes["/api"] = Reply("no", status=429)
+    site.routes["/"] = spa(
+        "fetch('/api').finally(()=>{"
+        + render_into_root(f'<p>{FILLER}</p><a href="/next">n</a>')
+        + "});"
+    )
+    site.routes["/next"] = page("never")
+    items = [i for i in crawl([site.url("/")], local(), browser=True)]
+    kinds = {urlsplit(i.url).path: i.plan.kind for i in items if isinstance(i, FetchResult)}
+    assert kinds == {"/": "use_http", "/next": "stop"}
+    assert "/next" not in site.paths()
 
 
 # --- review round 1: size, proxy limits, worker sockets -----------------------

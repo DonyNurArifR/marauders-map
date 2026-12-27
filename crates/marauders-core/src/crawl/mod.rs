@@ -254,6 +254,14 @@ impl CrawlStream {
         }
     }
 
+    /// The stop that ended `url`'s host in this run, if any: the gate the crawl
+    /// itself consults before each request. The browser adapter consults it
+    /// before rendering.
+    #[must_use]
+    pub fn host_stop(&self, url: &Url) -> Option<StopReason> {
+        self.gate.get(url.host_str()?)
+    }
+
     /// Offers URLs to the running crawl (PLAN 4.10.4). Each URL is parsed with
     /// [`normalize`]; unparseable or over-long ones are skipped. The rest go
     /// through the frontier rules: scope, dedup, `max_depth` and `max_pages`.

@@ -782,10 +782,10 @@ class CrawlFallback:
 
     def __init__(self, config: Config) -> None:
         self.config = config
-        self.session: BrowserSession | None = BrowserSession(config)
+        self._hosts = _HostStops()
+        self.session: BrowserSession | None = BrowserSession(config, stops=self._hosts)
         self._lock = threading.Lock()
         self._until = time.monotonic() + config.max_crawl_duration
-        self._stopped_hosts: dict[str, StopPlan] = {}
         self._rendered = 0
         self._ok = 0
         self._skipped = 0
@@ -800,30 +800,34 @@ class CrawlFallback:
         """The rendered result for a `needs_browser` item of `crawler`."""
         if time.monotonic() > self._until:
             return item  # past max_crawl_duration: nothing new is requested
-        host = urlsplit(item.final_url).hostname or ""
-        known = self._stopped_hosts.get(host)
-        if known is not None:
-            return self._count(replace(item, body=None, plan=known))
+        self._hosts.gate = crawler._native.host_stopped
+        for url in (item.url, item.final_url):
+            if (known := self._hosts.get(url)) is not None:
+                return self._count(replace(item, body=None, plan=_stop_plan(known)))
         if self.session is None or self.session.closed:
-            self.session = BrowserSession(self.config)  # after an interrupt
+            # After an interrupt. The stopped hosts carry over.
+            self.session = BrowserSession(self.config, stops=self._hosts)
         try:
             rendered = self.session.render(item.final_url)
             links = self._links(rendered)
         except _UnavailableError:
             raise
         except MaraudersError as error:
+            self._tell(crawler)
             self._rendered += 1
             self._errors += 1
             return CrawlError(url=item.url, error=error)
+        self._tell(crawler)  # before the links are queued
         if links:
             self._offer(crawler, links)
         warnings = tuple(dict.fromkeys(item.warnings + rendered.warnings))
         result = replace(rendered, url=item.url, warnings=warnings)
-        plan = result.plan
-        if isinstance(plan, StopPlan) and plan.reason in _HOST_STOPS:
-            self._stopped_hosts[urlsplit(result.final_url).hostname or ""] = plan
-            crawler._native.stop_host(result.final_url, plan.reason)
         return self._count(result)
+
+    def _tell(self, crawler: CrawlIterator) -> None:
+        """The crawl itself sends nothing more to a host the browser saw stop."""
+        for url, stop in self._hosts.all():
+            crawler._native.stop_host(url, str(stop["reason"]))
 
     def _links(self, rendered: FetchResult) -> list[str]:
         if rendered.body is None:

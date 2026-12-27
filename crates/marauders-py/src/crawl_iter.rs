@@ -199,6 +199,28 @@ impl NativeCrawl {
         Ok(())
     }
 
+    /// The stop dict that ended `url`'s host in this crawl, or `None`.
+    ///
+    /// # Errors
+    /// `FetchError` for a bad URL.
+    fn host_stopped<'py>(
+        &self,
+        py: Python<'py>,
+        url: &str,
+    ) -> PyResult<Option<Bound<'py, PyDict>>> {
+        self.check_owner(py)?;
+        let url = normalize(url).map_err(|e| errors::to_py(py, &e))?;
+        let found = py.detach(|| {
+            lock(&self.inner)
+                .as_ref()
+                .and_then(|stream| stream.host_stop(&url))
+        });
+        found
+            .as_ref()
+            .map(|reason| convert::stop_dict(py, reason))
+            .transpose()
+    }
+
     /// The summary as a dict, once the crawl has ended. `None` before then.
     fn summary<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
         self.check_owner(py)?;

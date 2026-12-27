@@ -1110,7 +1110,12 @@ fn stop_host_from_the_consumer_refuses_later_urls() {
     let first = stream.next().unwrap().unwrap();
     // A path-only stop leaves the host alone.
     stream.stop_host(&first.url, StopReason::RobotsDisallowed);
+    assert_eq!(stream.host_stop(&first.url), None);
     stream.stop_host(&first.url, StopReason::Captcha { provider: None });
+    assert_eq!(
+        stream.host_stop(&first.url),
+        Some(StopReason::Captcha { provider: None })
+    );
     stream
         .enqueue(&["https://consumer-stop.test/next"], 1)
         .unwrap();
