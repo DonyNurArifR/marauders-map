@@ -6,6 +6,7 @@ Stop outcomes are values: `fetch` returns a `FetchResult` whose plan is a
 
 from __future__ import annotations
 
+import logging
 import os
 import pathlib
 import re
@@ -419,6 +420,7 @@ def main_content(result_or_html: FetchResult | str, *, url: str | None = None) -
 _MAX_SEEDS = 10_000
 _MAX_ENQUEUE_URLS = 1_000
 _MAX_DEPTH = 65_535
+_log = logging.getLogger(__name__)
 # How long `CrawlIterator.__next__` waits inside Rust before it returns to Python.
 # Ctrl-C is delivered between these waits, so this bounds the interrupt delay.
 _POLL_SECONDS = 0.1
@@ -456,7 +458,7 @@ class CrawlIterator:
     raises `BrowserError` from `next()`.
     """
 
-    __slots__ = ("__weakref__", "_depth", "_fallback", "_native")
+    __slots__ = ("__weakref__", "_depth", "_fallback", "_native", "_summarised")
 
     def __init__(self, native: _native.CrawlStream, fallback: CrawlFallback | None = None) -> None:
         self._native = native
@@ -466,6 +468,7 @@ class CrawlIterator:
         # Depth of the item `__next__` returned last (PLAN 4.10.4). Private: the
         # browser fallback enqueues its links at this depth + 1.
         self._depth = 0
+        self._summarised = False
 
     def __iter__(self) -> CrawlIterator:
         return self
@@ -477,6 +480,7 @@ class CrawlIterator:
         except StopIteration:
             if fallback is not None:
                 fallback.close()
+            self._log_summary()
             raise
         if (
             fallback is not None
@@ -497,6 +501,31 @@ class CrawlIterator:
             if state == "ended":
                 raise StopIteration
             # "pending": nothing yet. Returning to Python here lets Ctrl-C run.
+
+    def _log_summary(self) -> None:
+        """Emit the summary of a finished crawl as one info line (PLAN 4.18). Once per crawl."""
+        if self._summarised:
+            return
+        self._summarised = True
+        summary = self.summary
+        if summary is None:
+            return
+        stopped = ", ".join(f"{k}: {v}" for k, v in sorted(summary.pages_stopped.items()))
+        _log.info(
+            "crawl summary: pages_ok=%d pages_stopped={%s} pages_skipped=%d "
+            "pages_needs_browser=%d errors=%d from_cache=%d elapsed=%.3fs "
+            "urls_discovered=%d urls_dropped_by_scope=%d urls_dropped_by_limit=%d",
+            summary.pages_ok,
+            stopped,
+            summary.pages_skipped,
+            summary.pages_needs_browser,
+            summary.errors,
+            summary.from_cache,
+            summary.elapsed,
+            summary.urls_discovered,
+            summary.urls_dropped_by_scope,
+            summary.urls_dropped_by_limit,
+        )
 
     @property
     def summary(self) -> CrawlSummary | None:
