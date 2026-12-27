@@ -277,7 +277,11 @@ Chromium. It is used only for pages whose plan is `needs_browser`.
 - Some stops show only in the rendered page. While a page is rendering, `fetch`,
   `crawl` and other renders in the same process send nothing new to its host, or to
   a host it redirects to. Requests already sent are not affected. So renders of one
-  host run one at a time, and `browser_pages` applies across hosts.
+  host run one at a time, and `browser_pages` applies across hosts. A page that
+  moves to a host another render holds is dropped and rendered again at the new
+  address once that host is free. A request a page makes to such a host, other than
+  a navigation, is blocked. Connections the browser makes without showing the
+  request (see the speculation-rules limit) are not covered.
 - Chromium runs with its sandbox. If the sandbox cannot start, rendering fails
   with `BrowserError` and is not retried without it. The variable
   `MARAUDERS_BROWSER_NO_SANDBOX=1` turns the sandbox off and adds a warning to every result.

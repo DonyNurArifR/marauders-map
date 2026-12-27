@@ -180,21 +180,20 @@ impl NativeHold {
     }
 }
 
-/// Holds `url`'s host, for a redirect that left the host whose turn is held.
+/// Holds `url`'s host if nobody does, else `None`. It never waits.
 #[pyfunction]
-fn hold_host(py: Python<'_>, url: &Bound<'_, PyAny>) -> PyResult<NativeHold> {
+fn try_hold_host(py: Python<'_>, url: &Bound<'_, PyAny>) -> PyResult<Option<NativeHold>> {
     let url = parse(url).map_err(|e| errors::to_py(py, &e))?;
-    Ok(NativeHold {
-        hold: Mutex::new(Some(marauders_core::hold_host(&url))),
-    })
+    Ok(marauders_core::try_hold_host(&url).map(|hold| NativeHold {
+        hold: Mutex::new(Some(hold)),
+    }))
 }
 
-/// Waits until `url`'s host is not held.
+/// `true` while `url`'s host is held.
 #[pyfunction]
-fn wait_unheld(py: Python<'_>, url: &Bound<'_, PyAny>) -> PyResult<()> {
+fn host_held(py: Python<'_>, url: &Bound<'_, PyAny>) -> PyResult<bool> {
     let url = parse(url).map_err(|e| errors::to_py(py, &e))?;
-    py.detach(|| marauders_core::wait_unheld(&url))
-        .map_err(|e| errors::to_py(py, &e))
+    Ok(marauders_core::host_held(&url))
 }
 
 /// The URLs a crawl would follow from a rendered page: frames are
@@ -251,8 +250,8 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<NativeGuard>()?;
     m.add_class::<NativeTurn>()?;
     m.add_class::<NativeHold>()?;
-    m.add_function(wrap_pyfunction!(hold_host, m)?)?;
-    m.add_function(wrap_pyfunction!(wait_unheld, m)?)?;
+    m.add_function(wrap_pyfunction!(try_hold_host, m)?)?;
+    m.add_function(wrap_pyfunction!(host_held, m)?)?;
     m.add_function(wrap_pyfunction!(host_name, m)?)?;
     m.add_function(wrap_pyfunction!(check_dom_nodes, m)?)?;
     m.add_function(wrap_pyfunction!(extract_links, m)?)

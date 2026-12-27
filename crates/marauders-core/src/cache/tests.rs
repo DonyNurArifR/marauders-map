@@ -517,3 +517,42 @@ fn stale_temp_removed_and_fresh_temp_counted() {
         "the entry now fits"
     );
 }
+
+#[test]
+fn a_cache_hit_asks_for_robots_only_when_the_host_is_free() {
+    // The robots check of a hit is a request to the host.
+    let robots = "https://held-cache.test/robots.txt";
+    let url = Url::parse("https://held-cache.test/p").unwrap();
+    let cache: Arc<dyn Cache> = Arc::new(MemoryCache::new(100, 1 << 20));
+    let transport = Arc::new(FakeTransport::default());
+    for _ in 0..2 {
+        transport.reply(robots, 404, &[], b"");
+    }
+    transport.reply(
+        url.as_str(),
+        200,
+        &[("content-type", "text/html")],
+        &html_body(),
+    );
+    let cfg = || {
+        Config::builder()
+            .per_host_delay(Duration::ZERO)
+            .cache(Some(Arc::clone(&cache)))
+            .build()
+            .unwrap()
+    };
+    let fetch = |guard: RunGuard, url: Url| {
+        block_on(fetch_with(&guard, &TokioPause, &url))
+            .unwrap()
+            .unwrap()
+    };
+    fetch(guard(cfg(), &transport), url.clone());
+    let sent = transport.sent().len();
+    let hold = crate::limits::hold_host(&url);
+    let next = guard(cfg(), &transport);
+    let run = std::thread::spawn(move || fetch(next, url));
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(transport.sent().len(), sent, "{:?}", transport.sent());
+    drop(hold);
+    assert!(run.join().unwrap().from_cache);
+}

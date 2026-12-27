@@ -1734,3 +1734,34 @@ fn robots_waits_for_a_pending_verdict_on_the_host() {
     assert_eq!(reason_of(&r), &StopReason::Forbidden);
     assert!(t.sent().is_empty(), "{:?}", t.sent());
 }
+
+#[test]
+fn probe_searches_what_arrived_before_an_error_or_a_stall() {
+    let cases = [
+        ("cut-403.test", 403, false),
+        ("stall-403.test", 403, true),
+        ("cut-503.test", 503, false),
+    ];
+    for (host, status, hang) in cases {
+        let t = Arc::new(FakeTransport::default());
+        let body = FakeBody::Cut {
+            bytes: INTERSTITIAL.to_vec(),
+            hang,
+        };
+        queue(&t, host, status, HTML_TYPE, &body);
+        let cfg = fake_cfg()
+            .total_timeout(Duration::from_secs(3))
+            .build()
+            .unwrap();
+        let r = run_fake(
+            cfg,
+            &t,
+            resolver_for(host, "93.184.216.80"),
+            &TokioPause,
+            &format!("https://{host}/p"),
+        )
+        .unwrap();
+        assert_interstitial(&r);
+        assert_eq!(t.sent().len(), 1, "{host}");
+    }
+}

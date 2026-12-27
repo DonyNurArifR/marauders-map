@@ -1318,3 +1318,90 @@ def test_a_render_that_fails_releases_its_host(site: Site) -> None:
     started = time.monotonic()
     assert fetch(site.url("/other"), local()).status == 200
     assert time.monotonic() - started < 5
+
+
+def _in_thread(url: str, config: Config, results: dict[str, FetchResult]) -> threading.Thread:
+    thread = threading.Thread(target=lambda: results.__setitem__(url, render(url, config)))
+    thread.start()
+    return thread
+
+
+def _on(host: str, site: Site, path: str) -> str:
+    return f"http://{host}:{site.port}{path}"
+
+
+def _moved(host: str, site: Site, path: str) -> Reply:
+    return Reply(status=302, headers=(("Location", _on(host, site, path)),))
+
+
+def test_a_redirect_to_a_held_host_waits_for_its_verdict(site: Site) -> None:
+    site.routes["/late"] = spa(_LATE_LOGIN)
+    site.routes["/go"] = _moved("localhost", site, "/target")
+    site.routes["/target"] = page(f"<main>{FILLER}</main>")
+    results: dict[str, FetchResult] = {}
+    cfg = local(browser_wait_selector="input, main")
+    held = _on("localhost", site, "/late")
+    first = _in_thread(held, cfg, results)
+    _wait_for(lambda: "/late" in site.paths())
+
+    moved = render(site.url("/go"), cfg)
+    first.join(30)
+
+    assert results[held].plan.kind == "stop"
+    assert moved.plan.kind == "use_http"
+    assert moved.url == site.url("/go")
+    assert moved.final_url == _on("localhost", site, "/target")
+    assert _arrival(site, "/target") - _arrival(site, "/late") >= 1.4
+    assert site.paths().count("/go") <= 2
+
+
+def test_renders_that_redirect_to_each_other_do_not_deadlock(site: Site) -> None:
+    body = f"<main>{FILLER}</main>"
+    for here, there in (("127.0.0.1", "localhost"), ("localhost", "127.0.0.1")):
+        key = here[0]
+        site.routes[f"/{key}"] = Reply(
+            status=302, headers=(("Location", _on(there, site, f"/to-{key}")),), delay=0.5
+        )
+        site.routes[f"/to-{key}"] = page(body)
+    results: dict[str, FetchResult] = {}
+    urls = [_on("127.0.0.1", site, "/1"), _on("localhost", site, "/l")]
+    threads = [_in_thread(url, local(), results) for url in urls]
+    for thread in threads:
+        thread.join(30)
+    assert [results[url].plan.kind for url in urls] == ["use_http"] * 2
+
+
+def test_a_subresource_to_a_held_host_is_not_sent(site: Site) -> None:
+    site.routes["/late"] = spa(_LATE_LOGIN)
+    site.routes["/sub"] = Reply("x", content_type="text/plain")
+    script = f"fetch('{_on('localhost', site, '/sub')}', {{mode: 'no-cors'}});"
+    site.routes["/asks"] = spa(script + render_into_root(f"<main>{FILLER}</main>"))
+    results: dict[str, FetchResult] = {}
+    cfg = local(browser_wait_selector="input, main")
+    held = _on("localhost", site, "/late")
+    first = _in_thread(held, cfg, results)
+    _wait_for(lambda: "/late" in site.paths())
+
+    asking = render(site.url("/asks"), cfg)
+    first.join(30)
+
+    assert asking.plan.kind == "use_http"
+    assert "/sub" not in site.paths()
+
+
+def test_renders_queued_on_one_host_leave_page_slots_to_others(site: Site) -> None:
+    for path in ("/a1", "/a2"):
+        site.routes[path] = Reply(f"<main>{FILLER}</main>", delay=1.5)
+    site.routes["/b"] = page(f"<main>{FILLER}</main>")
+    results: dict[str, FetchResult] = {}
+    cfg = local(browser_pages=2)
+    threads = [_in_thread(site.url("/a1"), cfg, results)]
+    _wait_for(lambda: "/a1" in site.paths())
+    threads.append(_in_thread(site.url("/a2"), cfg, results))
+    time.sleep(0.5)  # the second render of the host is queued
+    threads.append(_in_thread(_on("localhost", site, "/b"), cfg, results))
+    for thread in threads:
+        thread.join(60)
+    assert len(results) == 3
+    # The other host did not wait for the first render to free a slot.
+    assert _arrival(site, "/b") - _arrival(site, "/a1") < 1.4

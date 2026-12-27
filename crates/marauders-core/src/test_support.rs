@@ -86,6 +86,9 @@ pub enum FakeBody {
     Error,
     /// The first read never completes.
     Hang,
+    /// One chunk with these bytes, then a network error or a read that never
+    /// completes.
+    Cut { bytes: Vec<u8>, hang: bool },
 }
 
 struct Reply {
@@ -127,6 +130,14 @@ impl BodySource for FakeStream {
                 Some(FakeBody::Bytes(bytes)) => Ok((!bytes.is_empty()).then_some(bytes)),
                 Some(FakeBody::Error) => Err(Error::Network("fake body reset".to_owned())),
                 Some(FakeBody::Hang) => std::future::pending().await,
+                Some(FakeBody::Cut { bytes, hang }) => {
+                    self.body = Some(if hang {
+                        FakeBody::Hang
+                    } else {
+                        FakeBody::Error
+                    });
+                    Ok(Some(bytes))
+                }
             }
         })
     }

@@ -149,14 +149,17 @@ impl Drop for HostHold {
 }
 
 /// Holds `url`'s host, whether or not it is held already. It never waits.
-pub fn hold_host(url: &Url) -> HostHold {
+#[cfg(test)]
+pub(crate) fn hold_host(url: &Url) -> HostHold {
     let host = host_name(url).unwrap_or_default();
     holds().send_modify(|held| *held.entry(host.clone()).or_insert(0) += 1);
     HostHold { host }
 }
 
-/// Holds `url`'s host only if nobody does.
-fn claim_host(url: &Url) -> Option<HostHold> {
+/// Holds `url`'s host only if nobody does. It never waits, so a caller that
+/// holds another host cannot deadlock on it.
+#[must_use]
+pub fn try_hold_host(url: &Url) -> Option<HostHold> {
     let host = host_name(url).unwrap_or_default();
     holds()
         .send_if_modified(|held| {
@@ -170,7 +173,8 @@ fn claim_host(url: &Url) -> Option<HostHold> {
 }
 
 /// `true` while `url`'s host is held.
-pub(crate) fn held(url: &Url) -> bool {
+#[must_use]
+pub fn held(url: &Url) -> bool {
     host_name(url).is_some_and(|host| holds().borrow().contains_key(&host))
 }
 
@@ -274,20 +278,6 @@ impl HostTurn {
     }
 }
 
-/// Blocks until `url`'s host is not held. For a send outside the registry (the
-/// browser's first robots.txt fetch).
-///
-/// # Errors
-/// As [`wait_for_turn`].
-pub fn wait_unheld(url: &Url) -> Result<(), Error> {
-    crate::runtime::block_on(async {
-        let deadline = Deadline::new(TURN_WAIT);
-        tokio::time::timeout(TURN_WAIT, released(url, &deadline))
-            .await
-            .map_err(|_| deadline.expired())?
-    })?
-}
-
 /// Blocks until `url`'s host is not held, has a free slot and its spacing
 /// allows a start, in the same process-wide registry as `fetch` and `crawl`. The spacing is
 /// `per_host_delay`, raised to `crawl_delay` when that is longer.
@@ -313,7 +303,7 @@ pub fn wait_for_turn(
             let sending = slot.space(delay, &deadline).await?;
             // Claimed only now: a waiter on a hold never keeps others waiting
             // for its response.
-            if let Some(hold) = claim_host(url) {
+            if let Some(hold) = try_hold_host(url) {
                 return Ok(HostTurn {
                     sending: Some(sending),
                     _hold: hold,

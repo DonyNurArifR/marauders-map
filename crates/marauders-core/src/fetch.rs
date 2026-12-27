@@ -706,6 +706,11 @@ async fn serve_cached(
     let Some(entry) = cache::lookup(&guard.cfg, request_url).await else {
         return Ok(None);
     };
+    // The check may fetch robots.txt, which is a request to the host.
+    clear_to_check(request_url, deadline, gate).await?;
+    if let Some(refused) = refusal(gate, request_url, request_url, warnings) {
+        return Ok(Some(refused));
+    }
     let decision = check_with_retries(guard, pause, request_url, deadline).await?;
     let mut warnings = warnings.to_vec();
     merge(&mut warnings, decision.warnings);
@@ -1154,17 +1159,32 @@ fn needs_probe(url: &Url, head: &Head) -> bool {
     matches!(head.status, 403 | 503) && !challenge_headers(url, head)
 }
 
+/// What arrives of the first [`PROBE_BYTES`] of the body within `wait`. An
+/// error or the end of the wait keeps the part already read.
+async fn prefix(head: Head, wait: Duration) -> Vec<u8> {
+    let cap = usize::try_from(PROBE_BYTES).unwrap_or(usize::MAX);
+    let mut source = head.body;
+    let mut body = Vec::new();
+    let read = async {
+        while body.len() < cap
+            && let Ok(Some(chunk)) = source.next_chunk().await
+        {
+            body.extend_from_slice(&chunk[..chunk.len().min(cap - body.len())]);
+        }
+    };
+    // Cut off or not, `body` holds what came.
+    let _ = tokio::time::timeout(wait, read).await;
+    body
+}
+
 /// Searches the first [`PROBE_BYTES`] of the body for a challenge interstitial
-/// and drops them. A body that fails or is slow counts as none. The wait leaves
-/// half the budget, so the status stop is still reported.
+/// and drops them. A body that fails or is slow is searched as far as it got.
+/// The wait leaves half the budget, so the status stop is still reported.
 async fn probe(url: &Url, head: Head, deadline: &Deadline) -> Result<(Head, bool), Error> {
     let status = head.status;
     let headers = head.headers.clone();
     let wait = (deadline.remaining() / 2).min(PROBE_WAIT);
-    let body = match tokio::time::timeout(wait, read_capped(head, PROBE_BYTES)).await {
-        Ok(Ok(resp)) => resp.body,
-        _ => Vec::new(),
-    };
+    let body = prefix(head, wait).await;
     let url = url.clone();
     let (headers, challenged) = tokio::task::spawn_blocking(move || {
         let content_type = header_of(&headers, "content-type").map(str::to_owned);
