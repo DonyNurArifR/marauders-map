@@ -39,7 +39,7 @@ add a trusted publisher. While the project does not exist yet, this is a
 |---|---|
 | Project name | `marauders-scrape` |
 | Owner | `DonyNurArifR` |
-| Repository | `marauders-map` |
+| Repository | `marauders-scrape` |
 | Workflow | `release.yml` |
 | Environment | `pypi` |
 

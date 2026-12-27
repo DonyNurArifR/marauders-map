@@ -87,7 +87,7 @@ jobs:
   testpypi:
     name: Publish to TestPyPI
     needs: [check, build, crate-check]
-    if: github.repository == 'DonyNurArifR/marauders-map'
+    if: github.repository == 'DonyNurArifR/marauders-scrape'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     environment: pypi
@@ -223,7 +223,7 @@ jobs:
     needs: [check, verify]
     if: >-
       github.event_name == 'push' && github.ref_type == 'tag' &&
-      github.repository == 'DonyNurArifR/marauders-map'
+      github.repository == 'DonyNurArifR/marauders-scrape'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     environment: pypi
@@ -268,7 +268,7 @@ jobs:
     needs: crates-io
     if: >-
       github.event_name == 'push' && github.ref_type == 'tag' &&
-      github.repository == 'DonyNurArifR/marauders-map'
+      github.repository == 'DonyNurArifR/marauders-scrape'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     environment: pypi

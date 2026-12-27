@@ -32,9 +32,9 @@ classifiers = [
 dependencies = []
 
 [project.urls]
-Homepage = "https://github.com/DonyNurArifR/marauders-map"
-Repository = "https://github.com/DonyNurArifR/marauders-map"
-Issues = "https://github.com/DonyNurArifR/marauders-map/issues"
+Homepage = "https://github.com/DonyNurArifR/marauders-scrape"
+Repository = "https://github.com/DonyNurArifR/marauders-scrape"
+Issues = "https://github.com/DonyNurArifR/marauders-scrape/issues"
 
 [project.scripts]
 # The command needs the `cli` extra; without it, it prints how to install it.
