@@ -16,6 +16,10 @@ macOS has no CI runners and no wheels. Check a source install on a Mac by hand.
 
 ## One-time setup (repository owner)
 
+**The GitHub settings below are mandatory before the first run of any kind, dry
+runs included.** A workflow that names an environment which does not exist makes
+GitHub create it, with no reviewers and no branch or tag rules.
+
 ### GitHub
 
 - Create an environment named `pypi` (Settings, Environments). Add required
@@ -23,6 +27,7 @@ macOS has no CI runners and no wheels. Check a source install on a Mac by hand.
   branches and tags to the branch `main` (for dry runs) and the tags `v*`.
 - Add a tag ruleset for `v*`, so that only the owner can create, move or delete
   release tags.
+- Protect `main` (pull request and green CI required, no force push).
 
 ### PyPI and TestPyPI
 
@@ -54,14 +59,18 @@ crates.io trusted publishing and change the `crates-io` job to use it.
 
 ## Before the first tag
 
+A tag run checks the first three items and fails if one is not done. Dry runs do
+not check them.
+
 - Add the MIT licence text as `LICENSE-MIT`, with the copyright holder. The
   package metadata says `MIT OR Apache-2.0`, and only the Apache text is in the
   repository. Copy it to `crates/marauders-core/` too, and list it in
   `license-files` in `pyproject.toml`.
+- Date the `CHANGELOG.md` entry (`## [0.1.0] - YYYY-MM-DD`).
+- Update the status and install text in `README.md`. It becomes the PyPI project
+  page, and it must no longer say the package is not on PyPI.
 - Check that `marauders-map` (PyPI and TestPyPI) and `marauders-core` (crates.io)
   are still free.
-- Update the status and install text in `README.md`. It becomes the PyPI project
-  page, and it currently says the package is not on PyPI.
 
 ## Dry run
 
@@ -75,7 +84,7 @@ Do one before the first tag.
 1. Set the version in `Cargo.toml`, both `[workspace.package]` and the
    `marauders-core` dependency, and run `cargo check` to update `Cargo.lock`.
 2. In `CHANGELOG.md`, set the date of the entry for that version.
-3. Run `python scripts/release_version.py check`, then merge to `main` with CI green.
+3. Run `python scripts/release_version.py check v0.1.0`, then merge to `main` with CI green.
 4. Tag that commit and push the tag:
 
    ```sh
@@ -90,5 +99,8 @@ Do one before the first tag.
 
 - Use "Re-run failed jobs". It reuses the files already built. "Re-run all jobs"
   builds new files, which will not match what TestPyPI already holds.
+- TestPyPI never lets a file name be replaced. If it already holds this version
+  and the files must change (a code fix, or "Re-run all jobs"), bump the version,
+  add its `CHANGELOG.md` entry and tag the new version. Do not move the old tag.
 - A version that reached crates.io or PyPI cannot be replaced. Fix the problem
   and release a new version.

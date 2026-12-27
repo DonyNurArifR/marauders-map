@@ -1,11 +1,14 @@
 """Version checks for the release workflow. Run from the repository root.
 
 `check [TAG]` requires Cargo.toml, Cargo.lock and CHANGELOG.md to agree on one
-version, and TAG (if given) to be that version with a leading `v`.
+version. With TAG, a real release, the tag must be that version with a leading
+`v`, LICENSE-MIT must exist, the CHANGELOG entry must be dated and README.md must
+no longer say the package is not on PyPI.
 `stamp N` rewrites the version to a development release, so that a dry run
 never takes the file names of the real release on TestPyPI.
 `published CKSUM` reads a crates.io index file on stdin and prints `yes` if this
 version is there with that checksum, `no` if it is absent, and fails otherwise.
+`url FILENAME` reads a PyPI release's JSON on stdin and prints that file's URL.
 
 Standard library only, Python 3.10 or newer.
 """
@@ -50,8 +53,32 @@ def check(tag: str | None) -> None:
         raise SystemExit(f"tag {tag!r} does not match version {version}")
     if f"\n## [{version}]" not in read("CHANGELOG.md"):
         raise SystemExit(f"CHANGELOG.md has no entry for {version}")
+    if tag is not None:
+        check_ready(version)
     print(f"version={version}")
     print(f"python-version={python_version(version)}")
+
+
+def check_ready(version: str) -> None:
+    """What a real release needs and a dry run does not."""
+    problems = []
+    if not (ROOT / "LICENSE-MIT").is_file():
+        problems.append("LICENSE-MIT is missing")
+    dated = rf"^## \[{re.escape(version)}\] - \d{{4}}-\d{{2}}-\d{{2}}$"
+    if re.search(dated, read("CHANGELOG.md"), re.M) is None:
+        problems.append(f"the CHANGELOG.md entry for {version} has no date (YYYY-MM-DD)")
+    if "not on pypi" in " ".join(read("README.md").lower().split()):
+        problems.append("README.md still says the package is not on PyPI")
+    if problems:
+        raise SystemExit("not ready to release: " + "; ".join(problems))
+
+
+def file_url(filename: str) -> None:
+    for entry in json.load(sys.stdin)["urls"]:
+        if entry["filename"] == filename:
+            print(entry["url"])
+            return
+    raise SystemExit(f"the index does not list {filename}")
 
 
 def stamp(number: str) -> None:
@@ -87,8 +114,12 @@ def main(argv: list[str]) -> None:
         stamp(args[0])
     elif command == "published" and len(args) == 1:
         published(args[0])
+    elif command == "url" and len(args) == 1:
+        file_url(args[0])
     else:
-        raise SystemExit("usage: release_version.py check [TAG] | stamp N | published CKSUM")
+        raise SystemExit(
+            "usage: release_version.py check [TAG] | stamp N | published CKSUM | url FILENAME"
+        )
 
 
 if __name__ == "__main__":

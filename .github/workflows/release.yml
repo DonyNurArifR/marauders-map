@@ -166,6 +166,30 @@ jobs:
             cmp "$wheel" "built/$(basename "$wheel")"
           done
 
+      # pip would build an sdist to read its metadata, with build tools from
+      # TestPyPI, so the file is fetched directly and only compared.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: matrix.tag == 'manylinux_2_17_x86_64'
+        with:
+          name: dist-sdist
+          path: built-sdist
+
+      - name: Compare the sdist on TestPyPI with the build
+        if: matrix.tag == 'manylinux_2_17_x86_64'
+        run: |
+          sdist=$(basename built-sdist/*.tar.gz)
+          for attempt in 1 2 3 4 5 6 7 8 9 10; do
+            if curl -fsS -H 'Cache-Control: no-cache' -o release.json \
+              "https://test.pypi.org/pypi/marauders-map/$VERSION/json" &&
+              url=$(python scripts/release_version.py url "$sdist" < release.json); then
+              break
+            fi
+            [ "$attempt" -lt 10 ] || exit 1
+            sleep 30
+          done
+          curl -fsSL -o "$sdist" "$url"
+          cmp "$sdist" "built-sdist/$sdist"
+
       # Dependencies come from PyPI.
       - name: Smoke test in a clean venv
         if: matrix.tag != 'musllinux_1_2_x86_64'
