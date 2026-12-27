@@ -611,6 +611,8 @@ def test_signatures_list_escapes_fields_and_keeps_tabs(
         ["--timeout", "1e300"],
         ["--timeout", "nan"],
         ["--timeout", "0"],
+        ["--timeout", "0.5"],
+        ["--timeout", "301"],
     ],
 )
 def test_out_of_range_fetch_flags_exit_2(
@@ -629,6 +631,9 @@ def test_out_of_range_fetch_flags_exit_2(
         ["--max-pages", "2147483648"],
         ["--delay", "1e300"],
         ["--delay", "-1"],
+        ["--delay", "61"],
+        ["--max-depth", "51"],
+        ["--max-pages", "1000001"],
     ],
 )
 def test_out_of_range_crawl_flags_exit_2(

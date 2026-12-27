@@ -44,10 +44,12 @@ STOPPED = 3
 INTERRUPTED = 130
 
 # Higher rank wins when several results apply.
-# Flag limits. Values past these are usage errors, not core errors.
-_MAX_PAGES = 2**31 - 1
-_MAX_DEPTH = 65_535
-_MAX_SECONDS = 3600.0
+# Flag limits, the same as the core's. Values past them are usage errors.
+_MAX_PAGES = 1_000_000
+_MAX_DEPTH = 50
+_MAX_DELAY = 60.0
+_MIN_TIMEOUT = 1.0
+_MAX_TIMEOUT = 300.0
 _RANK = {OK: 0, STOPPED: 1, ERROR: 2, USAGE: 3}
 _INSTALL = "marauders needs the cli extra; install it with: pip install 'marauders-map[cli]'"
 _SCOPES = {"same-host": "same_host", "same-domain": "same_domain", "any": "any"}
@@ -358,8 +360,8 @@ def _check_limits(
         raise _UsageError(f"--max-pages must be between 1 and {_MAX_PAGES}")
     if max_depth is not None and not 0 <= max_depth <= _MAX_DEPTH:
         raise _UsageError(f"--max-depth must be between 0 and {_MAX_DEPTH}")
-    if delay is not None and not 0 <= delay <= _MAX_SECONDS:
-        raise _UsageError(f"--delay must be between 0 and {_MAX_SECONDS:g} seconds")
+    if delay is not None and not 0 <= delay <= _MAX_DELAY:
+        raise _UsageError(f"--delay must be between 0 and {_MAX_DELAY:g} seconds")
 
 
 def _cmd_fetch(
@@ -373,8 +375,10 @@ def _cmd_fetch(
     timeout: float | None,
     user_agent: str | None,
 ) -> int:
-    if timeout is not None and not 0 < timeout <= _MAX_SECONDS:
-        raise _UsageError(f"--timeout must be above 0 and at most {_MAX_SECONDS:g} seconds")
+    if timeout is not None and not _MIN_TIMEOUT <= timeout <= _MAX_TIMEOUT:
+        raise _UsageError(
+            f"--timeout must be between {_MIN_TIMEOUT:g} and {_MAX_TIMEOUT:g} seconds"
+        )
     options: dict[str, Any] = {}
     if timeout is not None:
         options["total_timeout"] = timeout
