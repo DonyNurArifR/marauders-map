@@ -417,6 +417,9 @@ exit code of each stop reason.
 - `mm_last_error` returns a string that is per thread and valid until the next call on
 that thread. A handle is used by one thread at a time.
 - A process that forks after its first fetch gets `MM_ERR_INTERNAL`.
+- A result gives the status, body, page kind, plan, stop reason, `Retry-After`
+  seconds, final URL and warnings. A stop is `MM_OK`, so read the plan.
+- `mm_extract_json` takes only http and https URLs and drops their userinfo.
 - Crawling, browser rendering, the response cache and YAML schemas are not in the C ABI yet.
 
 ## Versioning

@@ -5,7 +5,7 @@ use std::ffi::{CString, c_char, c_int};
 use marauders_core::normalize::normalize;
 use marauders_core::{ExtractSource, Extracted, extract, schema_from_json};
 
-use crate::error::{Failure, MM_ERR_INTERNAL, c_str, free_handle, run};
+use crate::error::{Failure, MM_ERR_INTERNAL, MM_ERR_INVALID_URL, c_str, free_handle, run};
 
 /// Extracted fields as a JSON document, owned by the handle. Opaque to C.
 /// Freed by `mm_extracted_free`.
@@ -18,7 +18,8 @@ pub struct MmExtracted {
 /// `schema_json` is a schema in JSON (the schema file format, as JSON). On success
 /// `*out` is a new handle; `mm_extracted_json` returns the JSON object with
 /// keys `url`, `fields`, `missing_optional`, `source` and `fallback_used`.
-/// Every string is copied before the call returns.
+/// Every string is copied before the call returns. `url` must be http or https,
+/// and its userinfo is dropped.
 ///
 /// # Safety
 /// `schema_json`, `url` and `html` are NUL-terminated UTF-8 strings. `out` is
@@ -43,7 +44,13 @@ pub unsafe extern "C" fn mm_extract_json(
         // SAFETY: as above.
         let html = unsafe { c_str(html, "html") }?;
         let schema = schema_from_json(schema_text)?;
-        let url = normalize(url_text)?;
+        let mut url = normalize(url_text)?;
+        if !matches!(url.scheme(), "http" | "https") {
+            return Err(Failure::new(MM_ERR_INVALID_URL, "URL is not http or https"));
+        }
+        // Credentials never reach the extracted fields.
+        let _ = url.set_username("");
+        let _ = url.set_password(None);
         let extracted = extract(html, &url, &schema, None)?;
         let json = CString::new(extracted_json(&extracted))
             .map_err(|_| Failure::new(MM_ERR_INTERNAL, "extracted JSON contained a NUL byte"))?;

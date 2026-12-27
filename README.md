@@ -365,7 +365,8 @@ python scripts/check_docs.py
   fails when it is stale. Regenerate it with `MARAUDERS_WRITE_HEADER=1 cargo test -p marauders-ffi --test header`.
 - Functions: `mm_config_new`, `mm_config_set_u64`, `mm_config_set_bool`, `mm_config_set_str`,
   `mm_config_free`, `mm_fetch`, `mm_result_status`, `mm_result_body`, `mm_result_kind`,
-  `mm_result_free`, `mm_extract_json`, `mm_extracted_json`, `mm_extracted_free`,
+  `mm_result_plan`, `mm_result_stop_reason`, `mm_result_retry_after`, `mm_result_final_url`,
+  `mm_result_warning_count`, `mm_result_warning`, `mm_result_free`, `mm_extract_json`, `mm_extracted_json`, `mm_extracted_free`,
   `mm_last_error` and `mm_error_code`.
 - Every function that can fail returns an error code (`MM_OK` is 0). Results come
   back through out-parameters. Each handle has one free function, which returns nothing, and freeing NULL is safe.

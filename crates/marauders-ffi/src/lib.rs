@@ -39,5 +39,7 @@ pub use error::{
 };
 pub use extract::{MmExtracted, mm_extract_json, mm_extracted_free, mm_extracted_json};
 pub use fetch::{
-    MmResult, mm_fetch, mm_result_body, mm_result_free, mm_result_kind, mm_result_status,
+    MmResult, mm_fetch, mm_result_body, mm_result_final_url, mm_result_free, mm_result_kind,
+    mm_result_plan, mm_result_retry_after, mm_result_status, mm_result_stop_reason,
+    mm_result_warning, mm_result_warning_count,
 };
