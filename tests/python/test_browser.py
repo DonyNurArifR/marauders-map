@@ -1107,3 +1107,59 @@ def test_a_dripping_document_cannot_hold_the_renderer(site: Site, framed: bool) 
     finally:
         stop.set()
         server.close()
+
+
+# --- review round 2: status codes the browser has no name for ----------------
+
+
+def test_an_unknown_5xx_document_is_a_server_error_that_stops_the_host(site: Site) -> None:
+    from marauders_map.browser import BrowserSession
+
+    site.routes["/down"] = Reply("<p>origin error</p>", status=520)
+    site.routes["/next"] = page("never")
+    with BrowserSession(local(browser_timeout=5)) as session:
+        result = session.render(site.url("/down"))
+        later = session.render(site.url("/next"))
+    assert result.status == 520
+    for item in (result, later):
+        assert item.plan.kind == "stop" and item.plan.reason == "server_error"
+    assert site.paths() == ["/down"]
+
+
+@pytest.mark.parametrize("status", [299, 520])
+def test_an_unknown_status_on_a_script_does_not_hang_the_page(site: Site, status: int) -> None:
+    site.routes["/s.js"] = Reply("", status=status, content_type="text/javascript")
+    site.routes["/"] = Reply(
+        '<!DOCTYPE html><div id="root"></div><script src="/s.js"></script>'
+        f"<script>{render_into_root(f'<p>{FILLER}</p>')}</script>"
+    )
+    started = time.monotonic()
+    result = render(site.url("/"), local(browser_timeout=5))
+    assert result.plan.kind == "use_http"
+    assert time.monotonic() - started < 9, "the script request was left paused"
+
+
+def test_a_299_document_renders(site: Site) -> None:
+    site.routes["/"] = Reply(page(f"<main>{FILLER}</main>").body, status=299)
+    result = render(site.url("/"), local(browser_timeout=5))
+    assert result.status == 299 and result.plan.kind == "use_http"
+
+
+def test_a_response_the_browser_will_not_take_is_failed(
+    site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from playwright.sync_api import CDPSession
+
+    real = CDPSession.send
+
+    def send(self: Any, method: str, params: Any = None) -> Any:
+        if method == "Fetch.fulfillRequest":
+            raise RuntimeError("rejected")
+        return real(self, method, params)
+
+    monkeypatch.setattr(CDPSession, "send", send)
+    site.routes["/"] = page(f"<main>{FILLER}</main>")
+    started = time.monotonic()
+    with pytest.raises(BrowserError, match="ERR_FAILED"):
+        render(site.url("/"), local(browser_timeout=8))
+    assert time.monotonic() - started < 7

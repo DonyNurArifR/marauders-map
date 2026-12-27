@@ -451,11 +451,13 @@ class _Worker:
         self.playwright.selectors.register("mmfits", _FITS_ENGINE, content_script=True)
         session = self.browser.new_browser_cdp_session()
 
-        def send(method: str, command: dict[str, Any]) -> None:
+        def send(method: str, command: dict[str, Any]) -> bool:
             try:
                 session.send(method, command)
-            except Exception:  # the request is already gone
-                _log.debug("a paused request vanished")
+            except Exception:  # refused by the browser, or the request is gone
+                _log.debug("%s failed", method)
+                return False
+            return True
 
         def paused(event: dict[str, Any]) -> None:
             if "responseStatusCode" in event or "responseErrorReason" in event:
@@ -479,7 +481,7 @@ class _Worker:
         return self.browser
 
     def answered(
-        self, event: dict[str, Any], session: Any, send: Callable[[str, dict[str, Any]], None]
+        self, event: dict[str, Any], session: Any, send: Callable[[str, dict[str, Any]], bool]
     ) -> None:
         """A response that the page has not seen yet."""
         command: dict[str, Any] = {"requestId": event["requestId"]}
@@ -502,10 +504,14 @@ class _Worker:
             send("Fetch.continueRequest", command)
             return
         command["responseCode"] = status
+        # Without a phrase the browser rejects a code it has no name for.
+        command["responsePhrase"] = str(event.get("responseStatusText") or "Unknown")
+        failed = {"requestId": event["requestId"], "errorReason": "Failed"}
         policy = {"name": "Content-Security-Policy", "value": _CSP}
         if event.get("resourceType") != "Document":
             command["responseHeaders"] = [*headers, policy]
-            send("Fetch.continueResponse", command)
+            if not send("Fetch.continueResponse", command):
+                send("Fetch.failRequest", failed)
             return
         # Chromium has read a document's policy by now: only a response served
         # from here gets the added one.
@@ -513,7 +519,7 @@ class _Worker:
             # The navigation timeout and the end of the render bound this read.
             reply = session.send("Fetch.getResponseBody", {"requestId": event["requestId"]})
         except Exception:  # cut off, too large or too slow
-            send("Fetch.failRequest", {"requestId": event["requestId"], "errorReason": "Failed"})
+            send("Fetch.failRequest", failed)
             return
         body = str(reply["body"])
         if not reply["base64Encoded"]:
@@ -522,7 +528,8 @@ class _Worker:
         framing = ("content-encoding", "content-length", "transfer-encoding")
         kept = [h for h in headers if str(h["name"]).lower() not in framing]
         command["responseHeaders"] = [*kept, policy]
-        send("Fetch.fulfillRequest", {**command, "body": body})
+        if not send("Fetch.fulfillRequest", {**command, "body": body}):
+            send("Fetch.failRequest", failed)
 
     def render(self, url: str, publish: Callable[[FilterProxy], None]) -> FetchResult:
         render = _Render(self.guard, self.stops)
