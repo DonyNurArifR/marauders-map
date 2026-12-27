@@ -10,11 +10,13 @@ import os
 import pathlib
 import re
 import sys
+import weakref
 from collections.abc import Sequence
-from typing import cast
+from dataclasses import replace
+from typing import TYPE_CHECKING, cast
 
 from marauders_map import _native
-from marauders_map.errors import BrowserError, ConfigError, ExtractionError, MaraudersError
+from marauders_map.errors import ConfigError, ExtractionError, MaraudersError
 from marauders_map.schema import Schema
 from marauders_map.types import (
     CrawlError,
@@ -31,6 +33,9 @@ from marauders_map.types import (
     plan_from_native,
     stop_reason_from_native,
 )
+
+if TYPE_CHECKING:
+    from marauders_map.browser import BrowserSession, CrawlFallback
 
 _FIELDS = (
     "connect_timeout",
@@ -233,13 +238,24 @@ def fetch(url: str, config: Config | None = None, *, browser: bool = False) -> F
     The result of a `NeedsBrowser` fetch keeps its HTTP body; test `plan.kind`
     to decide what to do with it.
 
-    Raises `ConfigError` for a bad config, `FetchError` for a failed request or
-    a URL that is not a clean string, and `BrowserError` for `browser=True`,
-    which needs the browser adapter (T4.9).
+    With `browser=True`, a `needs_browser` result is rendered with headless
+    Chromium (PLAN 4.11, needs the `browser` extra) and the rendered page is
+    returned. Every request the page makes passes the SSRF and robots rules,
+    within the limits listed in the README.
+
+    Raises `ConfigError` for a bad config, `FetchError` for a failed request, a
+    URL that is not a clean string or a rendered page over `max_body_bytes`,
+    and `BrowserError` when the browser is missing or fails.
     """
-    if browser:
-        raise BrowserError("browser=True needs the browser adapter, which lands in T4.9")
-    return fetch_result_from_native(_native.fetch(url, _config_options(config)))
+    result = fetch_result_from_native(_native.fetch(url, _config_options(config)))
+    if not browser or result.plan.kind != "needs_browser":
+        return result
+    from marauders_map.browser import BrowserSession
+
+    with BrowserSession(config or Config()) as session:
+        rendered = session.render(result.final_url)
+    warnings = tuple(dict.fromkeys(result.warnings + rendered.warnings))
+    return replace(rendered, url=result.url, warnings=warnings)
 
 
 def _check_result(result: object) -> FetchResult:
@@ -431,13 +447,22 @@ class CrawlIterator:
 
     `_enqueue` is private. It offers URLs to the running crawl, which applies
     scope, dedup, `max_depth`, `max_pages`, robots and SSRF exactly as for links
-    it found itself (PLAN 4.10.4). The browser fallback uses it in T4.10.
+    it found itself (PLAN 4.10.4).
+
+    With `browser=True`, a `needs_browser` page is rendered while you wait in
+    `next()`, one page at a time, and you get the rendered result instead of
+    the placeholder. A render that fails is a `CrawlError` item. The links of a
+    rendered page are offered back to the crawl. A missing or broken browser
+    raises `BrowserError` from `next()`.
     """
 
-    __slots__ = ("_depth", "_native")
+    __slots__ = ("__weakref__", "_depth", "_fallback", "_native")
 
-    def __init__(self, native: _native.CrawlStream) -> None:
+    def __init__(self, native: _native.CrawlStream, fallback: CrawlFallback | None = None) -> None:
         self._native = native
+        self._fallback = fallback
+        if fallback is not None:
+            weakref.finalize(self, fallback.close, wait=False)
         # Depth of the item `__next__` returned last (PLAN 4.10.4). Private: the
         # browser fallback enqueues its links at this depth + 1.
         self._depth = 0
@@ -446,6 +471,22 @@ class CrawlIterator:
         return self
 
     def __next__(self) -> FetchResult | CrawlError:
+        fallback = self._fallback
+        try:
+            item = self._next_item()
+        except StopIteration:
+            if fallback is not None:
+                fallback.close()
+            raise
+        if (
+            fallback is not None
+            and isinstance(item, FetchResult)
+            and item.plan.kind == "needs_browser"
+        ):
+            return fallback.resolve(item, self)
+        return item
+
+    def _next_item(self) -> FetchResult | CrawlError:
         while True:
             state, payload = self._native.poll(_POLL_SECONDS)
             if state in ("item", "error") and payload is not None:
@@ -461,11 +502,20 @@ class CrawlIterator:
     def summary(self) -> CrawlSummary | None:
         """The counts of the crawl, once it has ended; `None` before then or after `close`."""
         data = self._native.summary()
-        return None if data is None else crawl_summary_from_native(data)
+        if data is None:
+            return None
+        summary = crawl_summary_from_native(data)
+        return summary if self._fallback is None else self._fallback.adjust(summary)
+
+    @property
+    def _browser(self) -> BrowserSession | None:
+        return None if self._fallback is None else self._fallback.session
 
     def close(self) -> None:
         """Cancel the crawl. Later calls to `next()` end the iteration."""
         self._native.close()
+        if self._fallback is not None:
+            self._fallback.close()
 
     def __enter__(self) -> CrawlIterator:
         return self
@@ -516,7 +566,7 @@ def crawl(
     Raises `TypeError` when `seeds` is not a list or tuple of str, `ConfigError`
     for a bad config or more than 10,000 seeds, `FetchError` naming the index of
     a seed that is not a clean http or https URL, and `BrowserError` for
-    `browser=True`, which needs the browser adapter (T4.9).
+    `browser=True` without the `browser` extra or with `Config.proxy` set.
     """
     if not isinstance(seeds, (list, tuple)):
         raise TypeError(f"seeds must be a list or tuple of str, not {type(seeds).__name__}")
@@ -525,10 +575,13 @@ def crawl(
     for seed in seeds:
         if not isinstance(seed, str):
             raise TypeError("every seed must be a str")
-    if browser:
-        raise BrowserError("browser=True needs the browser adapter, which lands in T4.9")
     options = _config_options(config)
-    return CrawlIterator(_native.CrawlStream(list(seeds), options))
+    fallback = None
+    if browser:
+        from marauders_map.browser import CrawlFallback
+
+        fallback = CrawlFallback(config or Config())
+    return CrawlIterator(_native.CrawlStream(list(seeds), options), fallback)
 
 
 __all__ = [

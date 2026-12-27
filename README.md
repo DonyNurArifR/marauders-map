@@ -21,7 +21,8 @@ A Python web scraping library with a Rust core. It fetches public web pages, cla
 | Field extraction (CSS, embedded JSON) | yes | yes |
 | Crawling (scope, depth and page limits, sitemaps) | yes | yes |
 | Response cache (in memory, per process) | yes | yes |
-| Browser rendering, command line tool | not yet | not yet |
+| Browser rendering (headless Chromium, optional) | – | yes |
+| Command line tool | not yet | not yet |
 
 ## Build from source
 
@@ -99,7 +100,41 @@ Links are followed within `follow_scope` (the same host by default), up to `max_
 
 Pass `cache=True` to `Config` to keep successful pages in memory for `cache_ttl` seconds (one hour by default). Calls with the same `cache_max_bytes` share the cache. Responses that set cookies, stops and skips are never cached. The cache is not on disk yet.
 
-Limits of the crawl: pages are fetched over plain HTTP, so links that appear only after JavaScript runs are not found. A page that needs a browser is returned with its plan (`needs_browser`) and its links are not followed. `browser=True` is not available yet.
+By default pages are fetched without JavaScript. A page that needs a browser is returned with its plan (`needs_browser`) and its links are not followed. Pass `browser=True` to render such pages.
+
+### Render pages that need a browser
+
+```sh
+uv pip install -e ".[dev,browser]"
+playwright install chromium        # once
+python -m marauders_map.doctor     # checks that Chromium starts
+```
+
+```python
+result = fetch("https://example.com/app", browser=True)
+
+with crawl(["https://example.com/"], browser=True) as pages:
+    for item in pages:
+        ...
+```
+
+Plain HTTP is still tried first; only a `needs_browser` page is rendered, one fresh browser context per URL. A crawl renders one page at a time and follows the links it finds in the rendered page. Links that appear only after a click or scroll are not found. A challenge, CAPTCHA, login wall or blocked response after rendering is a stop: the page is not interacted with, and no fingerprint is changed and no script added to hide the browser.
+
+#### What a rendered page may reach
+
+All HTTP and TCP traffic of the browser goes through a filtering proxy on loopback that runs inside your process. It resolves names with the same SSRF rules as `fetch` and connects only to the addresses it checked. On top of that, each request and redirect hop is checked against SSRF and `robots.txt` before it is sent. WebSockets are refused: those of the page and its frames by Playwright, and `ws`/`wss` from web workers by a `Content-Security-Policy: connect-src http: https: data: blob:` added to documents and worker scripts (it only tightens the site's own policy). Popups are closed, service workers are blocked, downloads are refused, and only `GET`, `HEAD` and `OPTIONS` are sent, so a page that loads its data with `POST` renders incompletely.
+
+A host that answers 401, 403, 429, a challenge or a server error, to a page or to anything the page loads, gets nothing more from that browser session or crawl. This memory is not shared between separate `fetch()` calls.
+
+Chromium runs with its sandbox. If the system does not allow that, rendering fails with a `BrowserError` that says so; it is never retried without the sandbox. On Ubuntu, allow it with `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`. If you accept that a page exploiting a browser bug would then run on your machine, set `MARAUDERS_BROWSER_NO_SANDBOX=1`; every result then carries a warning.
+
+Known gaps and limits:
+
+- Chromium's speculation-rules prefetch and prerender requests are not visible to request interception. Over `https` they pass the SSRF check but **not** the `robots.txt` check.
+- A rendered page loads its scripts, images and other resources like a browser does: `per_host_delay` and Crawl-delay space the page visits, not each resource. One page is limited to 500 requests and to five times `max_body_bytes` downloaded.
+- WebRTC and QUIC (UDP, which a proxy cannot carry) are switched off with Chromium flags. The protection depends on Chromium honouring them.
+- With `ssrf="allow"` the proxy connects by name, with no address check.
+- `Config.proxy` cannot be combined with `browser=True`. `Config.accept`, `cookies` and the response cache do not apply to rendered pages.
 
 ## Develop
 
@@ -111,7 +146,7 @@ ruff check python tests
 mypy --strict python
 ```
 
-CI runs on Linux and Windows. macOS is tested locally.
+CI runs on Linux and Windows; the browser tests run on Linux. macOS is tested locally. Browser tests are skipped when Playwright or Chromium is missing, unless `MARAUDERS_REQUIRE_BROWSER=1`.
 
 Design notes are in [`docs/adr/`](docs/adr/).
 
@@ -120,7 +155,7 @@ Design notes are in [`docs/adr/`](docs/adr/).
 - No CAPTCHA solving, fingerprint spoofing or anti-bot evasion.
 - No login handling and no access to private or paid content.
 - GET requests only.
-- Crawling does not render JavaScript. Pages that need a browser are returned as `needs_browser` and their links are not followed.
+- JavaScript runs only with `browser=True` (optional `browser` extra, Chromium only).
 - Schema selectors are a restricted subset of CSS, to keep hostile pages from stalling extraction. XPath is not supported.
 
 ## License

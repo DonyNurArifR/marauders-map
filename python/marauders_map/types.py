@@ -232,7 +232,7 @@ class CrawlSummary:
 
     `pages_ok + sum(pages_stopped.values()) + pages_skipped + pages_needs_browser
     + errors` equals the number of items the crawl yielded. `pages_stopped` counts
-    stops per reason name (for example `robots_disallowed`). `from_cache` counts
+    stops per reason name (for example `RobotsDisallowed`). `from_cache` counts
     the `pages_ok` served from the cache. `elapsed` is in seconds.
     """
 

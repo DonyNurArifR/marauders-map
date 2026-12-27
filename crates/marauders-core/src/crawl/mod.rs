@@ -183,6 +183,8 @@ pub(crate) fn is_host_stop(reason: &StopReason) -> bool {
 /// order. When it ends, [`summary`](Self::summary) is available. Dropping it
 /// cancels the crawl: no new request starts, and in-flight tasks are aborted.
 pub struct CrawlStream {
+    /// The run's host stops, shared with the loop.
+    gate: Arc<HostGate>,
     rx: mpsc::Receiver<Event>,
     commands: mpsc::UnboundedSender<Command>,
     /// URLs accepted by `enqueue` and not yet offered (shared with the loop).
@@ -237,6 +239,27 @@ impl CrawlStream {
     /// only: dropping the channels there can wake the parent's I/O driver.
     pub fn leak(self) {
         std::mem::forget(self);
+    }
+
+    /// Ends `url`'s host for this run, as a stop seen by the crawl itself
+    /// would (4.10): the browser adapter reports a challenge, CAPTCHA, login
+    /// wall or rate limit it saw after rendering. Later requests to the host
+    /// are refused with `reason` without being sent. A stop that applies to one
+    /// path or chain (robots, redirect limit) changes nothing.
+    pub fn stop_host(&self, url: &Url, reason: StopReason) {
+        if let Some(host) = url.host_str()
+            && is_host_stop(&reason)
+        {
+            self.gate.insert(host, reason);
+        }
+    }
+
+    /// The stop that ended `url`'s host in this run, if any: the gate the crawl
+    /// itself consults before each request. The browser adapter consults it
+    /// before rendering.
+    #[must_use]
+    pub fn host_stop(&self, url: &Url) -> Option<StopReason> {
+        self.gate.get(url.host_str()?)
     }
 
     /// Offers URLs to the running crawl (PLAN 4.10.4). Each URL is parsed with
@@ -446,6 +469,7 @@ pub(crate) fn crawl_with(
     let (commands, command_rx) = mpsc::unbounded_channel();
     let pending = Arc::new(AtomicUsize::new(0));
     let anchor = seeds.first().cloned();
+    let stops = Arc::clone(&gate);
     let shared = Shared { guard, pause, gate };
     let ports = Ports {
         tx,
@@ -454,6 +478,7 @@ pub(crate) fn crawl_with(
     };
     let handle = runtime::runtime()?.spawn(run(shared, seeds, ports));
     Ok(CrawlStream {
+        gate: stops,
         rx,
         commands,
         pending,

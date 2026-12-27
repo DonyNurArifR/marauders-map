@@ -8,6 +8,7 @@
 //! with the GIL released. Core
 //! events reach Python `logging` through `pyo3-log` under `marauders_map.*`.
 
+mod browser;
 mod convert;
 mod crawl_iter;
 mod errors;
@@ -78,19 +79,22 @@ fn classify(
 }
 
 /// Returns the plan for a response body as a dict (see `_native.pyi`). The GIL
-/// is released while the body is parsed.
+/// is released while the body is parsed. `rendered` marks a body the browser
+/// rendered, which is never sent back to the browser (G67).
 #[pyfunction]
+#[pyo3(signature = (final_url, status, headers, body, rendered = false))]
 fn plan<'py>(
     py: Python<'py>,
     final_url: &Bound<'py, PyAny>,
     status: &Bound<'py, PyAny>,
     headers: &Bound<'py, PyAny>,
     body: &Bound<'py, PyAny>,
+    rendered: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let response = convert::read_response(final_url, status, headers, body)
         .map_err(|e| errors::to_py(py, &e))?;
     let plan = py
-        .detach(|| convert::plan_response(&response))
+        .detach(|| convert::plan_response(&response, rendered))
         .map_err(|e| errors::to_py(py, &e))?;
     convert::plan_dict(py, &plan)
 }
@@ -112,6 +116,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(check_request, m)?)?;
     m.add_function(wrap_pyfunction!(classify, m)?)?;
     m.add_function(wrap_pyfunction!(plan, m)?)?;
+    browser::register(m)?;
     extract::register(m)?;
     crawl_iter::register(m)?;
     Ok(())

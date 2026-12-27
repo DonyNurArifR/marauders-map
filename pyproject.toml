@@ -26,7 +26,8 @@ classifiers = [
 dependencies = []
 
 [project.optional-dependencies]
-browser = ["playwright"]
+# 1.48 added WebSocket routing, which the adapter needs.
+browser = ["playwright>=1.48,<2"]
 cli = ["typer"]
 # Development tools. Pinned so CI and local runs use the same versions.
 dev = [
@@ -37,6 +38,7 @@ dev = [
     "maturin==1.17.1",
     "mypy==2.5.0",
     "pip-audit==2.10.1; python_version >= '3.11'",
+    "playwright==1.66.1",
     "pytest==9.2.0",
     "pytest-cov==7.1.0",
     "ruff==0.17.8",

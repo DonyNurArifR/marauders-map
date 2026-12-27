@@ -82,6 +82,16 @@ pub(crate) fn check_request_with(
     run_check(&guard, url)
 }
 
+fn require_http(url: &Url) -> Result<(), Error> {
+    if matches!(url.scheme(), "http" | "https") {
+        return Ok(());
+    }
+    Err(Error::InvalidUrl(format!(
+        "scheme {} is not http or https",
+        url.scheme()
+    )))
+}
+
 fn run_check(guard: &RunGuard, url: &Url) -> Result<Option<StopReason>, Error> {
     let decision = runtime::block_on(guard.check(url))??;
     Ok(decision.stop)
@@ -153,12 +163,18 @@ impl RunGuard {
     /// host does not resolve, [`Error::Timeout`] when DNS exceeds
     /// `connect_timeout`.
     pub async fn check(&self, url: &Url) -> Result<Decision, Error> {
-        if !matches!(url.scheme(), "http" | "https") {
-            return Err(Error::InvalidUrl(format!(
-                "scheme {} is not http or https",
-                url.scheme()
-            )));
-        }
+        Ok(self.check_with_addresses(url).await?.0)
+    }
+
+    /// [`check`](Self::check) for a caller that opens its own connection (the
+    /// browser adapter's proxy): also returns the validated addresses, which
+    /// the caller must connect to. The list is empty when the URL is refused,
+    /// and when `ssrf = allow` (nothing was resolved).
+    ///
+    /// # Errors
+    /// As [`check`](Self::check).
+    pub async fn check_with_addresses(&self, url: &Url) -> Result<(Decision, Vec<IpAddr>), Error> {
+        require_http(url)?;
         let mut warnings = self.cfg.policy_warnings();
         // 4.9.4: every result carries this, including SSRF refusals.
         if self.cfg.ssrf == SsrfMode::Block && !pinning::proxy_pins(&self.cfg) {
@@ -166,13 +182,14 @@ impl RunGuard {
         }
         let addrs = match self.admit(url).await? {
             Admission::Refused(addr) => {
-                return Ok(Decision {
+                let refused = Decision {
                     stop: Some(StopReason::SsrfBlocked {
                         address: addr.to_string(),
                     }),
                     warnings,
                     crawl_delay: None,
-                });
+                };
+                return Ok((refused, Vec::new()));
             }
             Admission::Passed(addrs) => addrs,
         };
@@ -183,19 +200,44 @@ impl RunGuard {
             crawl_delay = rules.crawl_delay;
             let token = robots::agent_token(&self.cfg.user_agent);
             if let Some(stop) = rules.stop_for(url, &token) {
-                return Ok(Decision {
+                let refused = Decision {
                     stop: Some(stop),
                     warnings,
                     crawl_delay,
-                });
+                };
+                return Ok((refused, Vec::new()));
             }
         }
         // Written last, so the pin is as fresh as possible before the send.
         self.pin_for(url, &addrs);
-        Ok(Decision {
+        let passed = Decision {
             stop: None,
             warnings,
             crawl_delay,
+        };
+        Ok((passed, addrs))
+    }
+
+    /// The SSRF check alone (4.9.2), without robots: for a connection whose
+    /// path is not visible (a TLS tunnel). The robots check for the URLs sent
+    /// through it is the caller's job.
+    ///
+    /// # Errors
+    /// As [`check`](Self::check).
+    pub async fn check_address(&self, url: &Url) -> Result<(Decision, Vec<IpAddr>), Error> {
+        require_http(url)?;
+        let mut decision = Decision {
+            warnings: self.cfg.policy_warnings(),
+            ..Decision::default()
+        };
+        Ok(match self.admit(url).await? {
+            Admission::Refused(addr) => {
+                decision.stop = Some(StopReason::SsrfBlocked {
+                    address: addr.to_string(),
+                });
+                (decision, Vec::new())
+            }
+            Admission::Passed(addrs) => (decision, addrs),
         })
     }
 
@@ -502,6 +544,36 @@ mod tests {
         let url = Url::parse("ftp://example.test/").unwrap();
         let err = block_on(g.check(&url)).unwrap().unwrap_err();
         assert!(matches!(err, Error::InvalidUrl(_)));
+    }
+
+    #[test]
+    fn check_with_addresses_returns_the_validated_list() {
+        let t = Arc::new(FakeTransport::default());
+        t.reply("https://example.test/robots.txt", 404, &[], b"");
+        let g = guard(Config::default(), &t, &resolver());
+        let url = Url::parse("https://example.test/page").unwrap();
+        let (d, addrs) = block_on(g.check_with_addresses(&url)).unwrap().unwrap();
+        assert_eq!(d.stop, None);
+        assert_eq!(addrs, vec![ip("93.184.216.34")]);
+    }
+
+    #[test]
+    fn check_address_ignores_robots_and_refuses_private() {
+        let t = Arc::new(FakeTransport::default());
+        let r = Arc::new(
+            MapResolver::default()
+                .with("internal.test", &["10.0.0.5"])
+                .with("example.test", &["93.184.216.34"]),
+        );
+        let g = guard(Config::default(), &t, &r);
+        let url = Url::parse("https://example.test/").unwrap();
+        let (d, addrs) = block_on(g.check_address(&url)).unwrap().unwrap();
+        assert_eq!((d.stop, addrs), (None, vec![ip("93.184.216.34")]));
+        assert!(t.sent().is_empty(), "no robots request");
+        let url = Url::parse("https://internal.test/").unwrap();
+        let (d, addrs) = block_on(g.check_address(&url)).unwrap().unwrap();
+        assert!(matches!(d.stop, Some(StopReason::SsrfBlocked { .. })));
+        assert!(addrs.is_empty());
     }
 
     #[test]

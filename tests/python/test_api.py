@@ -117,9 +117,12 @@ def test_cache_option_is_a_bool() -> None:
         Config(cache="yes")  # type: ignore[arg-type]
 
 
-def test_browser_true_raises_browser_error(server: ServerHandle) -> None:
-    with pytest.raises(BrowserError):
-        fetch(f"{server.base}/f/static/", LOCAL, browser=True)
+def test_browser_true_without_playwright_raises_browser_error(
+    server: ServerHandle, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(sys.modules, "playwright", None)
+    with pytest.raises(BrowserError, match="playwright install chromium"):
+        fetch(f"{server.base}/f/spa_shell/", LOCAL, browser=True)
 
 
 def test_durations_are_checked_not_overflowed() -> None:
