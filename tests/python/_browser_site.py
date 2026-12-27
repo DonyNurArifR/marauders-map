@@ -40,7 +40,7 @@ def _unavailable() -> str | None:
     try:
         from playwright.sync_api import sync_playwright
     except ImportError:
-        return "playwright is not installed (pip install 'marauders-map[browser]')"
+        return "playwright is not installed (pip install 'marauders-scrape[browser]')"
     path = browsers_path()
     if path:
         os.environ["PLAYWRIGHT_BROWSERS_PATH"] = path

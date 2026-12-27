@@ -51,7 +51,7 @@ _MAX_DELAY = 60.0
 _MIN_TIMEOUT = 1.0
 _MAX_TIMEOUT = 300.0
 _RANK = {OK: 0, STOPPED: 1, ERROR: 2, USAGE: 3}
-_INSTALL = "marauders needs the cli extra; install it with: pip install 'marauders-map[cli]'"
+_INSTALL = "marauders needs the cli extra; install it with: pip install 'marauders-scrape[cli]'"
 _SCOPES = {"same-host": "same_host", "same-domain": "same_domain", "any": "any"}
 _LOG_LEVELS = {
     "error": logging.ERROR,

@@ -10,7 +10,7 @@ runs these steps in order, and a failure stops everything after it:
 4. Download from TestPyPI on Linux x86_64, Linux aarch64, Linux musl and Windows,
    compare with the build, install and smoke-test.
 5. Publish `marauders-core` to crates.io.
-6. Publish `marauders-map` to PyPI.
+6. Publish `marauders-scrape` to PyPI.
 
 macOS has no CI runners and no wheels. Check a source install on a Mac by hand.
 
@@ -37,7 +37,7 @@ add a trusted publisher. While the project does not exist yet, this is a
 
 | Field | Value |
 |---|---|
-| Project name | `marauders-map` |
+| Project name | `marauders-scrape` |
 | Owner | `DonyNurArifR` |
 | Repository | `marauders-map` |
 | Workflow | `release.yml` |
@@ -66,7 +66,7 @@ not check them.
 - Date the `CHANGELOG.md` entry (`## [0.1.0] - YYYY-MM-DD`).
 - Update the status and install text in `README.md`. It becomes the PyPI project
   page, and it must no longer say the package is not on PyPI.
-- Check that `marauders-map` (PyPI and TestPyPI) and `marauders-core` (crates.io)
+- Check that `marauders-scrape` (PyPI and TestPyPI) and `marauders-core` (crates.io)
   are still free.
 
 ## Dry run

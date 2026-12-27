@@ -15,7 +15,7 @@ def test_doctor_reports_missing_playwright(monkeypatch: pytest.MonkeyPatch) -> N
     monkeypatch.setitem(sys.modules, "playwright.sync_api", None)
     ok, message = doctor.check_browser()
     assert not ok
-    assert "marauders-map[browser]" in message and "playwright install chromium" in message
+    assert "marauders-scrape[browser]" in message and "playwright install chromium" in message
 
 
 def test_doctor_reports_missing_chromium(

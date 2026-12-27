@@ -3,7 +3,7 @@ requires = ["maturin==1.17.1"]
 build-backend = "maturin"
 
 [project]
-name = "marauders-map"
+name = "marauders-scrape"
 # The version comes from the workspace Cargo.toml (`[workspace.package]`).
 dynamic = ["version"]
 description = "Web scraping library with a Rust core"

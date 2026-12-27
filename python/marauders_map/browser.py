@@ -61,7 +61,7 @@ if TYPE_CHECKING:
 _log = logging.getLogger(__name__)
 
 INSTALL_HINT = (
-    "install it with: pip install 'marauders-map[browser]' && playwright install chromium"
+    "install it with: pip install 'marauders-scrape[browser]' && playwright install chromium"
 )
 
 # Fixed cap on the wait after navigation, and on reading the

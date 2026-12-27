@@ -56,10 +56,11 @@ not try to get around the refusal.
 
 ## Install
 
-You need Python 3.10 or newer.
+You need Python 3.10 or newer. The package is published as `marauders-scrape`;
+you import it as `marauders_map`.
 
 ```sh
-python -m pip install "marauders-map[cli]"   # the library and the marauders command
+python -m pip install "marauders-scrape[cli]"   # the library and the marauders command
 ```
 
 Prebuilt wheels cover Linux (x86_64 and arm64 with glibc 2.17 or newer, x86_64
