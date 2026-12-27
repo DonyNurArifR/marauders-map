@@ -470,7 +470,7 @@ expect.
 | Browser sandbox | On by default. Off only with `MARAUDERS_BROWSER_NO_SANDBOX=1`, which adds a warning to every result. |
 | Disk cache | Implemented in the Rust core. Python uses the memory store only. |
 | Cache key | Method, normalized URL, `accept`, `user_agent`, `max_body_bytes`, `max_dom_nodes`, `cookies` and `proxy`. |
-| Cache stores | Only 2xx results that were not redirected, with a body and no `Set-Cookie` header. |
+| Cache stores | Only 2xx results that were not redirected, with a body, no `Set-Cookie` header, a request without cookies, and no `Vary` on `Cookie`, `Authorization` or `*`. A request that carries a cookie is not served from the cache. |
 | Python versions | CI runs 3.10 and 3.13. 3.11 and 3.12 are declared but not run in CI. |
 | Platforms | CI runs Linux x86_64 and arm64 and Windows. macOS is tested locally only. Musl is not tested. |
 | CLI crawl JSON | `--json` prints one object with `items` and `summary`, in addition to `--jsonl` and `--csv`. |

@@ -130,6 +130,12 @@ pub trait Transport: Send + Sync {
     /// Records the validated addresses for `host`. The guard calls this right
     /// before the request to that host is sent.
     fn pin(&self, host: &str, addrs: &[IpAddr]);
+
+    /// `true` if a request to `url` sent now would carry a cookie. Such a
+    /// response belongs to one session and is never cached or served from it.
+    fn sends_cookies(&self, _url: &Url) -> bool {
+        false
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -252,6 +258,7 @@ pub struct ReqwestTransport {
     client: reqwest::Client,
     table: Arc<PinTable>,
     pinning: bool,
+    jar: Option<Arc<PslCookieStore>>,
 }
 
 impl ReqwestTransport {
@@ -277,8 +284,13 @@ impl ReqwestTransport {
             .connect_timeout(cfg.connect_timeout)
             .read_timeout(cfg.read_idle_timeout)
             .user_agent(cfg.user_agent.clone());
-        if cfg.cookies {
-            builder = builder.cookie_provider(Arc::new(PslCookieStore::new()?));
+        let jar = if cfg.cookies {
+            Some(Arc::new(PslCookieStore::new()?))
+        } else {
+            None
+        };
+        if let Some(jar) = &jar {
+            builder = builder.cookie_provider(Arc::clone(jar));
         }
         if let Some(proxy) = &cfg.proxy {
             let p = reqwest::Proxy::all(proxy.as_str())
@@ -292,6 +304,7 @@ impl ReqwestTransport {
             client,
             table,
             pinning: proxy_pins(cfg),
+            jar,
         })
     }
 }
@@ -340,6 +353,12 @@ impl BodySource for ReqwestBody {
 }
 
 impl Transport for ReqwestTransport {
+    fn sends_cookies(&self, url: &Url) -> bool {
+        self.jar
+            .as_ref()
+            .is_some_and(|jar| reqwest::cookie::CookieStore::cookies(jar.as_ref(), url).is_some())
+    }
+
     fn get(&self, req: GetRequest) -> BoxFuture<'_, Result<Head, Error>> {
         Box::pin(async move {
             let timeout = req.timeout;

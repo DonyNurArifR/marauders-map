@@ -1765,3 +1765,89 @@ fn probe_searches_what_arrived_before_an_error_or_a_stall() {
         assert_eq!(t.sent().len(), 1, "{host}");
     }
 }
+
+// ---- The cache never crosses a session ----
+
+/// A loopback site: `/login` sets a session cookie and links to `/acct`, whose
+/// body names the cookie it was sent. `/vary?X` answers with `Vary: X`.
+fn session_site() -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let target = request.split(' ').nth(1).unwrap_or("/");
+                let filler = "Lorem ipsum dolor sit amet, consectetur. ".repeat(8);
+                let mut extra = String::new();
+                let mut body = format!("<p>{filler}</p>");
+                if target == "/login" {
+                    extra.push_str("Set-Cookie: sid=ONE; Path=/\r\n");
+                    body.push_str("<a href=\"/acct\">account</a>");
+                } else if let Some(vary) = target.strip_prefix("/vary?") {
+                    extra = format!("Vary: {vary}\r\n");
+                } else if request.to_ascii_lowercase().contains("sid=one") {
+                    body.push_str("<b>signed in</b>");
+                }
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            });
+        }
+    });
+    base
+}
+
+fn cached_cfg() -> Config {
+    live()
+        .per_host_delay(Duration::ZERO)
+        .cache(Some(Arc::new(crate::cache::MemoryCache::new(64, 1 << 20))))
+        .build()
+        .unwrap()
+}
+
+fn crawl_all(seed: &str, cfg: &Config) -> Vec<FetchResult> {
+    crate::crawl::crawl(vec![Url::parse(seed).unwrap()], cfg)
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+#[test]
+fn a_page_fetched_with_a_cookie_is_not_cached() {
+    let base = session_site();
+    let cfg = cached_cfg();
+    let first = crawl_all(&format!("{base}/login"), &cfg);
+    assert!(first.iter().any(|r| r.body.as_deref().unwrap().contains("signed in")));
+    let second = fetch(&Url::parse(&format!("{base}/acct")).unwrap(), &cfg).unwrap();
+    assert!(!second.from_cache, "a session's page was served to another run");
+    assert!(!second.body.unwrap().contains("signed in"));
+}
+
+#[test]
+fn a_cached_page_is_not_served_to_a_request_with_a_cookie() {
+    let base = session_site();
+    let cfg = cached_cfg();
+    fetch(&Url::parse(&format!("{base}/acct")).unwrap(), &cfg).unwrap();
+    let run = crawl_all(&format!("{base}/login"), &cfg);
+    let acct = run.iter().find(|r| r.url.path() == "/acct").unwrap();
+    assert!(!acct.from_cache);
+    assert!(acct.body.as_deref().unwrap().contains("signed in"));
+}
+
+#[test]
+fn a_response_that_varies_by_credentials_is_not_cached() {
+    let base = session_site();
+    let cfg = cached_cfg();
+    for vary in ["Cookie", "Accept-Encoding,%20authorization", "*"] {
+        let target = Url::parse(&format!("{base}/vary?{}", vary.replace("%20", ""))).unwrap();
+        fetch(&target, &cfg).unwrap();
+        assert!(!fetch(&target, &cfg).unwrap().from_cache, "Vary: {vary}");
+    }
+}

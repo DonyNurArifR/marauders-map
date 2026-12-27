@@ -277,6 +277,7 @@ async fn load(
         result,
         raw,
         stop_hop,
+        ..
     } = fetch_raw_with(guard, pause, url, gate)
         .await
         .map_err(|e| Failure::Message(error_message(&e)))?;

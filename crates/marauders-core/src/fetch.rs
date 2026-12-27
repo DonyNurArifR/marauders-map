@@ -24,6 +24,7 @@ use std::fmt::Write as _;
 use std::future::Future;
 use std::hash::{BuildHasher, Hasher};
 use std::pin::pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -95,6 +96,8 @@ pub(crate) struct Fetched {
     /// The hop where a stop happened, for stop results only. Host-level
     /// stops (sitemaps) are recorded against this URL's host.
     pub(crate) stop_hop: Option<Url>,
+    /// A request of this call carried a cookie.
+    cookied: bool,
 }
 
 fn plain(result: FetchResult) -> Fetched {
@@ -102,6 +105,7 @@ fn plain(result: FetchResult) -> Fetched {
         result,
         raw: None,
         stop_hop: None,
+        cookied: false,
     }
 }
 
@@ -148,6 +152,7 @@ fn stopped(result: FetchResult, hop: &Url) -> Fetched {
         result,
         raw: None,
         stop_hop: Some(hop.clone()),
+        cookied: false,
     }
 }
 
@@ -341,7 +346,9 @@ async fn fetch_mode(
         plan = tracing::field::Empty,
         elapsed_ms = tracing::field::Empty,
     );
-    let run = fetch_inner(guard, pause, url, &deadline, mode, gate).instrument(span.clone());
+    let cookied = AtomicBool::new(false);
+    let run = fetch_inner(guard, pause, url, &deadline, mode, gate, &cookied)
+        .instrument(span.clone());
     let mut run = pin!(run);
     let result = loop {
         match tokio::time::timeout_at(deadline.at(), run.as_mut()).await {
@@ -351,6 +358,10 @@ async fn fetch_mode(
             Err(_) => {}
         }
     };
+    let result = result.map(|mut fetched: Fetched| {
+        fetched.cookied = cookied.load(Ordering::Relaxed);
+        fetched
+    });
     // Ends the fetch's entry in the crawl's dispatch record, if it never reached
     // its spacing point (cache hit, refusal, stop, error).
     gate.start(url);
@@ -379,6 +390,7 @@ async fn fetch_inner(
     deadline: &Deadline,
     mode: Mode,
     gate: &HostGate,
+    cookied: &AtomicBool,
 ) -> Result<Fetched, Error> {
     let cfg = &guard.cfg;
     let mut request_url = normalize(url.as_str())?;
@@ -429,6 +441,7 @@ async fn fetch_inner(
             slot: &slot,
             url: &current,
             spacing: delay,
+            cookied,
         };
         let sending = clear_to_send(hop, deadline, gate).await?;
         // The host may have stopped while this hop waited for its slot.
@@ -540,6 +553,7 @@ fn raw_body(
         result: finish(request_url, current, status, headers, outcome, warnings),
         raw: Some(body),
         stop_hop: None,
+        cookied: false,
     })
 }
 
@@ -670,6 +684,16 @@ struct Slotted<'a> {
     slot: &'a HostSlot,
     url: &'a Url,
     spacing: Duration,
+    /// Set when an attempt is sent with a cookie.
+    cookied: &'a AtomicBool,
+}
+
+impl Slotted<'_> {
+    fn note_cookies(&self, guard: &RunGuard) {
+        if guard.transport.sends_cookies(self.url) {
+            self.cookied.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
 /// Refusal for a hop to a host stopped earlier in the run: a stop
@@ -703,6 +727,10 @@ async fn serve_cached(
     deadline: &Deadline,
     warnings: &[String],
 ) -> Result<Option<Fetched>, Error> {
+    // A request with a cookie asks for this session's page, not a stored one.
+    if guard.transport.sends_cookies(request_url) {
+        return Ok(None);
+    }
     let Some(entry) = cache::lookup(&guard.cfg, request_url).await else {
         return Ok(None);
     };
@@ -724,6 +752,10 @@ async fn serve_cached(
 /// A stored page as a result: kind and plan recomputed from the stored
 /// response. `None` unless the plan is `UseHttp`.
 fn from_entry(url: &Url, entry: CacheEntry, warnings: Vec<String>) -> Option<FetchResult> {
+    // A store may hold an entry written under older rules.
+    if not_storable(&entry.headers) {
+        return None;
+    }
     let media = header_of(&entry.headers, "content-type")
         .map_or_else(|| "text/html".to_owned(), decode::media_type);
     let (kind, page_plan) = {
@@ -760,7 +792,7 @@ fn from_entry(url: &Url, entry: CacheEntry, warnings: Vec<String>) -> Option<Fet
 /// Stops, skips and errors are never stored.
 fn cacheable(fetched: &Fetched) -> Option<CacheEntry> {
     let result = &fetched.result;
-    if fetched.stop_hop.is_some() || result.from_cache || result.url != result.final_url {
+    if fetched.stop_hop.is_some() || fetched.cookied || result.from_cache || result.url != result.final_url {
         return None;
     }
     if !(200..300).contains(&result.status) || !matches!(result.plan, FetchPlan::UseHttp) {
@@ -784,8 +816,9 @@ fn cacheable(fetched: &Fetched) -> Option<CacheEntry> {
     })
 }
 
-/// `Cache-Control` `no-store` or `private`, or `Vary: *`: the response is for
-/// one client, or cannot be matched later, so it is never stored (fix round 1).
+/// `Cache-Control` `no-store` or `private`, or a `Vary` naming `*`, `Cookie` or
+/// `Authorization`: the response is for one client, or cannot be matched later,
+/// so it is never stored or served.
 fn not_storable(headers: &[(String, String)]) -> bool {
     headers.iter().any(|(name, value)| {
         if name.eq_ignore_ascii_case("cache-control") {
@@ -802,7 +835,11 @@ fn not_storable(headers: &[(String, String)]) -> bool {
                 })
                 .any(|name| name == "no-store" || name == "private")
         } else if name.eq_ignore_ascii_case("vary") {
-            value.split(',').any(|token| token.trim() == "*")
+            value.split(',').map(str::trim).any(|token| {
+                token == "*"
+                    || token.eq_ignore_ascii_case("cookie")
+                    || token.eq_ignore_ascii_case("authorization")
+            })
         } else {
             false
         }
@@ -1089,6 +1126,8 @@ async fn send_with_retries(
         if remaining.is_zero() {
             return Err(deadline.expired());
         }
+        // Read before and after: another request may set a cookie meanwhile.
+        hop.note_cookies(guard);
         let sent = guard
             .transport
             .get(GetRequest {
@@ -1098,6 +1137,7 @@ async fn send_with_retries(
                 max_body_bytes: cfg.max_body_bytes,
             })
             .await;
+        hop.note_cookies(guard);
         // The head is here, or never will be: the host's delay counts from now.
         drop(sending);
         let result = match sent {

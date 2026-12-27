@@ -165,7 +165,9 @@ print(pages.summary)   # counts, available once the crawl has ended
   `max_depth` and `max_pages`. Each URL gets the same robots, SSRF and per-host checks as `fetch`.
 - A stop is an item, not an exception. Leaving the `with` block cancels the crawl.
 - `cache=True` in `Config` keeps successful pages in memory for `cache_ttl` seconds (one hour by default).
-  Pages that set cookies, stops and skips are not cached. The cache is not on disk.
+  Pages that set cookies, stops and skips are not cached. A page is also not cached, or served
+  from the cache, when its request carries a cookie or its `Vary` names `Cookie`,
+  `Authorization` or `*`. The cache is not on disk.
 
 ### Pages that need a browser
 
