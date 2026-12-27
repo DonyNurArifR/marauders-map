@@ -1459,3 +1459,41 @@ def test_a_host_deferred_by_retry_after_is_not_sent_to(site: Site) -> None:
     checked = _native.Guard(local(robots="respect")._options()).check(site.url("/page"))
     assert checked["stop"]["reason"] == "rate_limited"
     assert len(site.paths()) == sent
+
+
+def test_a_browser_stop_keeps_status_and_retry_after_in_the_crawl_gate(site: Site) -> None:
+    site.routes["/"] = spa("fetch('/api');")
+    site.routes["/api"] = Reply(status=503, headers=(("Retry-After", "30"),))
+    cfg = local(browser_wait_selector="#never")
+    with crawl([site.url("/")], cfg, browser=True) as crawler:
+        list(crawler)
+        stop = crawler._native.host_stopped(site.url("/"))
+    assert stop is not None and stop["reason"] == "rate_limited"
+    assert stop["retry_after_secs"] == 30
+
+
+def test_a_browser_server_error_keeps_its_status_in_the_crawl_gate(site: Site) -> None:
+    site.routes["/"] = spa("fetch('/api');")
+    site.routes["/api"] = Reply(status=502)
+    with crawl([site.url("/")], local(browser_wait_selector="#never"), browser=True) as crawler:
+        list(crawler)
+        stop = crawler._native.host_stopped(site.url("/"))
+    assert stop is not None and stop["reason"] == "server_error"
+    assert stop["status"] == 502
+
+
+@pytest.mark.parametrize("case", ["robots", "ssrf", "401"])
+def test_browser_and_http_report_the_same_kind_for_a_refusal(site: Site, case: str) -> None:
+    options: dict[str, Any] = {}
+    if case == "robots":
+        site.routes["/robots.txt"] = Reply("User-agent: *\nDisallow: /\n", content_type="text/plain")
+        options["robots"] = "respect"
+    elif case == "ssrf":
+        options["ssrf"] = "block"
+    else:
+        site.routes["/page"] = Reply(status=401)
+    cfg = local(**options)
+    over_http = fetch(site.url("/page"), cfg)
+    rendered = render(site.url("/page"), cfg)
+    assert over_http.plan.kind == rendered.plan.kind == "stop"
+    assert (rendered.kind, rendered.plan.reason) == (over_http.kind, over_http.plan.reason)

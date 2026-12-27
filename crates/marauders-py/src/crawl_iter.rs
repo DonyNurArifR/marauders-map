@@ -187,10 +187,18 @@ impl NativeCrawl {
     ///
     /// # Errors
     /// `ConfigError` for an unknown reason, `FetchError` for a bad URL.
-    fn stop_host(&self, py: Python<'_>, url: &str, reason: &str) -> PyResult<()> {
+    #[pyo3(signature = (url, reason, status = None, retry_after_secs = None))]
+    fn stop_host(
+        &self,
+        py: Python<'_>,
+        url: &str,
+        reason: &str,
+        status: Option<u16>,
+        retry_after_secs: Option<u64>,
+    ) -> PyResult<()> {
         self.check_owner(py)?;
         let url = normalize(url).map_err(|e| errors::to_py(py, &e))?;
-        let reason = host_stop(reason).map_err(|e| errors::to_py(py, &e))?;
+        let reason = host_stop(reason, status, retry_after_secs).map_err(|e| errors::to_py(py, &e))?;
         py.detach(|| {
             if let Some(stream) = lock(&self.inner).as_ref() {
                 stream.stop_host(&url, reason);
@@ -266,18 +274,22 @@ impl NativeCrawl {
 }
 
 /// The stops the browser adapter can report for a host.
-fn host_stop(name: &str) -> Result<StopReason, Error> {
+fn host_stop(
+    name: &str,
+    status: Option<u16>,
+    retry_after_secs: Option<u64>,
+) -> Result<StopReason, Error> {
     Ok(match name {
         "challenge" => StopReason::Challenge {
             signal: "rendered-page".to_owned(),
         },
         "captcha" => StopReason::Captcha { provider: None },
         "login_wall" => StopReason::LoginWall,
-        "rate_limited" => StopReason::RateLimited {
-            retry_after_secs: None,
-        },
+        "rate_limited" => StopReason::RateLimited { retry_after_secs },
         "forbidden" => StopReason::Forbidden,
-        "server_error" => StopReason::ServerError { status: 500 },
+        "server_error" => StopReason::ServerError {
+            status: status.unwrap_or(500),
+        },
         _ => return Err(Error::Config("not a host stop reason".to_owned())),
     })
 }
