@@ -33,6 +33,12 @@ marauders = "marauders_map.cli:main"
 # 1.48 added WebSocket routing, which the adapter needs.
 browser = ["playwright>=1.48,<2"]
 cli = ["typer"]
+# Baselines for benches/: BeautifulSoup with lxml, and httpx. Not runtime deps.
+bench = [
+    "beautifulsoup4==4.15.0",
+    "httpx==0.29.0",
+    "lxml==6.2.1",
+]
 # Development tools. Pinned so CI and local runs use the same versions.
 dev = [
     # filelock: pip-audit's HTTP cache imports it. 3.x has known CVEs and 4.x

@@ -415,6 +415,7 @@ async fn fetch_inner(
         // (fix round 2, A). Nothing awaits between this and the reservation.
         gate.start(url);
         let sending = slot.space(delay, deadline).await?;
+        gate.reserved();
         // The host may have stopped while this hop waited for its slot.
         if let Some(refused) = refusal(gate, &request_url, &current, &warnings) {
             return Ok(refused);

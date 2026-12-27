@@ -463,6 +463,9 @@ class _Handler(http.server.BaseHTTPRequestHandler):
 
 class _Server(http.server.ThreadingHTTPServer):
     daemon_threads = True
+    # The stdlib default of 5 resets connections when a client opens several at
+    # once, which tests and benchmarks then see as network errors and retries.
+    request_queue_size = 128
 
     def handle_error(self, request: object, client_address: object) -> None:
         """Client aborts are expected in tests. Do not print a traceback for them."""

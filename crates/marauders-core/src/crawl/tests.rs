@@ -5,6 +5,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -178,6 +179,66 @@ fn per_host_concurrency_never_exceeded() {
         peak >= 2,
         "the test never ran two requests at once (peak {peak})"
     );
+}
+
+/// Holds every `get` until `want` of them are live, so the crawl only gets past
+/// it if it dispatches up to the limit without any request finishing first.
+struct Rendezvous {
+    inner: Arc<FakeTransport>,
+    want: usize,
+    live: tokio::sync::watch::Sender<usize>,
+    peak: AtomicUsize,
+}
+
+impl Transport for Rendezvous {
+    fn get(&self, req: GetRequest) -> BoxFuture<'_, Result<Head, Error>> {
+        Box::pin(async move {
+            let mut seen = self.live.subscribe();
+            self.live.send_modify(|n| {
+                *n += 1;
+                self.peak.fetch_max(*n, Ordering::SeqCst);
+            });
+            // The timeout only ends a failing run.
+            let _ = tokio::time::timeout(
+                Duration::from_secs(5),
+                seen.wait_for(|_| self.peak.load(Ordering::SeqCst) >= self.want),
+            )
+            .await;
+            self.live.send_modify(|n| *n -= 1);
+            self.inner.get(req).await
+        })
+    }
+
+    fn pin(&self, host: &str, addrs: &[IpAddr]) {
+        self.inner.pin(host, addrs);
+    }
+}
+
+#[test]
+fn zero_delay_fills_the_host_limit() {
+    let fake = Arc::new(FakeTransport::default());
+    let seeds: Vec<String> = (0..8)
+        .map(|i| format!("https://fill-probe.test/s{i}"))
+        .collect();
+    for seed in &seeds {
+        page(&fake, seed, &[]);
+    }
+    let transport = Arc::new(Rendezvous {
+        inner: fake,
+        want: 4,
+        live: tokio::sync::watch::Sender::new(0),
+        peak: AtomicUsize::new(0),
+    });
+    let refs: Vec<&str> = seeds.iter().map(String::as_str).collect();
+    // With the loop's poll out of reach, only the dispatch signal can fill it.
+    let (items, _) = run(
+        cfg().per_host_concurrency(4),
+        Arc::clone(&transport) as Arc<dyn Transport>,
+        &refs,
+        Arc::new(HostGate::with_poll(Duration::from_secs(600))),
+    );
+    assert_eq!(items.len(), 8);
+    assert_eq!(transport.peak.load(Ordering::SeqCst), 4);
 }
 
 #[test]

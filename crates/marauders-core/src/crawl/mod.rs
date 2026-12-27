@@ -11,12 +11,15 @@ pub mod sitemap;
 mod tests;
 
 use std::collections::{BTreeMap, HashMap};
+use std::future::{Future, poll_fn};
+use std::pin::pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::Poll::Ready;
 use std::time::Duration;
 
-use tokio::sync::mpsc;
-use tokio::task::{Id, JoinHandle, JoinSet};
+use tokio::sync::{Notify, mpsc};
+use tokio::task::{Id, JoinError, JoinHandle, JoinSet};
 use tokio::time::Instant;
 use url::Url;
 
@@ -129,11 +132,17 @@ impl CrawlSummary {
 /// The first reason per host is kept.
 #[derive(Default)]
 pub(crate) struct HostGate {
+    /// Replaces [`POLL`] for the loop's wait while tasks run.
+    #[cfg(test)]
+    poll: Option<Duration>,
     stopped: Mutex<HashMap<String, StopReason>>,
     /// Crawl requests dispatched but not yet at their spacing point, as
     /// `(host, url)`. A host with one waits, so its spacing is reserved in
     /// order and a request never waits inside its own deadline (fix round 2, A).
     unstarted: Mutex<Vec<(String, String)>>,
+    /// A request reserved its send, so the next one for its host may be
+    /// dispatched. Only the crawl loop waits on it.
+    reserved: Notify,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -141,6 +150,24 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl HostGate {
+    /// A gate whose loop re-checks running tasks only every `poll`.
+    #[cfg(test)]
+    pub(crate) fn with_poll(poll: Duration) -> Self {
+        Self {
+            poll: Some(poll),
+            ..Self::default()
+        }
+    }
+
+    #[cfg_attr(not(test), allow(clippy::unused_self))]
+    fn poll(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(poll) = self.poll {
+            return poll;
+        }
+        POLL
+    }
+
     /// The stop reason recorded for `host`, if any.
     pub(crate) fn get(&self, host: &str) -> Option<StopReason> {
         lock(&self.stopped).get(&host_key_of(host)).cloned()
@@ -159,6 +186,12 @@ impl HostGate {
         if let Some(host) = url.host_str() {
             lock(&self.unstarted).push((host_key_of(host), url.as_str().to_owned()));
         }
+    }
+
+    /// Wakes the crawl loop: a request holds its spacing reservation. Called
+    /// after the reservation, so the loop sees it in [`limits::ready`].
+    pub(crate) fn reserved(&self) {
+        self.reserved.notify_one();
     }
 
     /// Clears the note for `url`: its spacing point is reached, or it ended.
@@ -665,6 +698,26 @@ fn host_ready(
     busy < cap && !waiting && limits::ready(url, now)
 }
 
+/// Why the loop's wait ended.
+enum Woken {
+    Task(Box<Option<Result<(Id, Done), JoinError>>>),
+    Reserved,
+}
+
+/// Waits for a task to end or for a dispatched request to reserve its send.
+/// Without the second, a host's requests would start one per finished task.
+async fn next_task(tasks: &mut JoinSet<Done>, gate: &HostGate) -> Woken {
+    let mut reserved = pin!(gate.reserved.notified());
+    let mut joined = pin!(tasks.join_next_with_id());
+    poll_fn(|cx| {
+        if reserved.as_mut().poll(cx).is_ready() {
+            return Ready(Woken::Reserved);
+        }
+        joined.as_mut().poll(cx).map(|t| Woken::Task(Box::new(t)))
+    })
+    .await
+}
+
 /// Seeds the frontier (seeds, then sitemap URLs when `sitemaps` is set), then
 /// dispatches per host and joins until the frontier is empty, the consumer is
 /// gone, or the crawl time limit passes. A request is dispatched only when its
@@ -731,18 +784,13 @@ async fn drive(
         // offered (so an enqueue never waits for a task to end), or when the
         // crawl time limit passes.
         let wake = (frontier.has_pending() || ports.pending.load(Ordering::SeqCst) > 0)
-            .then(|| Instant::now() + POLL);
-        let joined = match (wake, until) {
-            (None, None) => tasks.join_next_with_id().await,
-            (wake, until) => {
-                let at = match (wake, until) {
-                    (Some(w), Some(u)) => w.min(u),
-                    (Some(w), None) => w,
-                    (None, Some(u)) => u,
-                    (None, None) => Instant::now(),
-                };
-                if let Ok(joined) = tokio::time::timeout_at(at, tasks.join_next_with_id()).await {
-                    joined
+            .then(|| Instant::now() + shared.gate.poll());
+        let woken = next_task(&mut tasks, &shared.gate);
+        let woken = match wake.into_iter().chain(until).min() {
+            None => woken.await,
+            Some(at) => {
+                if let Ok(woken) = tokio::time::timeout_at(at, woken).await {
+                    woken
                 } else {
                     if !before(until) {
                         tracing::warn!("crawl time limit reached; no further requests");
@@ -752,7 +800,11 @@ async fn drive(
                 }
             }
         };
-        let Some(joined) = joined else {
+        // A reservation only means there may be more to dispatch.
+        let Woken::Task(joined) = woken else {
+            continue;
+        };
+        let Some(joined) = *joined else {
             return;
         };
         let (id, done) = match joined {
