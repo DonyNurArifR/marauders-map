@@ -70,6 +70,8 @@ class Reply:
     content_type: str | None = "text/html; charset=utf-8"
     headers: tuple[tuple[str, str], ...] = ()
     delay: float = 0.0
+    #: Called before the reply is sent; it may block until something else happens.
+    gate: Callable[[], object] | None = None
 
 
 @dataclass
@@ -124,10 +126,12 @@ def _handler(site: Site) -> type[http.server.BaseHTTPRequestHandler]:
                 site.arrivals.append(time.monotonic())
                 site.requests.append((self.command, self.path, headers))
             reply = site.routes.get(path, Reply("not found", status=404))
-            if reply.delay:
+            if reply.delay or reply.gate:
                 with site.lock:
                     site.active += 1
                     site.max_active = max(site.max_active, site.active)
+                if reply.gate:
+                    reply.gate()
                 time.sleep(reply.delay)
                 with site.lock:
                     site.active -= 1
