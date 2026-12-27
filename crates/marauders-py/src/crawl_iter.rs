@@ -221,6 +221,20 @@ impl NativeCrawl {
             .transpose()
     }
 
+    /// Whether `url` is within the crawl's `follow_scope`.
+    ///
+    /// # Errors
+    /// `FetchError` for a bad URL.
+    fn in_scope(&self, py: Python<'_>, url: &str) -> PyResult<bool> {
+        self.check_owner(py)?;
+        let url = normalize(url).map_err(|e| errors::to_py(py, &e))?;
+        Ok(py.detach(|| {
+            lock(&self.inner)
+                .as_ref()
+                .is_some_and(|stream| stream.in_scope(&url))
+        }))
+    }
+
     /// The summary as a dict, once the crawl has ended. `None` before then.
     fn summary<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
         self.check_owner(py)?;

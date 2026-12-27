@@ -40,6 +40,7 @@ from marauders_map import (
     BrowserError,
     Config,
     CrawlError,
+    ExtractionError,
     FetchError,
     FetchResult,
     Schema,
@@ -920,11 +921,23 @@ def test_a_session_does_not_ask_a_stopped_host_again(site: Site) -> None:
 
 
 @pytest.mark.parametrize(
-    ("status", "reason"), [(429, "rate_limited"), (403, "forbidden"), (401, "login_wall")]
+    ("status", "reason", "headers"),
+    [
+        (429, "rate_limited", ()),
+        (403, "forbidden", ()),
+        (401, "login_wall", ()),
+        (200, "challenge", (("cf-mitigated", "challenge"),)),
+        (500, "server_error", ()),
+        (502, "server_error", ()),
+    ],
 )
 @pytest.mark.parametrize("in_worker", [False, True])
 def test_a_refused_subresource_ends_requests_to_its_host(
-    site: Site, status: int, reason: str, in_worker: bool
+    site: Site,
+    status: int,
+    reason: str,
+    headers: tuple[tuple[str, str], ...],
+    in_worker: bool,
 ) -> None:
     from marauders_map.browser import BrowserSession
 
@@ -934,7 +947,7 @@ def test_a_refused_subresource_ends_requests_to_its_host(
             "(async()=>{for(let i=0;i<20;i++){try{await fetch(BASE+'/api/'+i)}catch(e){}}"
             f"try{{await fetch('http://localhost:{other.port}/ok')}}catch(e){{}}DONE}})()"
         ).replace("BASE", f"'{site.base}'")
-        site.routes["/api/0"] = Reply("no", status=status)
+        site.routes["/api/0"] = Reply("no", status=status, headers=headers)
         show = render_into_root(f"<p>{FILLER}</p>")
         if in_worker:
             site.routes["/w.js"] = Reply(
@@ -966,6 +979,70 @@ def test_crawl_stops_a_host_that_refused_a_subresource(site: Site) -> None:
     kinds = {urlsplit(i.url).path: i.plan.kind for i in items if isinstance(i, FetchResult)}
     assert kinds == {"/": "use_http", "/next": "stop"}
     assert "/next" not in site.paths()
+
+
+# --- M4 review ---------------------------------------------------------------
+
+
+def test_the_crawl_stops_a_host_as_soon_as_the_browser_sees_it_stop(site: Site) -> None:
+    site.routes["/spa"] = spa("fetch('/forbidden')")
+    site.routes["/forbidden"] = Reply("no", status=403)
+    slow = [f"/slow{i}" for i in range(30)]
+    for path in slow:
+        site.routes[path] = page("slow")
+    seeds = [site.url(p) for p in ["/spa", *slow]]
+    config = local(per_host_delay=0.2, browser_wait_selector="#never")
+
+    items = list(crawl(seeds, config, browser=True))
+
+    paths = site.paths()
+    after = paths[paths.index("/forbidden") + 1 :]
+    # One request may already be on its way when the 403 arrives.
+    assert len(after) <= 1, after
+    assert len(items) == len(seeds)
+
+
+def _redirecting_spa(site: Site) -> None:
+    """A script navigation followed by two HTTP redirects: three in all."""
+    site.routes["/"] = spa("location = '/r1';")
+    site.routes["/r1"] = Reply("", status=302, headers=(("Location", "/r2"),))
+    site.routes["/r2"] = Reply("", status=302, headers=(("Location", "/done"),))
+    site.routes["/done"] = page("done")
+
+
+def test_rendered_redirects_over_max_redirects_stop(site: Site) -> None:
+    _redirecting_spa(site)
+    result = render(site.url("/"), local(max_redirects=2))
+    assert result.plan.kind == "stop" and result.plan.reason == "redirect_limit"
+    assert result.body is None
+    assert "/done" not in site.paths()
+
+
+def test_rendered_redirects_within_max_redirects_are_followed(site: Site) -> None:
+    _redirecting_spa(site)
+    result = render(site.url("/"), local(max_redirects=3))
+    assert result.plan.kind == "use_http"
+    assert result.final_url == site.url("/done")
+
+
+def test_a_rendered_page_over_max_dom_nodes_is_an_extraction_error(site: Site) -> None:
+    site.routes["/"] = spa(
+        "for (let i = 0; i < 200; i++) document.body.appendChild(document.createElement('p'));"
+    )
+    with pytest.raises(ExtractionError, match="limit is 50"):
+        render(site.url("/"), local(max_dom_nodes=50))
+
+
+def test_a_rendered_page_out_of_scope_queues_no_links(site: Site) -> None:
+    with running_site() as other:
+        other.routes["/out"] = page(f'<p>{FILLER}</p><a href="{site.url("/leak")}">back</a>')
+        site.routes["/"] = spa(f"location = 'http://localhost:{other.port}/out';")
+        site.routes["/leak"] = page("never")
+        items = list(crawl([site.url("/")], local(), browser=True))
+    assert [i.final_url for i in items if isinstance(i, FetchResult)] == [
+        f"http://localhost:{other.port}/out"
+    ]
+    assert "/leak" not in site.paths()
 
 
 # --- review round 1: size, proxy limits, worker sockets -----------------------

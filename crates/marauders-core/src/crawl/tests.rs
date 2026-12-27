@@ -517,6 +517,30 @@ fn stopped_host_gets_no_request() {
 }
 
 #[test]
+fn a_trailing_dot_does_not_escape_a_host_stop() {
+    let fake = Arc::new(FakeTransport::default());
+    fake.reply("https://dotted-gate.test./a", 429, &[], b"slow");
+    fake.reply("https://dotted-gate.test/b", 200, HTML, &html(&[]));
+    let guard = guard_for(cfg(), &fake);
+    let gate = HostGate::default();
+    fetch_one(&guard, &gate, "https://dotted-gate.test./a");
+    let second = fetch_one(&guard, &gate, "https://dotted-gate.test/b");
+    assert!(matches!(second.plan, FetchPlan::StopAndReport { .. }));
+    assert_eq!(sent_urls(&fake).len(), 1);
+}
+
+#[test]
+fn a_trailing_dot_shares_the_host_spacing() {
+    let dotted = Url::parse("https://dotted-spacing.test./").unwrap();
+    let plain = Url::parse("https://dotted-spacing.test/").unwrap();
+    crate::limits::defer(
+        &dotted,
+        tokio::time::Instant::now() + Duration::from_secs(60),
+    );
+    assert!(!crate::limits::ready(&plain, tokio::time::Instant::now()));
+}
+
+#[test]
 fn redirect_into_stopped_host_refused() {
     // A real 403 stops the target host; a redirect into it is refused at that hop.
     let fake = Arc::new(FakeTransport::default());

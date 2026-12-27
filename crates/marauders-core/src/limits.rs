@@ -24,6 +24,7 @@ use crate::config::Config;
 use crate::error::Error;
 use crate::fetch::Deadline;
 use crate::guard::effective_delay;
+use crate::guard::pinning::host_key;
 
 #[derive(Default)]
 struct HostState {
@@ -49,13 +50,22 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The registry key for `url`: `scheme://host:port`.
+/// The host of `url` as every per-host rule spells it: lowercase, without a
+/// trailing dot. `None` for a URL without a host.
+#[must_use]
+pub fn host_name(url: &Url) -> Option<String> {
+    url.host_str().map(host_key)
+}
+
+/// The registry key for `url`: `scheme://host:port`, with the host spelled as
+/// [`host_key`] spells it.
 ///
 /// # Errors
 /// [`Error::InvalidUrl`] if the URL has no host or no port.
 pub(crate) fn key(url: &Url) -> Result<String, Error> {
     let host = url
         .host_str()
+        .map(host_key)
         .ok_or_else(|| Error::InvalidUrl("URL has no host".to_owned()))?;
     let port = url
         .port_or_known_default()

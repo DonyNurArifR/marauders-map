@@ -44,7 +44,7 @@ use crate::normalize::normalize;
 use crate::plan::plan;
 use crate::runtime;
 use crate::types::{
-    CacheEntry, FetchPlan, FetchResult, ResponseParts, SiteKind, SkipReason, StopReason,
+    CacheEntry, FetchPlan, FetchResult, ResponseParts, Signals, SiteKind, SkipReason, StopReason,
 };
 
 /// Media types that are read as pages (4.5 step 6).
@@ -826,6 +826,21 @@ struct Outcome {
     warnings: Vec<String>,
 }
 
+/// Refuses a page with more elements than `max_dom_nodes`.
+///
+/// # Errors
+/// [`Error::Extraction`] when the page is over the limit.
+pub fn check_dom_nodes(signals: &Signals, max_dom_nodes: u32) -> Result<(), Error> {
+    let limit = usize::try_from(max_dom_nodes).unwrap_or(usize::MAX);
+    if signals.dom_nodes > limit {
+        return Err(Error::Extraction(format!(
+            "document has {} elements, limit is {limit}",
+            signals.dom_nodes
+        )));
+    }
+    Ok(())
+}
+
 /// Steps 8 and 9 (4.5): decode, measure, classify, plan. Runs on the blocking
 /// pool (I6).
 fn analyze(page: &Page) -> Result<Outcome, Error> {
@@ -840,13 +855,7 @@ fn analyze(page: &Page) -> Result<Outcome, Error> {
         content_type: Some(&page.media),
     };
     let signals = measure(&parts);
-    let limit = usize::try_from(page.max_dom_nodes).unwrap_or(usize::MAX);
-    if signals.dom_nodes > limit {
-        return Err(Error::Extraction(format!(
-            "document has {} elements, limit is {limit}",
-            signals.dom_nodes
-        )));
-    }
+    check_dom_nodes(&signals, page.max_dom_nodes)?;
     let kind = classify(&parts, &signals);
     let page_plan = plan(kind, &parts, &signals, false);
     let body = match page_plan {
