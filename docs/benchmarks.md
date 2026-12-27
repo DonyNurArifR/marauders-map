@@ -2,22 +2,24 @@
 
 This page records how `marauders-map` compares with two common baselines on
 synthetic workloads, and the hardware and software the numbers came from.
-The harness lives in `benches/`. Every number here comes from one run of
-`python benches/run.py --runs 5`.
+The harness lives in `benches/`. The numbers in the tables come from one
+completed run of `python benches/run.py --runs 5`. Diagnostic runs outside the
+harness are labelled as such.
 
 ## Result summary
 
 | Operation | Baseline | Metric | `marauders-map` | Baseline | Ratio | Target | Status |
 |---|---|---|---|---|---|---|---|
-| A. Parse and extract, in memory | BeautifulSoup 4 + lxml | median per page | 0.416 ms | 2.995 ms | 0.14 | ratio ≤ 1.0 | Met |
-| A. Parse and extract, in memory | BeautifulSoup 4 + lxml | p95 per page | 0.676 ms | 5.050 ms | 0.13 | (reported) | |
-| B. Fetch and classify, 500 URLs | httpx `AsyncClient`, 8 tasks | throughput | 876 URLs/s | 1448 URLs/s | 0.60 | ratio ≥ 0.8 | **Not met** |
+| A. Parse and extract, in memory | BeautifulSoup 4 + lxml | median per page | 0.428 ms | 3.093 ms | 0.14 | ratio ≤ 1.0 | Met |
+| A. Parse and extract, in memory | BeautifulSoup 4 + lxml | p95 per page | 0.694 ms | 5.207 ms | 0.13 | (reported) | |
+| B. Fetch and classify, 500 URLs | httpx `AsyncClient`, 8 tasks | throughput | 1098 URLs/s | 1434 URLs/s | 0.77 | ratio ≥ 0.8 | **Not met** |
 
 Operation A: `marauders-map` takes about 14% of the baseline's median time per
 page, so it meets the target that its median is no slower than the baseline's.
 
-Operation B: `marauders-map` reaches about 60% of the baseline's throughput,
-below the 0.8 target. The cause is described under
+Operation B: `marauders-map` reaches about 77% of the baseline's throughput,
+below the 0.8 target. Runs vary widely, because the benchmark server drops
+connections under load. The cause is described under
 [Why Operation B misses the target](#why-operation-b-misses-the-target). The
 result is recorded as is; the target was not changed.
 
@@ -29,17 +31,17 @@ result is recorded as is; the target was not changed.
 | OS | macOS 27.3.1 (build 26C91), arm64 |
 | Python | 3.10.17 |
 | Rust | 1.98.0 (`rust-toolchain.toml`) |
-| marauders-map | commit `1f68f94`, built with `maturin develop --release` |
+| marauders-map | commit `da30240`, built with `maturin develop --release` |
 | Baselines | beautifulsoup4 4.15.0, lxml 6.2.1, httpx 0.29.0 (the `bench` extra) |
-| Load average before and after the run | 1.75 and 1.79 (1-minute), on 12 cores |
+| Load average before and after the run | 3.33 and 2.73 (1-minute), on 12 cores |
 
 The extension was built in release mode for all measurements. The debug build
 was restored afterwards with `maturin develop`.
 
 Other processes were running on the machine during the run (the load average
-was about 1.8). Each operation's five runs were consistent to within about 1%
-of the median for extraction and about 2% for the crawl, so the noise did not
-change any conclusion here.
+was about 3). Extraction runs were consistent to within about 2% of the median
+for `marauders-map` and 4% for the baseline. Crawl runs were not consistent for
+`marauders-map`; see Operation B below.
 
 ## Method
 
@@ -75,7 +77,7 @@ The benchmark server is `tests/server`, run as its own process with
 `python -m tests.server --fixtures-dir <corpus>`. It listens on `127.0.0.1`
 only. It is the repository's standard test server, which uses Python's
 threaded standard-library HTTP server and HTTP/1.0, so every request opens a new
-connection. The benchmark resets its request counters before each crawl and
+connection. It keeps the standard library's accept backlog of 5. The benchmark resets its request counters before each crawl and
 checks afterwards that each of the 500 paths was requested exactly once.
 
 ### Processes and measurements
@@ -108,32 +110,42 @@ The driver checks the results on every run:
 
 | Metric | `marauders-map` | BeautifulSoup 4 + lxml | Ratio (marauders ÷ baseline) |
 |---|---|---|---|
-| Median per page (median of 5 runs) | 0.416 ms | 2.995 ms | 0.14 |
-| p95 per page (median of 5 runs) | 0.676 ms | 5.050 ms | 0.13 |
-| Total wall time for 1000 pages (median of 5 runs) | 0.413 s | 3.088 s | 0.13 |
-| Peak RSS (median of 5 runs) | 145.8 MiB | 159.9 MiB | 0.91 |
+| Median per page (median of 5 runs) | 0.428 ms | 3.093 ms | 0.14 |
+| p95 per page (median of 5 runs) | 0.694 ms | 5.207 ms | 0.13 |
+| Total wall time for 1000 pages (median of 5 runs) | 0.425 s | 3.207 s | 0.13 |
+| Peak RSS (median of 5 runs) | 146.4 MiB | 160.2 MiB | 0.91 |
 
-Per-run median per page, in ms: marauders 0.414, 0.417, 0.416, 0.415, 0.416;
-baseline 2.960, 2.972, 3.039, 2.999, 2.995.
+Per-run median per page, in ms: marauders 0.420, 0.422, 0.428, 0.435, 0.435;
+baseline 2.976, 2.984, 3.221, 3.093, 3.099.
 
 The RSS figures include the corpus that both implementations hold in memory.
-Measured after the corpus is loaded, the processes were at 143.8 MiB
+Measured after the corpus is loaded, the processes were at 143.9 MiB
 (`marauders-map`) and 149.7 MiB (baseline). The extraction itself added about
-2 MiB and about 10 MiB respectively.
+2.5 MiB and about 10.5 MiB respectively.
 
 ### Operation B: fetch and classify (500 URLs, 8 concurrent)
 
 | Metric | `marauders-map` `crawl` | httpx `AsyncClient`, 8 tasks |
 |---|---|---|
-| Throughput (median of 5 runs) | 876 URLs/s | 1448 URLs/s |
-| Ratio (marauders ÷ httpx) | 0.60 | |
-| Total wall time for 500 URLs (median of 5 runs) | 0.571 s | 0.345 s |
-| Per-URL median latency | not available | 5.30 ms |
-| Per-URL p95 latency | not available | 6.16 ms |
-| Peak RSS (median of 5 runs) | 32.1 MiB | 52.0 MiB |
+| Throughput (median of 5 runs) | 1098 URLs/s | 1434 URLs/s |
+| Ratio (marauders ÷ httpx) | 0.77 | |
+| Total wall time for 500 URLs (median of 5 runs) | 0.455 s | 0.349 s |
+| Per-URL median latency | not available | 5.36 ms |
+| Per-URL p95 latency | not available | 6.20 ms |
+| Peak RSS (median of 5 runs) | 39.4 MiB | 51.8 MiB |
 
-Per-run throughput, in URLs/s: `marauders-map` 879.0, 877.4, 864.7, 868.9,
-875.8; httpx 1457.6, 1444.9, 1454.1, 1443.7, 1448.1.
+Per-run throughput, in URLs/s: `marauders-map` 1160.7, 940.8, 1090.7, 3449.0,
+1098.5; httpx 1461.1, 1440.8, 1426.9, 1434.4, 1432.2.
+
+The harness stops if any path is not requested exactly once, or if any request
+fails. Five attempts were made for these numbers and one completed. Three
+stopped because `marauders-map` retried a request after a connection reset, so
+one path was requested twice. One stopped because a baseline request failed.
+Since a completed run leaves out runs with a retry, 20 further runs of each
+client were timed without that check (diagnostic): median 0.473 s (1058 URLs/s)
+for `marauders-map`, ranging from 0.148 to 0.613 s, and 0.357 s (1402 URLs/s)
+for httpx, ranging from 0.345 to 0.663 s. The ratio of those medians is 0.75.
+Each client had 3 runs with a retried or failed request.
 
 The crawl API does not expose when each request started, so per-URL latency is
 reported only for the baseline. The comparison for Operation B is throughput.
@@ -155,15 +167,19 @@ evaluation, and coercion of the five fields.
 
 ## Why Operation B misses the target
 
-The crawl's throughput does not depend on its concurrency setting. On the same
-machine and corpus, a diagnostic run (not part of the harness) gave 0.56 to
-0.57 s per 500 URLs at `per_host_concurrency` 1, 8 and 32 (one repeat at 8 gave
-0.46 s). The httpx baseline, on the
-same server, gets faster as concurrency rises. So the limit sits inside the
-crawl path rather than in the server or the network. This points to
-serialization in the crawl pipeline. The cause has not been confirmed or
-profiled. The code and the target are unchanged; profiling the crawl path is
-the next step.
+The benchmark server cannot accept connections as fast as the crawl opens them.
+It speaks HTTP/1.0, so each request needs a new connection, and its accept
+backlog is 5. With 8 requests in flight the backlog can overflow. The server
+side then resets the connection. The crawl treats that as a network error and
+retries after its backoff, about 0.5 s, which is longer than the rest of the
+500-URL crawl. A run with such a stall takes 0.4 to 0.6 s and a run without one
+about 0.15 s.
+
+A diagnostic run changed only the server's backlog, to 128. `marauders-map`
+then took 0.14 to 0.15 s for 500 URLs at 8 concurrent requests (about 3,300
+URLs/s), and httpx took 0.37 to 0.38 s. In 80 crawls with that backlog no
+request was retried. This is not a benchmark result: the server and the target
+are unchanged, and the result above stands as not met.
 
 ## Reproducing
 
