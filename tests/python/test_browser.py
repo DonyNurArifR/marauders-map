@@ -1458,6 +1458,9 @@ def test_a_host_deferred_by_retry_after_is_not_sent_to(site: Site) -> None:
         assert result.plan.kind == "stop" and result.plan.reason == "rate_limited"
     checked = _native.Guard(local(robots="respect")._options()).check(site.url("/page"))
     assert checked["stop"]["reason"] == "rate_limited"
+    # The proxy's tunnel check, which does not read robots.txt.
+    tunnel = _native.Guard(local()._options()).admit(site.url("/page"))
+    assert tunnel["stop"]["reason"] == "rate_limited" and not tunnel["addresses"]
     assert len(site.paths()) == sent
 
 

@@ -66,12 +66,12 @@ impl NativeGuard {
         let (decision, addresses): (Decision, Vec<IpAddr>) = py
             .detach(|| {
                 runtime::block_on(async {
-                    if robots && let Some(left) = too_long {
+                    if let Some(left) = too_long {
                         Ok((deferred(left), Vec::new()))
                     } else if robots && wait {
-                        self.guard.check_queued(&url).await
-                    } else if robots {
                         self.guard.check_with_addresses(&url).await
+                    } else if robots {
+                        self.guard.check_while_holding(&url).await
                     } else {
                         self.guard.check_address(&url).await
                     }

@@ -99,7 +99,7 @@ fn require_http(url: &Url) -> Result<(), Error> {
 }
 
 fn run_check(guard: &RunGuard, url: &Url) -> Result<Option<StopReason>, Error> {
-    let (decision, _) = runtime::block_on(guard.check_queued(url))??;
+    let (decision, _) = runtime::block_on(guard.check_with_addresses(url))??;
     Ok(decision.stop)
 }
 
@@ -174,15 +174,18 @@ impl RunGuard {
     }
 
     /// Guards one URL right before it is sent. Steps: policy warnings, SSRF
-    /// check, robots, then the pin for the host.
+    /// check, robots, then the pin for the host. A robots request takes its
+    /// host's slot and spacing and waits for holds, so the caller must hold no
+    /// slot, turn or hold of the host.
     ///
     /// Needs a Tokio runtime with time and blocking-pool support (the
     /// `runtime` module provides one).
     ///
     /// # Errors
     /// [`Error::InvalidUrl`] for a non-http(s) URL, [`Error::Network`] when the
-    /// host does not resolve, [`Error::Timeout`] when DNS exceeds
-    /// `connect_timeout`.
+    /// host does not resolve, [`Error::Timeout`] when the check runs past
+    /// `total_timeout` or DNS past `connect_timeout`, and
+    /// [`Error::SpacingLimit`].
     pub async fn check(&self, url: &Url) -> Result<Decision, Error> {
         Ok(self.check_with_addresses(url).await?.0)
     }
@@ -196,19 +199,21 @@ impl RunGuard {
     /// As [`check`](Self::check).
     pub async fn check_with_addresses(&self, url: &Url) -> Result<(Decision, Vec<IpAddr>), Error> {
         let deadline = Deadline::new(self.cfg.total_timeout);
-        deadline.bound(self.check_in_turn(url, &deadline)).await?
-    }
-
-    /// [`check_with_addresses`](Self::check_with_addresses) for a caller that
-    /// holds no slot, turn or hold: robots requests are limited like any other.
-    ///
-    /// # Errors
-    /// As [`check`](Self::check), and [`Error::SpacingLimit`].
-    pub async fn check_queued(&self, url: &Url) -> Result<(Decision, Vec<IpAddr>), Error> {
-        let deadline = Deadline::new(self.cfg.total_timeout);
         deadline
             .bound(self.check_as(url, &deadline, Access::Queued))
             .await?
+    }
+
+    /// [`check_with_addresses`](Self::check_with_addresses) for the browser
+    /// adapter while a render holds the host's turn: nothing waits, and a
+    /// deferred host is refused. Not for any other caller.
+    ///
+    /// # Errors
+    /// As [`check`](Self::check).
+    #[doc(hidden)]
+    pub async fn check_while_holding(&self, url: &Url) -> Result<(Decision, Vec<IpAddr>), Error> {
+        let deadline = Deadline::new(self.cfg.total_timeout);
+        deadline.bound(self.check_in_turn(url, &deadline)).await?
     }
 
     pub(crate) async fn check_in_turn(

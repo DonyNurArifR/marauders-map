@@ -2038,3 +2038,35 @@ fn crawl_delay_above_total_timeout_still_follows_a_redirect() {
         .unwrap();
     assert_eq!(fetch(&page_url(&site, "/"), &cfg).unwrap().status, 200);
 }
+
+#[test]
+fn a_public_guard_check_waits_for_a_held_host() {
+    let site = recorder(Duration::ZERO, |_| ("404 Not Found", ""));
+    let target = page_url(&site, "/a");
+    let cfg = respect().build().unwrap();
+    for with_addresses in [false, true] {
+        let guard = block_on({
+            let cfg = cfg.clone();
+            async move { RunGuard::with_reqwest(cfg).unwrap() }
+        })
+        .unwrap();
+        let before = site.hits().len();
+        let hold = crate::limits::try_hold_host(&target).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                block_on(async {
+                    if with_addresses {
+                        guard.check_with_addresses(&target).await.unwrap();
+                    } else {
+                        guard.check(&target).await.unwrap();
+                    }
+                })
+                .unwrap();
+            });
+            std::thread::sleep(Duration::from_millis(200));
+            assert_eq!(site.hits().len(), before, "sent to a held host");
+            drop(hold);
+        });
+        assert_eq!(site.hits().len(), before + 1);
+    }
+}
