@@ -22,6 +22,7 @@ use url::Url;
 
 use crate::config::Config;
 use crate::error::Error;
+use crate::fetch::Deadline;
 use crate::guard::effective_delay;
 
 #[derive(Default)]
@@ -36,8 +37,8 @@ struct HostState {
 #[derive(Default)]
 struct HostEntry {
     state: Mutex<HostState>,
-    freed: Notify,
-    answered: Notify,
+    /// A slot was freed, or a spaced request left or was answered.
+    changed: Notify,
 }
 
 type Registry = Mutex<HashMap<String, Arc<HostEntry>>>;
@@ -74,18 +75,23 @@ pub(crate) struct HostSlot {
 
 /// Waits for a free slot for `url`'s host, with at most `concurrency`
 /// requests in flight (4.21). The limit is the value of the caller's config.
-/// Retries of one URL keep this slot (4.22).
+/// Retries of one URL keep this slot (4.22). The wait counts against
+/// `deadline`, except while a request ahead has no response head yet.
 ///
 /// # Errors
 /// [`Error::InvalidUrl`] if the URL has no host or port.
-pub(crate) async fn acquire(url: &Url, concurrency: u16) -> Result<HostSlot, Error> {
+pub(crate) async fn acquire(
+    url: &Url,
+    concurrency: u16,
+    deadline: &Deadline,
+) -> Result<HostSlot, Error> {
     let entry = entry(key(url)?);
     let limit = usize::from(concurrency.max(1));
     loop {
-        // Registered before the state is read, so no release is missed.
-        let mut freed = pin!(entry.freed.notified());
-        freed.as_mut().enable();
-        {
+        // Registered before the state is read, so no change is missed.
+        let mut changed = pin!(entry.changed.notified());
+        changed.as_mut().enable();
+        let unanswered = {
             let mut state = lock(&entry.state);
             if state.in_flight < limit {
                 state.in_flight += 1;
@@ -94,8 +100,13 @@ pub(crate) async fn acquire(url: &Url, concurrency: u16) -> Result<HostSlot, Err
                     entry: Arc::clone(&entry),
                 });
             }
+            state.unanswered > 0
+        };
+        if unanswered {
+            deadline.excluding(changed).await;
+        } else {
+            changed.await;
         }
-        freed.await;
     }
 }
 
@@ -153,7 +164,7 @@ impl Drop for Sending {
                 let next = Instant::now() + delay;
                 state.next_start = Some(state.next_start.map_or(next, |held| held.max(next)));
             }
-            entry.answered.notify_waiters();
+            entry.changed.notify_waiters();
         }
     }
 }
@@ -189,17 +200,16 @@ pub fn wait_for_turn(
 ) -> Result<HostTurn, Error> {
     let delay = effective_delay(cfg.per_host_delay, crawl_delay);
     crate::runtime::block_on(async {
-        let turn = async {
-            let slot = acquire(url, cfg.per_host_concurrency).await?;
-            let sending = slot.space(delay).await;
-            Ok(HostTurn {
-                sending: Some(sending),
-                _slot: slot,
-            })
-        };
-        tokio::time::timeout(TURN_WAIT, turn)
-            .await
-            .map_err(|_| Error::Timeout(TURN_WAIT))?
+        let deadline = Deadline::new(TURN_WAIT);
+        let slot =
+            tokio::time::timeout(TURN_WAIT, acquire(url, cfg.per_host_concurrency, &deadline))
+                .await
+                .map_err(|_| deadline.expired())??;
+        let sending = slot.space(delay, &deadline).await?;
+        Ok(HostTurn {
+            sending: Some(sending),
+            _slot: slot,
+        })
     })?
 }
 
@@ -207,31 +217,54 @@ impl HostSlot {
     /// Waits until this host's spacing allows the next request start. The
     /// caller sends at once and drops the returned [`Sending`] when the
     /// response head arrives. A zero `delay` does not space, but still honours
-    /// a Retry-After deferral (4.22). The wait ends when the unanswered request
-    /// ahead reaches its own timeout at the latest.
-    pub(crate) async fn space(&self, delay: Duration) -> Sending {
+    /// a Retry-After deferral (4.22). Time spent behind a request that has no
+    /// response head yet does not count against `deadline`; spacing and
+    /// deferral do (I3).
+    ///
+    /// # Errors
+    /// [`Error::Timeout`], with nothing held, as soon as the start cannot come
+    /// before `deadline`.
+    pub(crate) async fn space(
+        &self,
+        delay: Duration,
+        deadline: &Deadline,
+    ) -> Result<Sending, Error> {
         loop {
-            // Registered before the state is read, so no answer is missed.
-            let mut answered = pin!(self.entry.answered.notified());
-            answered.as_mut().enable();
+            // Registered before the state is read, so no change is missed.
+            let mut changed = pin!(self.entry.changed.notified());
+            changed.as_mut().enable();
             let until = {
                 let mut state = lock(&self.entry.state);
                 let now = Instant::now();
                 if !delay.is_zero() && state.unanswered > 0 {
+                    // The delay still follows that request's response head.
+                    if delay > deadline.remaining() {
+                        return Err(deadline.expired());
+                    }
                     None
-                } else if let Some(next) = state.next_start.filter(|next| *next > now) {
-                    Some(next)
                 } else {
-                    let held = (!delay.is_zero()).then(|| {
-                        state.unanswered += 1;
-                        (Arc::clone(&self.entry), delay)
-                    });
-                    return Sending { held };
+                    let at = state.next_start.map_or(now, |next| next.max(now));
+                    if at > deadline.at() {
+                        return Err(deadline.expired());
+                    }
+                    if at <= now {
+                        let held = (!delay.is_zero()).then(|| {
+                            state.unanswered += 1;
+                            (Arc::clone(&self.entry), delay)
+                        });
+                        drop(state);
+                        // Slot waiters behind this request stop their clocks.
+                        if held.is_some() {
+                            self.entry.changed.notify_waiters();
+                        }
+                        return Ok(Sending { held });
+                    }
+                    Some(at)
                 }
             };
             match until {
                 Some(at) => tokio::time::sleep_until(at).await,
-                None => answered.await,
+                None => deadline.excluding(changed).await,
             }
         }
     }
@@ -243,7 +276,7 @@ impl Drop for HostSlot {
             let mut state = lock(&self.entry.state);
             state.in_flight = state.in_flight.saturating_sub(1);
         }
-        self.entry.freed.notify_waiters();
+        self.entry.changed.notify_waiters();
     }
 }
 
@@ -254,16 +287,27 @@ mod tests {
     use url::Url;
 
     use super::acquire;
+    use crate::fetch::Deadline;
     use crate::runtime::block_on;
 
     #[test]
     fn concurrency_limit_blocks_second_slot_until_release() {
         let url = Url::parse("http://limit-test.invalid:8080/").unwrap();
         let outcome = block_on(async {
-            let first = acquire(&url, 1).await.unwrap();
-            let blocked = tokio::time::timeout(Duration::from_millis(100), acquire(&url, 1)).await;
+            let first = acquire(&url, 1, &Deadline::new(Duration::from_secs(10)))
+                .await
+                .unwrap();
+            let blocked = tokio::time::timeout(
+                Duration::from_millis(100),
+                acquire(&url, 1, &Deadline::new(Duration::from_secs(10))),
+            )
+            .await;
             drop(first);
-            let second = tokio::time::timeout(Duration::from_secs(5), acquire(&url, 1)).await;
+            let second = tokio::time::timeout(
+                Duration::from_secs(5),
+                acquire(&url, 1, &Deadline::new(Duration::from_secs(10))),
+            )
+            .await;
             (blocked.is_err(), second.is_ok())
         })
         .unwrap();
@@ -274,14 +318,75 @@ mod tests {
     fn space_waits_out_the_previous_start() {
         let url = Url::parse("http://spacing-test.invalid:8081/").unwrap();
         let elapsed = block_on(async {
-            let slot = acquire(&url, 2).await.unwrap();
+            let slot = acquire(&url, 2, &Deadline::new(Duration::from_secs(10)))
+                .await
+                .unwrap();
             let started = tokio::time::Instant::now();
-            drop(slot.space(Duration::from_millis(150)).await);
-            drop(slot.space(Duration::from_millis(150)).await);
+            let deadline = Deadline::new(Duration::from_secs(10));
+            drop(
+                slot.space(Duration::from_millis(150), &deadline)
+                    .await
+                    .unwrap(),
+            );
+            drop(
+                slot.space(Duration::from_millis(150), &deadline)
+                    .await
+                    .unwrap(),
+            );
             started.elapsed()
         })
         .unwrap();
         assert!(elapsed >= Duration::from_millis(150), "elapsed {elapsed:?}");
+    }
+}
+
+#[cfg(test)]
+mod deadline_tests {
+    use std::time::Duration;
+
+    use url::Url;
+
+    use super::acquire;
+    use crate::fetch::Deadline;
+    use crate::runtime::block_on;
+
+    #[test]
+    fn nothing_reserved_past_deadline() {
+        let url = Url::parse("http://reserve-test.invalid:8082/").unwrap();
+        let (refused, later) = block_on(async {
+            let slot = acquire(&url, 2, &Deadline::new(Duration::from_secs(10)))
+                .await
+                .unwrap();
+            // First start is immediate and reserves 400 ms ahead.
+            drop(
+                slot.space(
+                    Duration::from_millis(400),
+                    &Deadline::new(Duration::from_secs(10)),
+                )
+                .await
+                .unwrap(),
+            );
+            // Next start would be at +400 ms, past a 300 ms deadline: refused.
+            let refused = slot
+                .space(
+                    Duration::from_secs(10),
+                    &Deadline::new(Duration::from_millis(300)),
+                )
+                .await;
+            // If the refusal had reserved +10 s, this would be refused too.
+            let started = tokio::time::Instant::now();
+            let later = slot
+                .space(
+                    Duration::from_secs(1),
+                    &Deadline::new(Duration::from_secs(2)),
+                )
+                .await;
+            (refused.is_err(), (later.is_ok(), started.elapsed()))
+        })
+        .unwrap();
+        assert!(refused, "a start past the deadline must be refused");
+        assert!(later.0, "the refused call must not reserve time");
+        assert!(later.1 < Duration::from_secs(1), "waited {:?}", later.1);
     }
 }
 
@@ -316,6 +421,7 @@ mod defer_tests {
     use url::Url;
 
     use super::{acquire, defer};
+    use crate::fetch::Deadline;
     use crate::runtime::block_on;
 
     #[test]
@@ -323,9 +429,15 @@ mod defer_tests {
         let url = Url::parse("http://defer-zero.invalid:8084/").unwrap();
         let waited = block_on(async {
             defer(&url, Instant::now() + Duration::from_millis(300));
-            let slot = acquire(&url, 2).await.unwrap();
+            let slot = acquire(&url, 2, &Deadline::new(Duration::from_secs(10)))
+                .await
+                .unwrap();
             let started = Instant::now();
-            drop(slot.space(Duration::ZERO).await);
+            drop(
+                slot.space(Duration::ZERO, &Deadline::new(Duration::from_secs(10)))
+                    .await
+                    .unwrap(),
+            );
             started.elapsed()
         })
         .unwrap();
@@ -340,9 +452,18 @@ mod defer_tests {
         let url = Url::parse("http://defer-test.invalid:8083/").unwrap();
         let waited = block_on(async {
             defer(&url, Instant::now() + Duration::from_millis(300));
-            let slot = acquire(&url, 2).await.unwrap();
+            let slot = acquire(&url, 2, &Deadline::new(Duration::from_secs(10)))
+                .await
+                .unwrap();
             let started = Instant::now();
-            drop(slot.space(Duration::from_millis(1)).await);
+            drop(
+                slot.space(
+                    Duration::from_millis(1),
+                    &Deadline::new(Duration::from_secs(10)),
+                )
+                .await
+                .unwrap(),
+            );
             started.elapsed()
         })
         .unwrap();
@@ -360,26 +481,33 @@ mod unanswered_tests {
     use url::Url;
 
     use super::{acquire, ready};
+    use crate::fetch::Deadline;
     use crate::runtime::block_on;
 
     #[test]
-    fn unanswered_request_holds_the_next_until_answered() {
+    fn unanswered_request_refuses_a_start_that_cannot_fit() {
         let url = Url::parse("http://unanswered.invalid:8086/").unwrap();
-        let delay = Duration::from_millis(200);
-        let (held, early, waited) = block_on(async {
-            let slot = acquire(&url, 2).await.unwrap();
-            let sending = slot.space(delay).await;
-            let held = !ready(&url, tokio::time::Instant::now() + Duration::from_secs(60));
-            let early = tokio::time::timeout(Duration::from_millis(400), slot.space(delay))
+        let (held, refused, waited) = block_on(async {
+            let slot = acquire(&url, 2, &Deadline::new(Duration::from_secs(10)))
                 .await
-                .is_ok();
-            let answered = tokio::time::Instant::now();
+                .unwrap();
+            let deadline = Deadline::new(Duration::from_secs(10));
+            let sending = slot.space(Duration::from_secs(1), &deadline).await.unwrap();
+            let held = !ready(&url, tokio::time::Instant::now() + Duration::from_secs(60));
+            let started = tokio::time::Instant::now();
+            // The 1 s delay after the answer cannot fit in 800 ms.
+            let refused = slot
+                .space(
+                    Duration::from_secs(1),
+                    &Deadline::new(Duration::from_millis(800)),
+                )
+                .await
+                .is_err();
             drop(sending);
-            drop(slot.space(delay).await);
-            (held, early, answered.elapsed())
+            (held, refused, started.elapsed())
         })
         .unwrap();
-        assert!(held && !early);
-        assert!(waited >= delay, "waited {waited:?}");
+        assert!(held && refused);
+        assert!(waited < Duration::from_millis(600), "waited {waited:?}");
     }
 }

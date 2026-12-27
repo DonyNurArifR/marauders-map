@@ -146,9 +146,9 @@ fn stopped(result: FetchResult, hop: &Url) -> Fetched {
 }
 
 /// The one deadline of a fetch call: `total_timeout` from its start. It bounds
-/// DNS, robots, every hop, retries and body reads (I3). The wait for the
-/// host's turn (a free slot and the spacing) is not counted: see
-/// [`Deadline::excluding`].
+/// the slot wait, spacing, DNS, robots, every hop, retries and body reads
+/// (I3). Only time spent behind a request to the host that has no response
+/// head yet is not counted: see [`Deadline::excluding`].
 #[derive(Debug)]
 pub(crate) struct Deadline {
     total: Duration,
@@ -170,7 +170,7 @@ impl Deadline {
         at + paused.map_or(Duration::ZERO, |since| since.elapsed())
     }
 
-    /// Runs `wait` with the clock stopped. Whatever holds the host has its own
+    /// Runs `wait` with the clock stopped. The request waited for has its own
     /// limit, so the wait ends.
     pub(crate) async fn excluding<T>(&self, wait: impl Future<Output = T>) -> T {
         let lock = || self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -356,9 +356,7 @@ async fn fetch_inner(
         {
             return Ok(hit);
         }
-        let slot = deadline
-            .excluding(limits::acquire(&current, cfg.per_host_concurrency))
-            .await?;
+        let slot = limits::acquire(&current, cfg.per_host_concurrency, deadline).await?;
         let decision = check_with_retries(guard, pause, &current, deadline).await?;
         merge(&mut warnings, decision.warnings);
         if let Some(reason) = decision.stop {
@@ -375,7 +373,7 @@ async fn fetch_inner(
         // The spacing point: the crawl may now dispatch the host's next request
         // (fix round 2, A). Nothing awaits between this and the reservation.
         gate.start(url);
-        let sending = deadline.excluding(slot.space(delay)).await;
+        let sending = slot.space(delay, deadline).await?;
         // The host may have stopped while this hop waited for its slot.
         if let Some(refused) = refusal(gate, &request_url, &current, &warnings) {
             return Ok(refused);
@@ -913,9 +911,10 @@ enum Attempt {
 /// non-zero remaining budget. Retries cover retryable statuses and network
 /// errors, including a reset while the body of a page is read (4.22). Every
 /// retry waits its backoff or `Retry-After`, then the host spacing again, so
-/// `per_host_delay` and Crawl-delay still apply. That spacing wait is not part
-/// of the deadline. When a retry cannot run (the backoff would pass the
-/// deadline), the last response or error is returned, as 4.22 says.
+/// `per_host_delay` and Crawl-delay still apply. When a retry cannot run (the
+/// budget or the spacing would pass the deadline), the last response or error
+/// is returned, as 4.22 says; spacing never turns it into `Timeout` (review
+/// round 2).
 async fn send_with_retries(
     guard: &RunGuard,
     pause: &dyn Pause,
@@ -966,7 +965,10 @@ async fn send_with_retries(
         }
         tracing::debug!(attempt, delay_ms = delay.as_millis(), "retrying");
         pause.pause(delay).await;
-        sending = deadline.excluding(slot.space(spacing)).await;
+        let Ok(next) = slot.space(spacing, deadline).await else {
+            return settle(result);
+        };
+        sending = next;
         // A retry is a request to the host: not sent once the host has stopped.
         if url.host_str().and_then(|host| gate.get(host)).is_some() {
             return settle(result);

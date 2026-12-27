@@ -857,23 +857,33 @@ fn body_hang_is_bounded_by_deadline() {
 }
 
 #[test]
-fn spacing_longer_than_total_timeout_is_not_counted() {
+fn spacing_past_deadline_is_timeout_and_never_sent_with_zero_timeout() {
     let t = Arc::new(FakeTransport::default());
     let r = resolver_for("spacing-deadline.test", "93.184.216.52");
     let cfg = fake_cfg()
-        .per_host_delay(Duration::from_secs(2))
+        .per_host_delay(Duration::from_secs(5))
         .total_timeout(Duration::from_millis(1500))
         .build()
         .unwrap();
     let guard = RunGuard::new(cfg, r, Arc::clone(&t) as Arc<dyn Transport>);
-    for path in ["one", "two"] {
-        let url = format!("https://spacing-deadline.test/{path}");
-        t.reply(&url, 200, &[("Content-Type", "text/html")], HTML);
-        block_on(fetch_with(&guard, &TokioPause, &Url::parse(&url).unwrap()))
+    let first = "https://spacing-deadline.test/one";
+    let second = "https://spacing-deadline.test/two";
+    t.reply(first, 200, &[("Content-Type", "text/html")], HTML);
+    t.reply(second, 200, &[("Content-Type", "text/html")], HTML);
+    assert!(
+        block_on(fetch_with(&guard, &TokioPause, &Url::parse(first).unwrap()))
             .unwrap()
-            .unwrap();
-    }
-    assert_eq!(t.sent().len(), 2);
+            .is_ok()
+    );
+    let err = block_on(fetch_with(
+        &guard,
+        &TokioPause,
+        &Url::parse(second).unwrap(),
+    ))
+    .unwrap()
+    .unwrap_err();
+    assert!(matches!(err, Error::Timeout(_)), "got {err:?}");
+    assert_eq!(t.sent().len(), 1, "the second request must not be sent");
 }
 
 #[test]
@@ -1128,27 +1138,40 @@ fn challenge_503_is_not_retried() {
 }
 
 #[test]
-fn retry_spacing_longer_than_total_timeout_is_not_counted() {
+fn retry_spacing_past_deadline_returns_last_response() {
     let t = Arc::new(FakeTransport::default());
-    let url = "https://retry-spacing.test/page";
+    t.reply(
+        "https://crawl60.test/robots.txt",
+        200,
+        &[],
+        b"User-agent: *\nCrawl-delay: 60\n",
+    );
+    let url = "https://crawl60.test/page";
     t.reply(url, 503, &[("Retry-After", "0")], b"");
     t.reply(url, 200, &[("Content-Type", "text/html")], HTML);
-    let cfg = fake_cfg()
-        .per_host_delay(Duration::from_secs(2))
-        .total_timeout(Duration::from_millis(1500))
+    let cfg = Config::builder()
         .connect_timeout(Duration::from_secs(1))
+        .total_timeout(Duration::from_secs(30))
+        .per_host_delay(Duration::ZERO)
         .build()
         .unwrap();
+    let started = Instant::now();
     let r = run_fake(
         cfg,
         &t,
-        resolver_for("retry-spacing.test", "93.184.216.71"),
+        resolver_for("crawl60.test", "93.184.216.71"),
         &TokioPause,
         url,
-    )
-    .unwrap();
-    assert_eq!(r.status, 200);
-    assert_eq!(t.sent().len(), 2);
+    );
+    let r = r.expect("spacing past the deadline must return the last response, not Err");
+    assert_eq!(r.status, 503);
+    assert!(
+        matches!(r.plan, FetchPlan::StopAndReport { .. }),
+        "plan {:?}",
+        r.plan
+    );
+    assert_eq!(t.sent().iter().filter(|s| s.url == url).count(), 1);
+    assert!(started.elapsed() < Duration::from_secs(5));
 }
 
 #[test]
