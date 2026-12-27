@@ -10,12 +10,13 @@ import os
 import pathlib
 import re
 import sys
+import weakref
 from collections.abc import Sequence
 from dataclasses import replace
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 from marauders_map import _native
-from marauders_map.errors import BrowserError, ConfigError, ExtractionError, MaraudersError
+from marauders_map.errors import ConfigError, ExtractionError, MaraudersError
 from marauders_map.schema import Schema
 from marauders_map.types import (
     CrawlError,
@@ -32,6 +33,9 @@ from marauders_map.types import (
     plan_from_native,
     stop_reason_from_native,
 )
+
+if TYPE_CHECKING:
+    from marauders_map.browser import BrowserSession, CrawlFallback
 
 _FIELDS = (
     "connect_timeout",
@@ -443,13 +447,22 @@ class CrawlIterator:
 
     `_enqueue` is private. It offers URLs to the running crawl, which applies
     scope, dedup, `max_depth`, `max_pages`, robots and SSRF exactly as for links
-    it found itself (PLAN 4.10.4). The browser fallback uses it in T4.10.
+    it found itself (PLAN 4.10.4).
+
+    With `browser=True`, a `needs_browser` page is rendered while you wait in
+    `next()`, one page at a time, and you get the rendered result instead of
+    the placeholder. A render that fails is a `CrawlError` item. The links of a
+    rendered page are offered back to the crawl. A missing or broken browser
+    raises `BrowserError` from `next()`.
     """
 
-    __slots__ = ("_depth", "_native")
+    __slots__ = ("__weakref__", "_depth", "_fallback", "_native")
 
-    def __init__(self, native: _native.CrawlStream) -> None:
+    def __init__(self, native: _native.CrawlStream, fallback: CrawlFallback | None = None) -> None:
         self._native = native
+        self._fallback = fallback
+        if fallback is not None:
+            weakref.finalize(self, fallback.close, wait=False)
         # Depth of the item `__next__` returned last (PLAN 4.10.4). Private: the
         # browser fallback enqueues its links at this depth + 1.
         self._depth = 0
@@ -458,6 +471,22 @@ class CrawlIterator:
         return self
 
     def __next__(self) -> FetchResult | CrawlError:
+        fallback = self._fallback
+        try:
+            item = self._next_item()
+        except StopIteration:
+            if fallback is not None:
+                fallback.close()
+            raise
+        if (
+            fallback is not None
+            and isinstance(item, FetchResult)
+            and item.plan.kind == "needs_browser"
+        ):
+            return fallback.resolve(item, self)
+        return item
+
+    def _next_item(self) -> FetchResult | CrawlError:
         while True:
             state, payload = self._native.poll(_POLL_SECONDS)
             if state in ("item", "error") and payload is not None:
@@ -473,11 +502,20 @@ class CrawlIterator:
     def summary(self) -> CrawlSummary | None:
         """The counts of the crawl, once it has ended; `None` before then or after `close`."""
         data = self._native.summary()
-        return None if data is None else crawl_summary_from_native(data)
+        if data is None:
+            return None
+        summary = crawl_summary_from_native(data)
+        return summary if self._fallback is None else self._fallback.adjust(summary)
+
+    @property
+    def _browser(self) -> BrowserSession | None:
+        return None if self._fallback is None else self._fallback.session
 
     def close(self) -> None:
         """Cancel the crawl. Later calls to `next()` end the iteration."""
         self._native.close()
+        if self._fallback is not None:
+            self._fallback.close()
 
     def __enter__(self) -> CrawlIterator:
         return self
@@ -528,7 +566,7 @@ def crawl(
     Raises `TypeError` when `seeds` is not a list or tuple of str, `ConfigError`
     for a bad config or more than 10,000 seeds, `FetchError` naming the index of
     a seed that is not a clean http or https URL, and `BrowserError` for
-    `browser=True`, which lands in T4.10.
+    `browser=True` without the `browser` extra or with `Config.proxy` set.
     """
     if not isinstance(seeds, (list, tuple)):
         raise TypeError(f"seeds must be a list or tuple of str, not {type(seeds).__name__}")
@@ -537,10 +575,13 @@ def crawl(
     for seed in seeds:
         if not isinstance(seed, str):
             raise TypeError("every seed must be a str")
-    if browser:
-        raise BrowserError("browser=True for crawl lands in T4.10")
     options = _config_options(config)
-    return CrawlIterator(_native.CrawlStream(list(seeds), options))
+    fallback = None
+    if browser:
+        from marauders_map.browser import CrawlFallback
+
+        fallback = CrawlFallback(config or Config())
+    return CrawlIterator(_native.CrawlStream(list(seeds), options), fallback)
 
 
 __all__ = [

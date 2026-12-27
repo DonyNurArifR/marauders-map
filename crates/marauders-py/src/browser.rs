@@ -1,5 +1,5 @@
 //! What the browser adapter needs from the core (PLAN 4.11): the request guard
-//! of one browser run and host turns.
+//! of one browser run, host turns, and link discovery on rendered HTML.
 //!
 //! The browser makes its own connections, so the SSRF and robots rules cannot
 //! run inside the core's fetch. `Guard` exposes them per URL, with the
@@ -7,10 +7,11 @@
 
 use std::sync::Mutex;
 
+use marauders_core::crawl::links::extract_links as core_extract_links;
 use marauders_core::guard::{Decision, RunGuard};
 use marauders_core::normalize::normalize;
 use marauders_core::runtime;
-use marauders_core::{Config, Error, HostTurn, wait_for_turn};
+use marauders_core::{Config, Error, HostTurn, LinkKind, wait_for_turn};
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict};
 use std::net::IpAddr;
@@ -152,8 +153,29 @@ impl NativeTurn {
     }
 }
 
+/// The URLs a crawl would follow from a rendered page (4.10.2): frames are
+/// left out, as the core's crawl does.
+#[pyfunction]
+fn extract_links(
+    py: Python<'_>,
+    html: &str,
+    url: &Bound<'_, PyAny>,
+    follow_nofollow: bool,
+) -> PyResult<Vec<String>> {
+    let url = parse(url).map_err(|e| errors::to_py(py, &e))?;
+    let links = py
+        .detach(|| core_extract_links(html, &url, follow_nofollow))
+        .map_err(|e| errors::extraction_to_py(py, &e))?;
+    Ok(links
+        .into_iter()
+        .filter(|link| link.kind != LinkKind::Frame)
+        .map(|link| link.url.into())
+        .collect())
+}
+
 /// Adds the browser classes and functions to the extension module.
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<NativeGuard>()?;
-    m.add_class::<NativeTurn>()
+    m.add_class::<NativeTurn>()?;
+    m.add_function(wrap_pyfunction!(extract_links, m)?)
 }

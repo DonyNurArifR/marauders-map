@@ -1,5 +1,5 @@
 # owner: py-layer
-"""Browser adapter (PLAN 4.11), with real Chromium.
+"""Browser adapter (PLAN 4.11) and crawl fallback (4.10.4), with real Chromium.
 
 Every server is on loopback. Tests that are not about the SSRF guard set
 `ssrf="allow"` and `robots="ignore"` and assert the warnings. The guard tests
@@ -38,10 +38,12 @@ from _browser_site import (
 from marauders_map import (
     BrowserError,
     Config,
+    CrawlError,
     FetchError,
     FetchResult,
     Schema,
     _native,
+    crawl,
     extract,
     fetch,
 )
@@ -173,6 +175,17 @@ def test_a_signin_path_with_content_is_not_a_login_wall(site: Site) -> None:
     site.routes["/designing-signin-flows"] = page(f"<main>{FILLER}</main>")
     result = render(site.url("/designing-signin-flows"), local())
     assert result.plan.kind == "use_http"
+
+
+def test_crawl_with_no_chromium_raises_instead_of_yielding_errors(
+    site: Site, monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    _spa_site(site, 1)
+    empty = tmp_path_factory.mktemp("no-browsers")
+    monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", str(empty))
+    refusal = pytest.raises(BrowserError, match="playwright install chromium")
+    with crawl([site.url("/")], local(), browser=True) as crawler, refusal:
+        next(crawler)
 
 
 def test_browser_respects_robots_and_ssrf_on_redirect(site: Site) -> None:
@@ -550,6 +563,40 @@ def test_filter_proxy_requires_its_credentials_and_refuses_plain_tunnels(site: S
         assert site.connections == before
 
 
+def test_filter_proxy_relays_a_tls_tunnel_both_ways() -> None:
+    import base64
+    import socket
+
+    from marauders_map._proxy import FilterProxy
+
+    echo = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    echo.bind(("127.0.0.1", 0))
+    echo.listen(1)
+
+    def serve() -> None:
+        conn, _ = echo.accept()
+        with conn:
+            while data := conn.recv(1024):
+                conn.sendall(data)
+
+    threading.Thread(target=serve, daemon=True).start()
+    guard = _native.Guard(local()._options())
+    with echo, FilterProxy(guard, max_bytes=64, connect_timeout=5, idle_timeout=5) as proxy:
+        token = base64.b64encode(f"{proxy.username}:{proxy.password}".encode()).decode()
+        with socket.create_connection(("127.0.0.1", proxy.port), timeout=5) as sock:
+            head = f"CONNECT 127.0.0.1:{echo.getsockname()[1]} HTTP/1.1\r\n"
+            sock.sendall(f"{head}Proxy-Authorization: Basic {token}\r\n\r\n".encode())
+            assert b" 200 " in sock.recv(4096)
+            # A TLS record header, then more data in both directions.
+            for message in (b"\x16hello", b"again"):
+                sock.sendall(message)
+                assert sock.recv(1024) == message
+            assert not proxy.overflowed
+            sock.sendall(b"x" * 100)  # past the byte budget: the tunnel closes
+            assert sock.recv(1024) == b""
+            assert proxy.overflowed
+
+
 _CHILD = """
 import sys, time
 from marauders_map import Config
@@ -645,3 +692,84 @@ def test_browser_session_in_forked_child_raises(site: Site) -> None:
         assert outcome == b"BrowserError"
         # The parent's browser still works.
         assert session.render(site.url("/")).plan.kind == "use_http"
+
+
+# --- T4.10 ----------------------------------------------------------------
+
+
+def _spa_site(site: Site, leaves: int) -> None:
+    anchors = "".join(f'<a href="/p{i}">p{i}</a>' for i in range(leaves))
+    site.routes["/"] = spa(render_into_root(f"<p>{FILLER}</p>{anchors}"))
+    for i in range(leaves):
+        site.routes[f"/p{i}"] = page(f"<main>leaf {i} {FILLER}</main>")
+
+
+def test_crawl_discovers_links_from_rendered_spa(site: Site) -> None:
+    _spa_site(site, 3)
+    crawler = crawl([site.url("/")], local(), browser=True)
+    items = list(crawler)
+    results = {urlsplit(i.url).path: i for i in items if isinstance(i, FetchResult)}
+    assert len(items) == len(results) == 4
+    assert set(results) == {"/", "/p0", "/p1", "/p2"}
+    assert all(r.plan.kind == "use_http" for r in results.values())
+    assert results["/"].body is not None and 'href="/p0"' in results["/"].body
+    assert_policy_warnings(results["/"])
+    summary = crawler.summary
+    assert summary is not None
+    assert (summary.pages_ok, summary.pages_needs_browser, summary.errors) == (4, 0, 0)
+
+
+def test_crawl_without_browser_yields_the_placeholder(site: Site) -> None:
+    _spa_site(site, 3)
+    items = list(crawl([site.url("/")], local()))
+    assert [i.plan.kind for i in items if isinstance(i, FetchResult)] == ["needs_browser"]
+
+
+def test_browser_fallback_respects_max_pages(site: Site) -> None:
+    _spa_site(site, 10)
+    items = list(crawl([site.url("/")], local(max_pages=3), browser=True))
+    assert len(items) == 3
+    assert len([p for p in set(site.paths()) if p.startswith("/p")]) == 2
+
+
+def test_browser_fallback_respects_max_depth(site: Site) -> None:
+    _spa_site(site, 3)
+    items = list(crawl([site.url("/")], local(max_depth=0), browser=True))
+    assert len(items) == 1
+
+
+def test_crawl_stops_the_host_after_a_rendered_challenge(site: Site) -> None:
+    site.routes["/a"] = spa(render_into_root('<div class="h-captcha">x</div>'))
+    site.routes["/b"] = spa(render_into_root(f"<p>{FILLER}</p>"))
+    config = local(per_host_concurrency=1, per_host_delay=1.0)
+    crawler = crawl([site.url("/a"), site.url("/b")], config, browser=True)
+    items = [i for i in crawler if isinstance(i, FetchResult)]
+    assert [i.plan.kind for i in items] == ["stop", "stop"]
+    assert [i.plan.reason for i in items if i.plan.kind == "stop"] == ["captcha", "captcha"]
+    # "/b" got its plain HTTP request at most, never a browser one.
+    assert site.paths().count("/b") <= 1
+    summary = crawler.summary
+    assert summary is not None and summary.pages_stopped == {"Captcha": 2}
+
+
+def test_crawl_render_failure_is_an_error_item(site: Site) -> None:
+    anchors = f'<a href="/ok">ok</a><p>{FILLER}</p>'
+    site.routes["/"] = page(f'<main>{anchors}<a href="/big">b</a></main>')
+    site.routes["/ok"] = page(f"<main>{FILLER}</main>")
+    site.routes["/big"] = spa("document.getElementById('root').textContent='x'.repeat(200000);")
+    crawler = crawl([site.url("/")], local(max_body_bytes=64 * 1024), browser=True)
+    items = list(crawler)
+    errors = [i for i in items if isinstance(i, CrawlError)]
+    assert len(items) == 3 and [urlsplit(e.url).path for e in errors] == ["/big"]
+    summary = crawler.summary
+    assert summary is not None
+    assert (summary.pages_ok, summary.errors, summary.pages_needs_browser) == (2, 1, 0)
+
+
+def test_closing_the_crawl_closes_its_browser(site: Site) -> None:
+    _spa_site(site, 2)
+    with crawl([site.url("/")], local(), browser=True) as crawler:
+        next(crawler)
+        session = crawler._browser
+        assert session is not None
+    assert session.closed

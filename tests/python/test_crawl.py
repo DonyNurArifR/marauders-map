@@ -403,8 +403,8 @@ def test_crawl_rejects_bad_arguments() -> None:
         crawl([1])  # type: ignore[list-item]
     with pytest.raises(ConfigError):
         crawl(["http://127.0.0.1/"], config="cfg")  # type: ignore[arg-type]
-    with pytest.raises(BrowserError):
-        crawl(["http://127.0.0.1/"], _cfg(), browser=True)
+    with pytest.raises(BrowserError, match="proxy"):
+        crawl(["http://127.0.0.1/"], Config(proxy="http://127.0.0.1:1"), browser=True)
 
 
 def test_invalid_seed_error_does_not_echo_url() -> None:

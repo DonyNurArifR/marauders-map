@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use marauders_core::crawl::{CrawlStream, CrawlSummary, Poll, crawl as core_crawl};
 use marauders_core::normalize::normalize;
-use marauders_core::{CrawlError, Error};
+use marauders_core::{CrawlError, Error, StopReason};
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict};
 use url::Url;
@@ -182,6 +182,23 @@ impl NativeCrawl {
         queued.map_err(|e| errors::to_py(py, &e))
     }
 
+    /// Ends `url`'s host for this crawl after a stop seen outside the core
+    /// (the browser adapter). `reason` is a `snake_case` stop reason.
+    ///
+    /// # Errors
+    /// `ConfigError` for an unknown reason, `FetchError` for a bad URL.
+    fn stop_host(&self, py: Python<'_>, url: &str, reason: &str) -> PyResult<()> {
+        self.check_owner(py)?;
+        let url = normalize(url).map_err(|e| errors::to_py(py, &e))?;
+        let reason = host_stop(reason).map_err(|e| errors::to_py(py, &e))?;
+        py.detach(|| {
+            if let Some(stream) = lock(&self.inner).as_ref() {
+                stream.stop_host(&url, reason);
+            }
+        });
+        Ok(())
+    }
+
     /// The summary as a dict, once the crawl has ended. `None` before then.
     fn summary<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
         self.check_owner(py)?;
@@ -210,6 +227,23 @@ impl NativeCrawl {
             }
         });
     }
+}
+
+/// The stops the browser adapter can report for a host.
+fn host_stop(name: &str) -> Result<StopReason, Error> {
+    Ok(match name {
+        "challenge" => StopReason::Challenge {
+            signal: "rendered-page".to_owned(),
+        },
+        "captcha" => StopReason::Captcha { provider: None },
+        "login_wall" => StopReason::LoginWall,
+        "rate_limited" => StopReason::RateLimited {
+            retry_after_secs: None,
+        },
+        "forbidden" => StopReason::Forbidden,
+        "server_error" => StopReason::ServerError { status: 500 },
+        _ => return Err(Error::Config("not a host stop reason".to_owned())),
+    })
 }
 
 /// The error item as a dict. The message never carries a URL's userinfo or a body.

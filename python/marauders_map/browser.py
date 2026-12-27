@@ -11,9 +11,10 @@ rules.
 2. A browser-wide DevTools `Fetch` interception sees each request and each
    redirect hop before it is sent, and applies robots to the full URL.
 
-WebSockets are refused, popups are closed, service workers are blocked,
-downloads are refused and only `GET`, `HEAD` and `OPTIONS` are sent. The known
-gaps are listed in the README.
+WebSockets of the page and its frames are refused, popups are closed, service
+workers are blocked, downloads are refused and only `GET`, `HEAD` and `OPTIONS`
+are sent. The known gaps (speculation-rules fetches and `wss` from workers are
+SSRF-checked only) are listed in the README.
 
 Each URL gets a fresh browser context. Nothing about the browser fingerprint is
 changed and no script is added. A challenge, CAPTCHA, login wall or blocked
@@ -31,7 +32,7 @@ import threading
 import time
 import weakref
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlsplit
@@ -40,6 +41,8 @@ from marauders_map import _native
 from marauders_map._proxy import FilterProxy, origin_of
 from marauders_map.errors import BrowserError, FetchError, MaraudersError
 from marauders_map.types import (
+    CrawlError,
+    CrawlSummary,
     FetchResult,
     Plan,
     SiteKind,
@@ -51,7 +54,7 @@ from marauders_map.types import (
 )
 
 if TYPE_CHECKING:
-    from marauders_map.api import Config
+    from marauders_map.api import Config, CrawlIterator
 
 _log = logging.getLogger(__name__)
 
@@ -67,6 +70,9 @@ _MAX_REQUESTS = 500
 _BYTES_FACTOR = 5
 _METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 _HTML_TYPES = frozenset({"", "text/html", "application/xhtml+xml", "application/json"})
+_HOST_STOPS = frozenset(
+    {"challenge", "captcha", "login_wall", "rate_limited", "forbidden", "server_error"}
+)
 _ARGS = (
     # WebRTC and QUIC use UDP, which does not go through a proxy.
     "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
@@ -612,3 +618,92 @@ def _result(
         from_cache=False,
         warnings=warnings,
     )
+
+
+class CrawlFallback:
+    """The Python side of the crawl's browser fallback (PLAN 4.10.4)."""
+
+    def __init__(self, config: Config) -> None:
+        self.config = config
+        self.session: BrowserSession | None = BrowserSession(config)
+        self._lock = threading.Lock()
+        self._until = time.monotonic() + config.max_crawl_duration
+        self._stopped_hosts: dict[str, StopPlan] = {}
+        self._rendered = 0
+        self._ok = 0
+        self._skipped = 0
+        self._errors = 0
+        self._stops: dict[str, int] = {}
+
+    def close(self, *, wait: bool = True) -> None:
+        if self.session is not None:
+            self.session.close(wait=wait)
+
+    def resolve(self, item: FetchResult, crawler: CrawlIterator) -> FetchResult | CrawlError:
+        """The rendered result for a `needs_browser` item of `crawler`."""
+        if time.monotonic() > self._until:
+            return item  # past max_crawl_duration: nothing new is requested
+        host = urlsplit(item.final_url).hostname or ""
+        known = self._stopped_hosts.get(host)
+        if known is not None:
+            return self._count(replace(item, body=None, plan=known))
+        if self.session is None or self.session.closed:
+            self.session = BrowserSession(self.config)  # after an interrupt
+        try:
+            rendered = self.session.render(item.final_url)
+            links = self._links(rendered)
+        except _UnavailableError:
+            raise
+        except MaraudersError as error:
+            self._rendered += 1
+            self._errors += 1
+            return CrawlError(url=item.url, error=error)
+        if links:
+            self._offer(crawler, links)
+        warnings = tuple(dict.fromkeys(item.warnings + rendered.warnings))
+        result = replace(rendered, url=item.url, warnings=warnings)
+        plan = result.plan
+        if isinstance(plan, StopPlan) and plan.reason in _HOST_STOPS:
+            self._stopped_hosts[urlsplit(result.final_url).hostname or ""] = plan
+            crawler._native.stop_host(result.final_url, plan.reason)
+        return self._count(result)
+
+    def _links(self, rendered: FetchResult) -> list[str]:
+        if rendered.body is None:
+            return []
+        return _native.extract_links(rendered.body, rendered.final_url, self.config.follow_nofollow)
+
+    def _offer(self, crawler: CrawlIterator, links: list[str]) -> None:
+        depth = min(crawler._depth + 1, 65_535)
+        try:
+            for start in range(0, len(links), 1_000):
+                crawler._enqueue(links[start : start + 1_000], depth)
+        except MaraudersError:
+            # The crawl ended (its time limit) or too many URLs are waiting.
+            _log.warning("some links of a rendered page were not queued")
+
+    def _count(self, result: FetchResult) -> FetchResult:
+        self._rendered += 1
+        if isinstance(result.plan, StopPlan):
+            self._stops[result.plan.reason] = self._stops.get(result.plan.reason, 0) + 1
+        elif result.plan.kind == "skip":
+            self._skipped += 1
+        else:
+            self._ok += 1
+        return result
+
+    def adjust(self, summary: CrawlSummary) -> CrawlSummary:
+        """The core counted each rendered URL as `needs_browser`; recount it."""
+        stopped = dict(summary.pages_stopped)
+        for reason, count in self._stops.items():
+            # The core keys its counts by variant name: `login_wall` -> `LoginWall`.
+            name = "".join(part.title() for part in reason.split("_"))
+            stopped[name] = stopped.get(name, 0) + count
+        return replace(
+            summary,
+            pages_needs_browser=max(summary.pages_needs_browser - self._rendered, 0),
+            pages_ok=summary.pages_ok + self._ok,
+            pages_stopped=stopped,
+            pages_skipped=summary.pages_skipped + self._skipped,
+            errors=summary.errors + self._errors,
+        )

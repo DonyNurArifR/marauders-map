@@ -1093,6 +1093,41 @@ fn enqueue_after_first_item_is_fetched_before_end() {
 }
 
 #[test]
+fn stop_host_from_the_consumer_refuses_later_urls() {
+    let fake = Arc::new(FakeTransport::default());
+    page(&fake, "https://consumer-stop.test/", &[]);
+    page(&fake, "https://consumer-stop.test/next", &[]);
+    let cfg = cfg().max_pages(10).build().unwrap();
+    let guard = Arc::new(RunGuard::new(cfg, Arc::new(AnyPublic), fake.clone()));
+    let seed = vec![Url::parse("https://consumer-stop.test/").unwrap()];
+    let mut stream = crawl_with(
+        guard,
+        Arc::new(TokioPause),
+        Arc::new(HostGate::default()),
+        seed,
+    )
+    .unwrap();
+    let first = stream.next().unwrap().unwrap();
+    // A path-only stop leaves the host alone.
+    stream.stop_host(&first.url, StopReason::RobotsDisallowed);
+    stream.stop_host(&first.url, StopReason::Captcha { provider: None });
+    stream
+        .enqueue(&["https://consumer-stop.test/next"], 1)
+        .unwrap();
+    let second = stream.next().unwrap().unwrap();
+    assert!(matches!(
+        second.plan,
+        FetchPlan::StopAndReport {
+            reason: StopReason::Captcha { .. }
+        }
+    ));
+    assert_eq!(
+        sent_urls(&fake),
+        vec!["https://consumer-stop.test/".to_owned()]
+    );
+}
+
+#[test]
 fn enqueue_respects_max_pages_and_skips_bad_input() {
     let fake = Arc::new(FakeTransport::default());
     page(&fake, "https://enqueue-limit.test/", &[]);
