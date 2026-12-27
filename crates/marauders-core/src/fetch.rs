@@ -22,7 +22,7 @@ use std::fmt::Write as _;
 use std::future::Future;
 use std::hash::{BuildHasher, Hasher};
 use std::pin::pin;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use time::OffsetDateTime;
@@ -152,35 +152,76 @@ fn stopped(result: FetchResult, hop: &Url) -> Fetched {
 #[derive(Debug)]
 pub(crate) struct Deadline {
     total: Duration,
-    /// When it falls, and since when it has been paused.
-    state: Mutex<(Instant, Option<Instant>)>,
+    state: Mutex<Clock>,
 }
+
+#[derive(Debug, Clone, Copy)]
+struct Clock {
+    /// When the deadline falls, not counting a pause still running.
+    at: Instant,
+    paused: Option<Instant>,
+    /// How much longer the clock may be stopped, over all pauses.
+    pause_left: Duration,
+}
+
+/// The longest one call's clock stays stopped. A request that never reports
+/// its response head (a wedged browser) must not hold others for ever.
+const PAUSE_CAP: Duration = Duration::from_secs(120);
 
 impl Deadline {
     pub(crate) fn new(total: Duration) -> Self {
         Self {
             total,
-            state: Mutex::new((Instant::now() + total, None)),
+            state: Mutex::new(Clock {
+                at: Instant::now() + total,
+                paused: None,
+                pause_left: PAUSE_CAP,
+            }),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_pause_cap(self, cap: Duration) -> Self {
+        self.clock().pause_left = cap;
+        self
+    }
+
+    fn clock(&self) -> MutexGuard<'_, Clock> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// When it falls, as of now. It only ever moves later.
     pub(crate) fn at(&self) -> Instant {
-        let (at, paused) = *self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        at + paused.map_or(Duration::ZERO, |since| since.elapsed())
+        let clock = *self.clock();
+        clock.at
+            + clock.paused.map_or(Duration::ZERO, |since| {
+                since.elapsed().min(clock.pause_left)
+            })
     }
 
-    /// Runs `wait` with the clock stopped. The request waited for has its own
-    /// limit, so the wait ends.
-    pub(crate) async fn excluding<T>(&self, wait: impl Future<Output = T>) -> T {
-        let lock = || self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        lock().1 = Some(Instant::now());
-        let out = wait.await;
-        let mut state = lock();
-        if let Some(since) = state.1.take() {
-            state.0 += since.elapsed();
+    /// Waits for `wait` with the clock stopped, and returns after at most the
+    /// pause cap, so the caller looks again. Once the cap is used up the clock
+    /// runs.
+    ///
+    /// # Errors
+    /// [`Error::Timeout`] when the cap is used up and the deadline passes.
+    pub(crate) async fn excluding(&self, wait: impl Future<Output = ()>) -> Result<(), Error> {
+        let left = self.clock().pause_left;
+        if left.is_zero() {
+            return tokio::time::timeout_at(self.at(), wait)
+                .await
+                .map_err(|_| self.expired());
         }
-        out
+        self.clock().paused = Some(Instant::now());
+        // Either way the caller reads the host's state again.
+        let _ = tokio::time::timeout(left, wait).await;
+        let mut clock = self.clock();
+        if let Some(since) = clock.paused.take() {
+            let used = since.elapsed().min(clock.pause_left);
+            clock.at += used;
+            clock.pause_left -= used;
+        }
+        Ok(())
     }
 
     pub(crate) fn remaining(&self) -> Duration {

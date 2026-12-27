@@ -103,7 +103,7 @@ pub(crate) async fn acquire(
             state.unanswered > 0
         };
         if unanswered {
-            deadline.excluding(changed).await;
+            deadline.excluding(changed).await?;
         } else {
             changed.await;
         }
@@ -264,7 +264,7 @@ impl HostSlot {
             };
             match until {
                 Some(at) => tokio::time::sleep_until(at).await,
-                None => deadline.excluding(changed).await,
+                None => deadline.excluding(changed).await?,
             }
         }
     }
@@ -481,6 +481,7 @@ mod unanswered_tests {
     use url::Url;
 
     use super::{acquire, ready};
+    use crate::error::Error;
     use crate::fetch::Deadline;
     use crate::runtime::block_on;
 
@@ -509,5 +510,37 @@ mod unanswered_tests {
         .unwrap();
         assert!(held && refused);
         assert!(waited < Duration::from_millis(600), "waited {waited:?}");
+    }
+
+    #[test]
+    fn a_request_never_answered_does_not_hold_others_for_ever() {
+        for concurrency in [1, 2] {
+            let url = Url::parse(&format!("http://wedged{concurrency}.invalid:8087/")).unwrap();
+            let delay = Duration::from_millis(10);
+            let waited = block_on(async {
+                let slot = acquire(&url, concurrency, &Deadline::new(Duration::from_secs(1)))
+                    .await
+                    .unwrap();
+                let _sending = slot
+                    .space(delay, &Deadline::new(Duration::from_secs(1)))
+                    .await
+                    .unwrap();
+                let deadline = Deadline::new(Duration::from_millis(200))
+                    .with_pause_cap(Duration::from_millis(300));
+                let started = tokio::time::Instant::now();
+                let next = async {
+                    let other = acquire(&url, concurrency, &deadline).await?;
+                    other.space(delay, &deadline).await.map(drop)
+                };
+                let ended = tokio::time::timeout(Duration::from_secs(5), next).await;
+                assert!(
+                    matches!(ended, Ok(Err(Error::Timeout(_)))),
+                    "concurrency {concurrency} did not time out"
+                );
+                started.elapsed()
+            })
+            .unwrap();
+            assert!(waited >= Duration::from_millis(500), "waited {waited:?}");
+        }
     }
 }
