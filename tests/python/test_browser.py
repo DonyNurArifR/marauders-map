@@ -408,7 +408,9 @@ def test_browser_uses_configured_user_agent_without_proxy_headers(site: Site) ->
 
 
 def test_page_slots_limit(site: Site) -> None:
-    for index in range(3):
+    # Two hosts: renders of one host never overlap.
+    urls = [f"http://{host}:{site.port}/{i}" for i, host in enumerate(("127.0.0.1", "localhost"))]
+    for index in range(2):
         site.routes[f"/{index}"] = Reply(f"<main>{FILLER}</main>", delay=1.0)
     for pages, expected in ((1, 1), (2, 2)):
         site.max_active = 0
@@ -416,14 +418,14 @@ def test_page_slots_limit(site: Site) -> None:
         results: list[str] = []
 
         def work(index: int, config: Config = config, results: list[str] = results) -> None:
-            results.append(render(site.url(f"/{index}"), config).plan.kind)
+            results.append(render(urls[index], config).plan.kind)
 
-        threads = [threading.Thread(target=work, args=(i,)) for i in range(3)]
+        threads = [threading.Thread(target=work, args=(i,)) for i in range(2)]
         for thread in threads:
             thread.start()
         for thread in threads:
             thread.join(60)
-        assert results == ["use_http"] * 3
+        assert results == ["use_http"] * 2
         assert site.max_active == expected
 
 
@@ -1271,3 +1273,48 @@ def test_a_response_the_browser_will_not_take_is_failed(
     with pytest.raises(BrowserError, match="ERR_FAILED"):
         render(site.url("/"), local(browser_timeout=8))
     assert time.monotonic() - started < 7
+
+
+_LATE_LOGIN = (
+    "setTimeout(()=>{"
+    + render_into_root('<form><input type="password" name="p"></form>')
+    + "},1500);"
+)
+
+
+def _arrival(site: Site, path: str) -> float:
+    with site.lock:
+        return site.arrivals[site.hits.index(path)]
+
+
+@pytest.mark.parametrize("redirected", [False, True])
+def test_nothing_is_sent_to_a_host_while_its_render_is_judged(site: Site, redirected: bool) -> None:
+    host = "localhost" if redirected else "127.0.0.1"
+    other = f"http://{host}:{site.port}/other"
+    site.routes["/late"] = spa(_LATE_LOGIN)
+    site.routes["/go"] = Reply(
+        status=302, headers=(("Location", f"http://{host}:{site.port}/late"),)
+    )
+    site.routes["/other"] = page(f"<main>{FILLER}</main>")
+    start = site.url("/go" if redirected else "/late")
+    results: list[FetchResult] = []
+    cfg = local(browser_wait_selector="input", per_host_concurrency=4)
+    thread = threading.Thread(target=lambda: results.append(render(start, cfg)))
+    thread.start()
+    _wait_for(lambda: "/late" in site.paths())
+
+    fetch(other, local(per_host_concurrency=4))
+    thread.join(30)
+
+    assert results[0].plan.kind == "stop"
+    assert _arrival(site, "/other") - _arrival(site, "/late") >= 1.4
+
+
+def test_a_render_that_fails_releases_its_host(site: Site) -> None:
+    site.routes["/stuck"] = Reply("late", delay=3.0)
+    site.routes["/other"] = page(f"<main>{FILLER}</main>")
+    with pytest.raises(BrowserError):
+        render(site.url("/stuck"), local(browser_timeout=1.0))
+    started = time.monotonic()
+    assert fetch(site.url("/other"), local()).status == 200
+    assert time.monotonic() - started < 5

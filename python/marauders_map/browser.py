@@ -239,8 +239,11 @@ class _Render:
         self.guard = guard
         self.stops = stops
         self.main_frame = ""
-        #: The host turn of the page's own request.
+        #: The host turn of the page's own request. It holds that host.
         self.turn: Any = None
+        #: The host of that turn, and holds on other hosts the page moved to.
+        self.host = ""
+        self.holds: list[Any] = []
         #: A stop for the page itself: the render ends with it.
         self.stop: dict[str, Any] | None = None
         #: Set once the page is a stop: no further request leaves.
@@ -288,6 +291,9 @@ class _Render:
             if navigation:
                 self.stop = verdict["stop"]
             return False
+        if navigation and _host_of(url) != self.host:
+            # A redirect left the held host: hold this one until the verdict.
+            self.holds.append(_native.hold_host(url))
         return True
 
 
@@ -575,6 +581,7 @@ class _Worker:
         render = _Render(self.guard, self.stops, self.config.max_redirects)
         if (known := self.stops.get(url)) is not None:  # before robots.txt is asked
             return self.stopped(url, url, 0, {}, known, render)
+        _native.wait_unheld(url)  # robots.txt is a request to the host too
         first = self.guard.check(url)  # step 1
         render.warn(first["warnings"])
         if first["stop"] is not None:
@@ -583,6 +590,9 @@ class _Worker:
         try:
             turn = self.guard.turn(url, first["crawl_delay"])  # step 3
             try:
+                # The host may have stopped while this render waited.
+                if (known := self.stops.get(url)) is not None:
+                    return self.stopped(url, url, 0, {}, known, render)
                 browser = self.start(publish)
                 assert self.proxy is not None  # noqa: S101 - set by start
                 self.proxy.reset()
@@ -595,6 +605,7 @@ class _Worker:
                     accept_downloads=False,
                 )
                 render.turn = turn
+                render.host = _host_of(url)
                 self.current = render
                 try:
                     result = self.visit(context, url, render)
@@ -607,6 +618,9 @@ class _Worker:
                     self.current = None
                     self.proxy.reset()
             finally:
+                # After the stops are recorded.
+                for hold in render.holds:
+                    hold.release()
                 turn.release()
         finally:
             _slots.release()

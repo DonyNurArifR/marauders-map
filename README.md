@@ -186,6 +186,8 @@ with crawl(["https://example.com/"], browser=True) as pages:
   contains. Links that appear only after a click or a scroll are not found.
 - The browser stops at a challenge, CAPTCHA, login wall, rate limit or refusal.
   It does not click through, change the fingerprint, or add a script to hide itself.
+- While a page renders, nothing else in the process sends to its host, so pages of
+  one host render one at a time.
 - Every request the page makes, including redirects, goes through the same SSRF and
   robots checks. See [Limits](#limits) for the gaps.
 - Chromium runs with its sandbox. On Ubuntu, allow it with

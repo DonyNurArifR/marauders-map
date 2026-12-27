@@ -16,7 +16,7 @@ use std::pin::pin;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 use tokio::time::Instant;
 use url::Url;
 
@@ -120,6 +120,79 @@ pub(crate) async fn acquire(
     }
 }
 
+/// Hosts nothing may be sent to for now, with a count per host. By host name,
+/// as stops are: every scheme and port of the host is held.
+static HOLDS: OnceLock<watch::Sender<HashMap<String, usize>>> = OnceLock::new();
+
+fn holds() -> &'static watch::Sender<HashMap<String, usize>> {
+    HOLDS.get_or_init(|| watch::Sender::new(HashMap::new()))
+}
+
+/// Keeps new requests away from one host until dropped: a response is in, or on
+/// its way, that may stop the host. Requests already sent are not affected.
+#[must_use = "dropping this lets the host's next request start"]
+pub struct HostHold {
+    host: String,
+}
+
+impl Drop for HostHold {
+    fn drop(&mut self) {
+        holds().send_modify(|held| {
+            if let Some(count) = held.get_mut(&self.host) {
+                *count -= 1;
+                if *count == 0 {
+                    held.remove(&self.host);
+                }
+            }
+        });
+    }
+}
+
+/// Holds `url`'s host, whether or not it is held already. It never waits.
+pub fn hold_host(url: &Url) -> HostHold {
+    let host = host_name(url).unwrap_or_default();
+    holds().send_modify(|held| *held.entry(host.clone()).or_insert(0) += 1);
+    HostHold { host }
+}
+
+/// Holds `url`'s host only if nobody does.
+fn claim_host(url: &Url) -> Option<HostHold> {
+    let host = host_name(url).unwrap_or_default();
+    holds()
+        .send_if_modified(|held| {
+            let free = !held.contains_key(&host);
+            if free {
+                held.insert(host.clone(), 1);
+            }
+            free
+        })
+        .then(|| HostHold { host })
+}
+
+/// `true` while `url`'s host is held.
+pub(crate) fn held(url: &Url) -> bool {
+    host_name(url).is_some_and(|host| holds().borrow().contains_key(&host))
+}
+
+/// Waits until `url`'s host is not held. The wait does not count against
+/// `deadline`, up to its pause cap.
+///
+/// # Errors
+/// [`Error::Timeout`] when the cap is used up and the deadline passes.
+pub(crate) async fn released(url: &Url, deadline: &Deadline) -> Result<(), Error> {
+    let host = host_name(url).unwrap_or_default();
+    while held(url) {
+        let mut changes = holds().subscribe();
+        deadline
+            .excluding(async {
+                // The sender is static, so the wait cannot fail.
+                let _ = changes.wait_for(|held| !held.contains_key(&host)).await;
+            })
+            .await?;
+    }
+    Ok(())
+}
+
 /// Reads the registry only; creates nothing.
 fn peek(url: &Url) -> Option<Arc<HostEntry>> {
     let key = key(url).ok()?;
@@ -127,9 +200,13 @@ fn peek(url: &Url) -> Option<Arc<HostEntry>> {
     lock(registry).get(&key).cloned()
 }
 
-/// `true` if a request to `url`'s host may start at `now`: no spaced request is
-/// unanswered, and neither spacing nor Retry-After holds the host.
+/// `true` if a request to `url`'s host may start at `now`: the host is not
+/// held, no spaced request is unanswered, and neither spacing nor Retry-After
+/// holds it back.
 pub(crate) fn ready(url: &Url, now: Instant) -> bool {
+    if held(url) {
+        return false;
+    }
     peek(url).is_none_or(|entry| {
         let state = lock(&entry.state);
         state.unanswered == 0 && state.next_start.is_none_or(|next| next <= now)
@@ -180,10 +257,12 @@ impl Drop for Sending {
 }
 
 /// One request's turn at a host, for a request made outside this crate (the
-/// browser adapter, 4.11 step 3). It holds the host's slot until dropped.
+/// browser adapter, 4.11 step 3). Until it is dropped it keeps the host's slot
+/// and holds the host, since what it learns may stop the host.
 pub struct HostTurn {
     // Declared first, so it is dropped before the slot is freed.
     sending: Option<Sending>,
+    _hold: HostHold,
     _slot: HostSlot,
 }
 
@@ -195,8 +274,22 @@ impl HostTurn {
     }
 }
 
-/// Blocks until `url`'s host has a free slot and its spacing allows a start,
-/// in the same process-wide registry as `fetch` and `crawl`. The spacing is
+/// Blocks until `url`'s host is not held. For a send outside the registry (the
+/// browser's first robots.txt fetch).
+///
+/// # Errors
+/// As [`wait_for_turn`].
+pub fn wait_unheld(url: &Url) -> Result<(), Error> {
+    crate::runtime::block_on(async {
+        let deadline = Deadline::new(TURN_WAIT);
+        tokio::time::timeout(TURN_WAIT, released(url, &deadline))
+            .await
+            .map_err(|_| deadline.expired())?
+    })?
+}
+
+/// Blocks until `url`'s host is not held, has a free slot and its spacing
+/// allows a start, in the same process-wide registry as `fetch` and `crawl`. The spacing is
 /// `per_host_delay`, raised to `crawl_delay` when that is longer.
 ///
 /// # Errors
@@ -215,11 +308,19 @@ pub fn wait_for_turn(
             tokio::time::timeout(TURN_WAIT, acquire(url, cfg.per_host_concurrency, &deadline))
                 .await
                 .map_err(|_| deadline.expired())??;
-        let sending = slot.space(delay, &deadline).await?;
-        Ok(HostTurn {
-            sending: Some(sending),
-            _slot: slot,
-        })
+        loop {
+            released(url, &deadline).await?;
+            let sending = slot.space(delay, &deadline).await?;
+            // Claimed only now: a waiter on a hold never keeps others waiting
+            // for its response.
+            if let Some(hold) = claim_host(url) {
+                return Ok(HostTurn {
+                    sending: Some(sending),
+                    _hold: hold,
+                    _slot: slot,
+                });
+            }
+        }
     })?
 }
 
@@ -552,5 +653,60 @@ mod unanswered_tests {
             .unwrap();
             assert!(waited >= Duration::from_millis(500), "waited {waited:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod hold_tests {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use url::Url;
+
+    use super::{hold_host, ready, wait_for_turn};
+    use crate::config::Config;
+
+    fn cfg() -> Config {
+        Config::builder()
+            .per_host_delay(Duration::ZERO)
+            .per_host_concurrency(2)
+            .build()
+            .unwrap()
+    }
+
+    fn url(raw: &str) -> Url {
+        Url::parse(raw).unwrap()
+    }
+
+    #[test]
+    fn a_turn_holds_its_host_until_dropped() {
+        let first = url("http://held-turn.invalid:8088/");
+        let other_port = url("https://held-turn.invalid/");
+        let turn = wait_for_turn(&first, &cfg(), None).unwrap();
+        assert!(!ready(&first, tokio::time::Instant::now()));
+        assert!(!ready(&other_port, tokio::time::Instant::now()));
+        let (done, seen) = mpsc::channel();
+        let second = std::thread::spawn(move || {
+            drop(wait_for_turn(&first, &cfg(), None).unwrap());
+            done.send(()).unwrap();
+        });
+        assert!(seen.recv_timeout(Duration::from_millis(200)).is_err());
+        drop(turn);
+        seen.recv_timeout(Duration::from_secs(5)).unwrap();
+        second.join().unwrap();
+        assert!(ready(&other_port, tokio::time::Instant::now()));
+    }
+
+    #[test]
+    fn holds_are_counted_and_answered_does_not_release_a_turn() {
+        let target = url("http://held-count.invalid:8089/");
+        let mut turn = wait_for_turn(&target, &cfg(), None).unwrap();
+        let extra = hold_host(&target);
+        turn.answered();
+        assert!(!ready(&target, tokio::time::Instant::now()));
+        drop(turn);
+        assert!(!ready(&target, tokio::time::Instant::now()));
+        drop(extra);
+        assert!(ready(&target, tokio::time::Instant::now()));
     }
 }

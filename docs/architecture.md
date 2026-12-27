@@ -171,6 +171,11 @@ Checked in this order; the first match names the signal:
 1. A challenge response header from a fixed table (for example a `cf-mitigated`
    header with the value `challenge`). Each row has a fixture.
 2. An interstitial: status 403 or 503, little text, and challenge wording from a fixed list.
+   Over plain HTTP, `fetch` searches only the first 64 KiB (decoded) of such a body,
+   for at most 5 seconds within the time budget, then drops it: it is not returned,
+   cached, logged or extracted. A challenge is not retried. If the body cannot be
+   read, the status decides as usual. The body of a 429 is not read, and a CAPTCHA
+   widget on a 403 or 503 page is reported by the status.
 3. A CAPTCHA provider script, frame or class name from a fixed list.
 
 Any match gives `body = None` and a stop. The stop is not retried, and the
@@ -269,6 +274,10 @@ Chromium. It is used only for pages whose plan is `needs_browser`.
   `HEAD` and `OPTIONS` are sent.
 - A 401, 403, 429, challenge, CAPTCHA or 5xx response, in the page or in anything it
   loads, stops that host for the rest of the session.
+- Some stops show only in the rendered page. While a page is rendering, `fetch`,
+  `crawl` and other renders in the same process send nothing new to its host, or to
+  a host it redirects to. Requests already sent are not affected. So renders of one
+  host run one at a time, and `browser_pages` applies across hosts.
 - Chromium runs with its sandbox. If the sandbox cannot start, rendering fails
   with `BrowserError` and is not retried without it. The variable
   `MARAUDERS_BROWSER_NO_SANDBOX=1` turns the sandbox off and adds a warning to every result.

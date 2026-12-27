@@ -127,9 +127,7 @@ impl CrawlSummary {
     }
 }
 
-/// Hosts stopped in one run, with the reason. Written by the
-/// fetch pipeline at the moment of the stop, while the host's slot is held.
-/// The first reason per host is kept.
+/// Makes one path's verdict slow, to open the window it guards.
 #[cfg(test)]
 struct SlowVerdict {
     path: &'static str,
@@ -142,6 +140,9 @@ impl SlowVerdict {
     const DELAY: Duration = Duration::from_millis(300);
 }
 
+/// Hosts stopped in one run, with the reason. Written by the
+/// fetch pipeline at the moment of the stop, while the host's slot is held.
+/// The first reason per host is kept.
 #[derive(Default)]
 pub(crate) struct HostGate {
     /// Replaces [`POLL`] for the loop's wait while tasks run.

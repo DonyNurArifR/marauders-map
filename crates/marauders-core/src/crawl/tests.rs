@@ -1355,3 +1355,26 @@ fn enqueue_strips_credentials_so_variants_are_one_page() {
     assert!(sent.iter().all(|u| !u.contains('@')), "{sent:?}");
     assert_eq!(sent.iter().filter(|u| u.ends_with("/a")).count(), 1);
 }
+
+#[test]
+fn interstitial_ends_the_host_in_crawl_and_sitemap_paths() {
+    let wall = b"<html><body>just a moment...</body></html>";
+    for (host, sitemaps) in [("wall-page.test", false), ("wall-map.test", true)] {
+        let fake = Arc::new(FakeTransport::default());
+        let root = format!("https://{host}/");
+        let walled = if sitemaps { "sitemap.xml" } else { "wall" };
+        page(&fake, &root, &["/wall", "/a"]);
+        fake.reply(&format!("{root}{walled}"), 503, HTML, wall);
+        page(&fake, &format!("{root}a"), &[]);
+        let (items, summary) = run(
+            cfg().sitemaps(sitemaps).per_host_concurrency(1),
+            Arc::clone(&fake) as Arc<dyn Transport>,
+            &[&root],
+            Arc::new(HostGate::default()),
+        );
+        let sent = sent_urls(&fake);
+        let after = sent.iter().position(|u| u.ends_with(walled)).unwrap();
+        assert_eq!(sent.len(), after + 1, "{host}: sent {sent:?}");
+        assert!(summary.pages_stopped["Challenge"] >= 1, "{host}: {items:?}");
+    }
+}
